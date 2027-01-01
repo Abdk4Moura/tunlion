@@ -1,7 +1,7 @@
 # Tunlion Showcase (R2-backed, isolated from the app)
 
 A public "dev-effort + reels" showcase served at
-**https://tunlion.autumated.com/showcase/** — a dark/mono build-log page with
+**https://tunlion.autumated.com/showcase/**: a dark/mono build-log page with
 the session's reels (web-shell, native shell, tile-interaction v2, annotator,
 mobile keys + ⌘K, live pairing) embedded as real evidence, plus the GPU
 job-runner contact sheet.
@@ -18,7 +18,7 @@ more-specific path route ahead of the catch-all Custom Domain, so:
 - `GET /showcase/*` → this showcase Worker → R2.
 
 Nothing about the main app's Worker, `wrangler.jsonc`, or `dist` is modified.
-**Media and the page live in R2** (bucket `filament-showcase`) — zero egress
+**Media and the page live in R2** (bucket `filament-showcase`): zero egress
 cost, no big mp4s in git or in the app build.
 
 ## Pieces
@@ -48,14 +48,14 @@ scripts/publish-showcase.sh
 It (1) gathers reels (`reel*.mp4`) + gifs (`NN.gif`) from
 `experiments/ux/gallery/`, (2) generates the dark/mono build-log page
 (`index.html` + `showcase.css`), (3) uploads page + media to the
-`filament-showcase` bucket. **Idempotent** — safe to re-run; re-running just
+`filament-showcase` bucket. **Idempotent**: safe to re-run; re-running just
 re-uploads (html cache is short so updates show quickly).
 
 Options:
 
-- `DRY_RUN=1 scripts/publish-showcase.sh` — build + list, skip upload.
-- `GALLERY=/path scripts/publish-showcase.sh` — different gallery dir.
-- `BUCKET=name scripts/publish-showcase.sh` — different bucket.
+- `DRY_RUN=1 scripts/publish-showcase.sh`: build + list, skip upload.
+- `GALLERY=/path scripts/publish-showcase.sh`: different gallery dir.
+- `BUCKET=name scripts/publish-showcase.sh`: different bucket.
 
 ## Pipeline hook
 
@@ -69,11 +69,11 @@ GALLERY="$PWD/experiments/ux/gallery" scripts/publish-showcase.sh
 ```
 
 (or, with no args, it defaults to `experiments/ux/gallery`). Add that one line
-to the pipeline's publish/finish target — nothing else is required.
+to the pipeline's publish/finish target: nothing else is required.
 
 ## Re-deploying the Worker (rarely needed)
 
-Only needed if `showcase/src/index.ts` or its config changes — NOT for content
+Only needed if `showcase/src/index.ts` or its config changes: NOT for content
 updates:
 
 ```bash
@@ -85,5 +85,5 @@ cd showcase && CLOUDFLARE_API_TOKEN=… CLOUDFLARE_ACCOUNT_ID=… npx wrangler d
 ```bash
 curl -sI https://tunlion.autumated.com/showcase/                 # 200 text/html
 curl -sI https://tunlion.autumated.com/showcase/reel1-webshell.mp4   # 200 video/mp4
-curl -sI https://tunlion.autumated.com/                          # 200 — app SPA, untouched
+curl -sI https://tunlion.autumated.com/                          # 200 - app SPA, untouched
 ```

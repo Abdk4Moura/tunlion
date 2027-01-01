@@ -28,7 +28,7 @@ mine, *here*" a checkable statement rather than a transferable token.
 `seq` handles the other half: a genuine announce captured on a link can still be
 replayed onto that same link later, which is an address rollback.
 `seq_is_fresh` enforces strictly-increasing, and the sequence must be
-**persisted** — an in-process counter restarts at zero, so a peer that restarts
+**persisted**: an in-process counter restarts at zero, so a peer that restarts
 announces 0, 1, 2 while its peers still hold a last-seen of 47, and every one of
 them locks it out permanently. That failure is silent, per-peer, and looks
 exactly like a network problem. A timestamp is deliberately not used: it imports

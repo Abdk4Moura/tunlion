@@ -6,7 +6,7 @@
 ## The goal
 
 Someone should be able to build on tunlion's ideas without adopting tunlion.
-Not "vendor the CLI and shell out to it" — take the piece they need, as a crate,
+Not "vendor the CLI and shell out to it", take the piece they need, as a crate,
 with a public API and no obligation to bring the rest.
 
 That is not a rewrite. Eleven crates exist now (2026-10-16): the trust layer
@@ -91,7 +91,7 @@ Done:
 
 Next:
 
-3-DONE. **`filament-transport`** — the `Transport` trait and the ladder beneath it
+3-DONE. **`filament-transport`**: the `Transport` trait and the ladder beneath it
    (direct QUIC, WebRTC, relay). The piece with the most standalone value: "an
    authenticated byte pipe to a peer behind NAT, that fails over".
 
@@ -127,7 +127,7 @@ Next:
    carries link state, adoption policy and presentation together, and it is what
    all eight event loops manipulate, so it belongs with step 4.
 
-4. **`filament-peerloop`** — one driver replacing the eight hand-written loops.
+4. **`filament-peerloop`**: one driver replacing the eight hand-written loops.
    Do this LAST: it should be assembled from the crates above, not extracted
    around them. Where the eight arms disagree, take the bug-free one, the way
    `fleet_session` took the daemon's per-peer bindings rather than the sender's

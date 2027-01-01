@@ -10,13 +10,13 @@ where this project's recurring defect lives.
 
 One week produced four bugs that were all this:
 
-- #204 `! autostart installed; starting the receiver now failed` — the receiver
+- #204 `! autostart installed; starting the receiver now failed`: the receiver
   had started. The liveness check read `/proc` and was constant-false on Windows.
-- #205 `the always-on receiver is not running` — it was running. The control
+- #205 `the always-on receiver is not running`: it was running. The control
   socket is a unix socket and the Windows stub returns None.
-- #206 `mount-open-ack not received (timed out)` — the peer refused, instantly.
+- #206 `mount-open-ack not received (timed out)`: the peer refused, instantly.
   The protocol has no denial message, so refusal and silence look identical.
-- #207 `keep this window open until the other device claims it` — the window
+- #207 `keep this window open until the other device claims it`: the window
   plays no part in the claim.
 
 Four subsystems, one defect. Each line was written by someone who knew what was
@@ -140,13 +140,13 @@ screen currently prints its body with `eprintln!` and its footer with
 
 ## Levels
 
-- `ui::critical` — must-see even under `-q`. Route label, relay banner, a path
+- `ui::critical`: must-see even under `-q`. Route label, relay banner, a path
   changing under the user, fatal errors. Use sparingly; everything cannot be critical.
-- `ui::say` — the default. Normal useful narration. Suppressed by `-q`.
-- `ui::debug` — internals a user may want on demand: resilience events, stalls,
+- `ui::say`: the default. Normal useful narration. Suppressed by `-q`.
+- `ui::debug`: internals a user may want on demand: resilience events, stalls,
   repairs, reconnects, upgrade probes, and diagnostics addressed to us rather
   than to them. Shown at `-v`.
-- `ui::trace` — the noisy layer: ICE candidates, per-frame detail. Shown at
+- `ui::trace`: the noisy layer: ICE candidates, per-frame detail. Shown at
   `-vv`.
 
 If a line is worth printing at all, it belongs at exactly one of these. Deciding
@@ -239,7 +239,7 @@ direct. One formatter means one unit test for the shape, and it means a reader
 who has seen the line once can read the loop.
 
 Under `--json` the same probe is one envelope per line on stdout,
-`{"ok","verb":"reach","data":{route,direct,rtt_ms,addr}}` — per verb, not a
+`{"ok","verb":"reach","data":{route,direct,rtt_ms,addr}}`: per verb, not a
 global wrapper, and the exit code is what a script branches on (0 direct,
 5 still on a relay at the timeout, 6 no link at all: the peer is offline).
 A plain `reach --json` carries the same `ok`, `verb` and `data` keys next to

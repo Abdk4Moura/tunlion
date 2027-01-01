@@ -1,4 +1,4 @@
-# Edge signaling — Cloudflare Workers + Durable Objects
+# Edge signaling: Cloudflare Workers + Durable Objects
 
 > Status: proposed. Design only; the Flask + Socket.IO backend remains the shipped implementation.
 > A Durable Object duplicate of the CURRENT protocol (socket.io, one hub, as
@@ -25,7 +25,7 @@ Today signaling is Flask + `python-socketio` on a single gunicorn origin (one re
   Vertical only; a hard ceiling well below millions of concurrent connections.
 
 The data plane is already P2P (bytes never touch us), so signaling is the *only*
-thing that must scale — and it's the thing that's centralized.
+thing that must scale: and it's the thing that's centralized.
 
 ## The shape
 
@@ -42,13 +42,13 @@ thing that must scale — and it's the thing that's centralized.
 ```
 
 - **Worker** (runs at the PoP nearest each peer): terminates the WebSocket at the
-  *edge* (this is the latency win — the RTT-heavy TCP+TLS+WS handshake now lands
+  *edge* (this is the latency win: the RTT-heavy TCP+TLS+WS handshake now lands
   on a nearby PoP, not the far origin), authenticates nothing sensitive (identity
   is client-side crypto), and forwards the connection to the right Durable Object
   by name.
 - **Durable Object** (the coordinator): exactly one per signaling **channel**.
   A DO is single-threaded and single-instance globally for its id, so it is *the*
-  source of truth for its channel — presence and message routing are consistent
+  source of truth for its channel: presence and message routing are consistent
   by construction. It holds the live sockets for that channel, relays
   `signal`/`candidate`/`description` between them, and emits
   `known-peer`/`known-peer-left`/`peer-joined`/`peer-left`.
@@ -58,7 +58,7 @@ thing that must scale — and it's the thing that's centralized.
 tunlion already keys signaling on two kinds of id, both perfect DO names:
 
 - **Persistent pair channel** (C12): the channel id is a **hash of the pair
-  secret** — the server only ever sees "meeting points", never secrets. Map it
+  secret**: the server only ever sees "meeting points", never secrets. Map it
   directly: `env.CHANNEL.idFromName(channelHash)`. That DO coordinates the ≤2
   known devices sharing that secret: their presence + signal relay.
 - **Code/word room** (first-contact pairing): `env.ROOM.idFromName(roomId)`. That
@@ -75,7 +75,7 @@ sockets. Horizontal by construction; no shared state, no central DB.
   transport, preconnect) and the *cache-and-dial* optimization (known peers skip
   signaling entirely on reconnect), first-connect drops from seconds to a beat.
 - **Presence reliability:** one DO per channel = one authoritative coordinator.
-  There is no "other worker" to lose an event to — the cross-worker bug is
+  There is no "other worker" to lose an event to, the cross-worker bug is
   *structurally* gone.
 - **Scale:** DOs shard on id; idle connections use the **WebSocket Hibernation
   API** (a DO with thousands of mostly-idle presence sockets is evicted from
@@ -87,14 +87,14 @@ sockets. Horizontal by construction; no shared state, no central DB.
 
 - **The wire protocol.** Keep the existing events (`welcome`, `peer-joined`,
   `peer-left`, `signal`, `pair-*`, `known-peer`, `known-peer-left`) so clients
-  barely change — implement the same semantics over Workers+DO (raw WS, not
+  barely change: implement the same semantics over Workers+DO (raw WS, not
   socket.io; the client's transport layer swaps `socket.io-client` for a thin WS
   client speaking the same messages).
 - **Identity & rosters stay client-side.** Crypto-addressed identity → no account
   DB. `devices.json` rosters → no per-user server state. Presence is the *only*
   server state, and it lives in the per-channel DO (ephemeral).
 
-## Relay (TURN) is separate — do NOT put it in Workers
+## Relay (TURN) is separate: do NOT put it in Workers
 
 Workers/DOs are for signaling (small control messages), not for relaying bulk UDP.
 TURN stays its own regionally-distributed fleet (or **Cloudflare Calls / TURN**,
@@ -114,17 +114,17 @@ regional, and it's the natural free-vs-paid line.
 
 ## Open questions / risks
 
-- **DO WebSocket Hibernation semantics** — confirm wake latency on inbound message
+- **DO WebSocket Hibernation semantics**: confirm wake latency on inbound message
   is acceptable for a presence ping (should be ms).
-- **Presence TTL / reconnect** — define how a DO expires a stale socket and
+- **Presence TTL / reconnect**: define how a DO expires a stale socket and
   re-announces on reconnect (mirror the current heartbeat/TTL reaper).
-- **Room→DO global uniqueness** — `idFromName` gives a globally-unique DO per name;
-  ensure the channel-hash / room-id derivation is collision-safe (it already is —
+- **Room→DO global uniqueness**:`idFromName` gives a globally-unique DO per name;
+  ensure the channel-hash / room-id derivation is collision-safe (it already is,
   a hash of the secret).
-- **Cost model** — DO request + duration + WS message pricing vs the current
+- **Cost model**: DO request + duration + WS message pricing vs the current
   VPS; hibernation should keep idle cost near zero, but model the active-
   connection cost at target scale.
-- **Web transport** — pairs with the WebTransport-for-reachable-peers plan
+- **Web transport**: pairs with the WebTransport-for-reachable-peers plan
   (docs/…): once the data path is QUIC/WebTransport, the whole stack (signaling
   edge + QUIC data) is CF-native and unified with the CLI.
 
@@ -132,4 +132,4 @@ regional, and it's the natural free-vs-paid line.
 
 Move signaling from *one origin* to *the edge, sharded per channel*. It's the same
 move that makes connect fast, makes presence correct, and makes the system scale to
-millions — while the P2P data plane keeps carrying the bytes for free.
+millions: while the P2P data plane keeps carrying the bytes for free.

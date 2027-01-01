@@ -1494,7 +1494,7 @@ same-owner-devices "auto-detect" half of fleet trust.
 
 - **Same-owner device auto-recognition (opt-in enforcement).** A genuine second device of
   your own (same user key, its own device key, your owner-signed cert) now reaches Proven
-  and gets scoped auto-trust over direct, relay, AND reconnect — not just at your desk.
+  and gets scoped auto-trust over direct, relay, AND reconnect, not just at your desk.
   Rig-verified cross-machine on all three paths. Enforcement stays opt-in
   (`FILAMENT_CAP_AUTHORITATIVE=1`).
 
@@ -1532,12 +1532,12 @@ the same features and actually builds and publishes.
 
 ### Added
 
-- **Fleet trust — the auth-key half: your own devices join with a minted key and
+- **Fleet trust: the auth-key half: your own devices join with a minted key and
   just work, scoped.** Enroll a device with an ephemeral auth key and it becomes a
   Proven member of your fleet. Within scoped defaults it needs no per-capability
   grant: it can drop files in your inbox and reach the ports you've exposed. Opening
   a shell, writing to a mount, or reaching a port you did NOT expose stays the
-  deliberate tier — an explicit grant, every time. Delegated enrollment reaches
+  deliberate tier: an explicit grant, every time. Delegated enrollment reaches
   Proven over any transport (direct or relay). (Same-account "your devices find each
   other" auto-detection is not in this release; it is the next slice.)
 
@@ -1546,7 +1546,7 @@ the same features and actually builds and publishes.
 - **Fleet shell revocation now actually removes the SSH key.** The shell-key
   reconciler used the owner shortcut, so a same-owner (fleet) device was never listed
   as revoked and its managed `authorized_keys` block survived forever after you
-  revoked its shell grant — permanent SSH on the one surface that bypasses every
+  revoked its shell grant: permanent SSH on the one surface that bypasses every
   tunlion gate. It now tracks the grant exactly like an external device: revoke
   shell → key removed. Proven live via a fixed-vs-buggy binary differential.
 - **Transfer scope is enforced against the real write target, not asserted.** The
@@ -1554,9 +1554,9 @@ the same features and actually builds and publishes.
   within the receiving directory, failing closed to grant-only if the sanitizer or
   the receive directory ever changes.
 - **Transfer writes refuse symlinks and non-regular files (Unix).** Received `.part`
-  files are created and resumed with symlink/FIFO/device refusal —
+  files are created and resumed with symlink/FIFO/device refusal,
   `openat2`/`RESOLVE_BENEATH` on Linux, `O_NOFOLLOW` + a post-open `fstat` on other
-  Unix — so a symlink or FIFO planted at the target cannot redirect a write. On
+  Unix: so a symlink or FIFO planted at the target cannot redirect a write. On
   Windows the resume path is not yet hardened (tracked as a follow-up); this
   protection is Unix-only in 0.7.2.
   [correction 2026-08-04: it was NOT tracked. Nothing followed it up. The
@@ -1601,7 +1601,7 @@ the same features and actually builds and publishes.
 
 ### Added
 
-- **`tunlion reset`** — a conservative clean slate for the local machine.
+- **`tunlion reset`**: a conservative clean slate for the local machine.
   Wipes only tunlion's own state (identity + overlay keys, the paired-device
   store, the capability store, pending consent requests, exposed-service and
   mount records, per-peer + global settings, the managed ssh material) and
@@ -1629,4 +1629,4 @@ the same features and actually builds and publishes.
   legacy gating. The environment variable is the rollback: unset (or `=1`)
   keeps enforcement on, `=0`/`=false` turns it off. See
   `docs/cap-flip-checklist.md` for the evidence trail behind the flip.
-  **(Reverted in 0.7.1 — see above.)**
+  **(Reverted in 0.7.1: see above.)**

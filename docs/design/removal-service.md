@@ -94,12 +94,12 @@ completed idempotently):
 
 Migrated:
 
-- `cli/src/fleet_support.rs::forget_device` — builds `Forget` and applies it,
+- `cli/src/fleet_support.rs::forget_device`: builds `Forget` and applies it,
   preserving the existing `Forgot …` line and exit codes.
-- `cli/src/ladder.rs::cut_off` — builds `CutOff` and applies it, preserving the
+- `cli/src/ladder.rs::cut_off`: builds `CutOff` and applies it, preserving the
   `Revoked …` line and exit codes.
-- `cli/src/ladder.rs::restore` and `cli/src/identity_state.rs::set_device_revoked`
-  — build `Restore` and apply it.
+- `cli/src/ladder.rs::restore` and `cli/src/identity_state.rs::set_device_revoked`:
+  build `Restore` and apply it.
 - `cli/src/device_caps.rs` no longer carries its own grant-revocation loop; the
   one copy is in the service.
 

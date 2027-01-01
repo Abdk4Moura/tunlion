@@ -5,8 +5,8 @@
 Additive transport rung that sits BETWEEN rung-1 (direct-dial QUIC) and rung-3
 (relay / the shipped WebRTC fallback) on the ladder. The ladder's rule is "max
 out each rung before stepping down": rung-1 already wins whenever a host or
-public candidate is directly dialable; rung-2 catches the case where it can't —
-both peers behind NAT, no directly-reachable candidate — by opening the NATs
+public candidate is directly dialable; rung-2 catches the case where it can't,
+both peers behind NAT, no directly-reachable candidate, by opening the NATs
 with a simultaneous-open UDP punch, then running rung-1's *unchanged*
 authenticated QUIC handshake over the punched socket. Only if the punch also
 fails do we step down to WebRTC/relay.
@@ -22,7 +22,7 @@ fails do we step down to WebRTC/relay.
   `Endpoint` and calls rung-1's existing `race_connect` (and thus the existing
   `keying_material` RFC-5705 exporter auth, `auth_tag`, `authenticate`, and
   `drain_finish`). The QUIC handshake, the pair-secret MAC, the framing, the
-  drain — all identical. The single change to `race_connect` is parameterizing
+  drain: all identical. The single change to `race_connect` is parameterizing
   the hardcoded `route: direct-quic` log string so rung-2 can emit
   `route: holepunched`.
 - **No regression.** Rung-2 uses its OWN, second UDP socket (see below). Rung-1's
@@ -32,7 +32,7 @@ fails do we step down to WebRTC/relay.
 ## The load-bearing constraint: rung-2 needs its own socket
 
 A server-reflexive (srflx) candidate is a property of one specific UDP socket's
-NAT mapping — the public `ip:port` the NAT assigned to *that socket*. The hole we
+NAT mapping: the public `ip:port` the NAT assigned to *that socket*. The hole we
 punch and the QUIC we run MUST be on the exact socket whose srflx we advertised,
 or the peer punches/dials a mapping that doesn't lead to us.
 
@@ -50,12 +50,12 @@ Therefore rung-1 and rung-2 use **two different sockets**:
 - **rung-2 punch socket:** a second raw `std::net::UdpSocket` bound at
   `start_direct` time. We STUN it to learn its srflx mapping, advertise that
   srflx in a new `srflx` field of the transport-offer, keep the socket **raw**
-  (parked, unconnected) until the punch, then — only if rung-1 fails — punch on
+  (parked, unconnected) until the punch, then, only if rung-1 fails, punch on
   it and hand the still-unconnected socket to `Endpoint::new`.
 
 The punch socket is bound and STUN'd BEFORE the offer is emitted, because srflx
 must travel in the offer. Its NAT mapping is kept alive simply by existing
-(UDP conntrack timeout ≫ the 5s rung-1 budget — no re-STUN needed). quinn
+(UDP conntrack timeout ≫ the 5s rung-1 budget, no re-STUN needed). quinn
 discards any late/leftover punch bytes still in the socket as undecryptable QUIC,
 so we don't drain it.
 
@@ -66,14 +66,14 @@ so we don't drain it.
 2. If `TUNLION_HOLEPUNCH=1`: bind a second raw `UdpSocket` on `0.0.0.0:0`; run a
    STUN Binding against the configured STUN server to learn its srflx; remember
    the raw socket + srflx in the pending state. STUN/public-IP failure just means
-   no srflx is advertised (graceful — rung-2 simply won't fire for this peer).
+   no srflx is advertised (graceful: rung-2 simply won't fire for this peer).
 3. Emit the transport-offer with BOTH `addrs` (host, rung-1) and `srflx` (rung-2).
 4. Stash `DirectPending` with the rung-1 endpoint AND the rung-2 punch socket +
    the peer's-srflx slot (filled when their offer arrives).
 
 `on_transport_offer(pid, peer_addrs, peer_srflx)` spawns ONE task that chains the
 ladder:
-1. **rung-1:** `race_connect(rung1_endpoint, peer_addrs, secret, …)` — unchanged.
+1. **rung-1:** `race_connect(rung1_endpoint, peer_addrs, secret, …)`: unchanged.
    On success → `Ev::DirectReady` (route `direct-quic`). Done.
 2. **rung-2** (only if rung-1 returned None, the flag is on, we have a punch
    socket, and the peer advertised an srflx):
@@ -91,7 +91,7 @@ ladder:
    b. **QUIC over the punched socket:** `Endpoint::new(EndpointConfig::default(),
       Some(server_config()), punch_socket, runtime)` + `set_default_client_config`,
       then `race_connect(punch_endpoint, vec![peer_srflx], secret, …,
-      route="holepunched")` — rung-1's code, unchanged but for the route label.
+      route="holepunched")`: rung-1's code, unchanged but for the route label.
       On success → `Ev::DirectReady` (route `holepunched`).
 3. If both rungs return None, the spawned task ends; `expired_direct`'s per-tick
    reaper falls back to WebRTC at the deadline (unchanged).
@@ -101,7 +101,7 @@ Route labels stay distinct: `direct-quic` (rung-1), `holepunched` (rung-2),
 
 ## STUN: hand-rolled (no libjuice)
 
-We need server-reflexive *discovery* only — not symmetric-NAT detection (the
+We need server-reflexive *discovery* only, not symmetric-NAT detection (the
 punch failing IS the detection; symmetric defeats punching and we step down). A
 STUN Binding request is a 20-byte header (type 0x0001, magic cookie
 0x2112A442, 96-bit transaction id); the response's XOR-MAPPED-ADDRESS attribute
@@ -112,10 +112,10 @@ preference; libjuice would only be justified if we needed symmetric-correct
 candidate prediction, which we explicitly do not.
 
 The STUN server URL comes from the existing ICE config (`stun:host:port` in
-`/api/config`'s iceServers) — the same coturn rung-3 already uses. An env
+`/api/config`'s iceServers): the same coturn rung-3 already uses. An env
 override `TUNLION_STUN` is honored for the lab.
 
-## Validation (netns lab — real NAT, not loopback)
+## Validation (netns lab: real NAT, not loopback)
 
 Loopback can't exercise NAT, and `transport-gates.sh` runs a backend with no
 TURN. Rung-2's two gates are modeled on `run-matrix.sh`: `lab_build_core` +

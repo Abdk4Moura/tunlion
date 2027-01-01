@@ -3,20 +3,20 @@
 Status: DESIGN + LIVE (`scripts/tel-watch.py`). Sibling of
 `convergent-session.md`: C30 makes divergence *self-correct*;
 this makes divergence *visible*. The two are the same philosophy at two
-layers — convergence in the product, allowlist in the observatory.
+layers: convergence in the product, allowlist in the observatory.
 
 ## Why allowlist, not denylist
 
 The first monitor grepped a list of known-bad event names
 (`pair-claim-fail|proof-fail|second-wind|…`). That can only catch failures
-already seen — the exact overconfidence reality punishes. Proof, 2026-06-08:
+already seen: the exact overconfidence reality punishes. Proof, 2026-06-08:
 two CLIs entered the same pair room, exchanged no completing handshake, the
-creator watchdog'd out and quit, the claimer orphaned — and **not one event
+creator watchdog'd out and quit, the claimer orphaned, and **not one event
 in the denylist fired.** The ceremony "failed" by *not happening*, and you
 cannot grep for an absence.
 
 The fix is to invert: define the LEGAL state machine for every client, and
-flag any trajectory that leaves it — including by *dwelling too long in a
+flag any trajectory that leaves it: including by *dwelling too long in a
 non-terminal state* (the absence case) and by *reaching a terminal state
 without success*. Divergence, not signature.
 
@@ -33,7 +33,7 @@ without success*. Divergence, not signature.
 Signals (SDP/ICE) are deliberately NOT telemetered (too hot). So the
 WebRTC handshake is observed *indirectly*: a pairing that connects at the
 signaling layer (two sids, one room) but never reaches a terminal-good
-state within the budget is STUCK — exactly the gap that hid the CLI bug.
+state within the budget is STUCK: exactly the gap that hid the CLI bug.
 
 ## The legal lifecycle (every client)
 
@@ -78,17 +78,17 @@ state within the budget is STUCK — exactly the gap that hid the CLI bug.
 | **D4** | a web peer enters `connecting` and within **25 s** reaches **neither** `ready` **nor** `failed` | the SILENT stuck (failed is loud; never-resolving is the quiet killer) |
 | **D5** | a `pairc-`/`up-`/`intro-` room holds exactly **1** sid for **>10 min** | orphan ceremony / abandoned daemon waiter |
 | **D6** | a live sid's `sync` heartbeat gap **>90 s** while still connected | session loop wedged (the convergence engine itself stalling) |
-| **D7** | known-bad still pass through (`pair-claim-fail`, `proof-fail/rejected`, `subscribe-retry`, `state-diverged`, web `peer connecting→failed`) | retained as a SUBSET — loud failures stay loud |
+| **D7** | known-bad still pass through (`pair-claim-fail`, `proof-fail/rejected`, `subscribe-retry`, `state-diverged`, web `peer connecting→failed`) | retained as a SUBSET: loud failures stay loud |
 
 The invariant set these encode (cross-ref the C30 design's invariants):
 1. *Every connect reaches a room.* (D1)
 2. *Every claimed code reaches a completed pairing, or someone is told.* (D2/D3)
-3. *Every `connecting` resolves — to ready or to honest failure, never limbo.* (D4)
+3. *Every `connecting` resolves: to ready or to honest failure, never limbo.* (D4)
 4. *No ceremony room stays half-occupied forever.* (D5)
 5. *The convergence loop never goes silent while alive.* (D6)
 
 New legal states get added HERE first (an entry in the lifecycle), then the
-monitor's allowlist, then the divergence table — never silently, same
+monitor's allowlist, then the divergence table, never silently, same
 discipline as the resilience ledger. A divergence the monitor can't yet
 classify is printed as `D?: <sid> unexpected <event> in <state>` rather than
-dropped — an unknown is louder than a known, by design.
+dropped: an unknown is louder than a known, by design.

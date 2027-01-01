@@ -107,9 +107,9 @@ through the PID/state check.
 
 On failure, start with the failed check's detail in the console/summary, then:
 
-1. `shell-*-to-*.log` — did the client print
+1. `shell-*-to-*.log`: did the client print
    `tunlion: link to ... lost, reconnecting...` (the native PTY path itself reconnects silently; the daemon-side `pty REATTACHED` line is the authoritative signal), and at what point?
-2. `daemon-*.log` around the same timestamp — `drop_link(<pid>) ordered by
+2. `daemon-*.log` around the same timestamp: `drop_link(<pid>) ordered by
    <file>:<line>` names the caller that tore the link down; a nearby
    `tunnel ... closing streams` is the mux being retired.
 3. `pty REATTACHED` without a preceding intentional drop is the unsolicited
@@ -143,7 +143,7 @@ Concrete evidence (run 1, `daemon-b.log`; run 2 is the same shape):
 
 Immediately before the drop the same daemon logged
 `warm-hold: skip 'soak-a' (link ... live)`, and the link's route was
-`direct over lo` — so presence was momentarily absent while the transport was
+`direct over lo`: so presence was momentarily absent while the transport was
 alive and carrying a shell. The drop site is the **channel-digest reconcile**
 loop in `cli/src/recv_cmd.rs` (`for pid in channel_gone { ... conn.drop_link(&pid); }`),
 which fires after two consecutive digest misses. Unlike `on_peer_left`, it does

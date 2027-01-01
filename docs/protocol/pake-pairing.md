@@ -1,4 +1,4 @@
-# L1 PAKE pairing — protocol spec (L1-0 output)
+# L1 PAKE pairing: protocol spec (L1-0 output)
 
 Status: **implemented.** Pairing by spoken code runs this PAKE in the CLI,
 the browser and Android (`pake/`, `crates/filament-pair`). This document began
@@ -23,8 +23,8 @@ On the **first** pairing two devices share no secret yet. Today:
    and sends it to the other **over the DataChannel** (`pair-keep`,
    `cli/src/main.rs` ~916).
 
-A malicious/compromised signaling server can MITM step 2 — present its own
-DTLS certificate to each side, terminating two DTLS sessions — and then read
+A malicious/compromised signaling server can MITM step 2, present its own
+DTLS certificate to each side, terminating two DTLS sessions, and then read
 the `secret` in transit at step 3. **The C20 reconnect proof
 (`proof_for`, HMAC over the secret + sorted DTLS fingerprints) protects
 pairing #2+, NOT #1**: on the very first pairing there is no secret yet to key
@@ -43,7 +43,7 @@ pinned secret is *derived from K* (agreed, never transmitted).
 The server currently knows the **whole** code, so it cannot double as the PAKE
 password. We split it wormhole-style.
 
-### 2.0 Who mints the words — the load-bearing change (must read first)
+### 2.0 Who mints the words: the load-bearing change (must read first)
 
 Today `_mint_pair_code` runs **server-side** (`backend/signaling.py`): the
 server picks the adjective, animal AND number, then sends the whole code back
@@ -60,14 +60,14 @@ that is more invasive than "split a string":
 
 The spike models exactly this post-change world: `SpokenCode::from_spoken`
 splits a code the *client* holds, and the `Relay` is never given the password.
-Magic-wormhole works the same way — the client owns the codeword entropy.
+Magic-wormhole works the same way: the client owns the codeword entropy.
 
-### 2.1 Recommended split (decision — flagged for review)
+### 2.1 Recommended split (decision: flagged for review)
 
 Today's code is `adj-animal-NNN`: 64 adj × 64 animal × 900 numbers = 3,686,400
 (~21.8 bits), 10-min TTL, NX burn-on-claim, 5 claims/min rate limit.
 
-**RECOMMENDED — Option A (suffix nameplate):**
+**RECOMMENDED: Option A (suffix nameplate):**
 
 ```
 spoken code:  brave-otter-314
@@ -83,14 +83,14 @@ password   =  "brave-otter"  -> kept client-side, feeds SPAKE2, NEVER sent
   words are minted client-side (§2.0); only the nameplate ever reaches the
   server.
 
-**Why this is safe despite only ~12-bit words — the online-guess model
+**Why this is safe despite only ~12-bit words, the online-guess model
 (load-bearing argument a reviewer must check):**
 
 - K never transits the wire, so there is **no offline attack** on the
   password. The only attack is an *online* guess: an attacker claims the
   nameplate and runs the PAKE with a guessed password.
 - SPAKE2 leaks **nothing** about whether a guess was right except via the
-  key-confirmation step (§4) — one failed confirmation = one eliminated guess.
+  key-confirmation step (§4): one failed confirmation = one eliminated guess.
 - **Burn-on-claim gives the attacker ~1 online guess per code.** A claim
   consumes the nameplate (GETDEL). A failed PAKE/confirmation burns it; the
   honest peer's claim then fails and the user re-mints. So an attacker racing
@@ -108,10 +108,10 @@ strong key with **only online, rate-limited, single-shot** attackability.
   under load. Mitigation: on `pair-create`, the server already retries minting
   on NX-collision (`on_pair_create`, 4 tries). Keep that; if 900 proves too
   tight under real concurrency, widen `NNN` to 4 digits (nameplate ~13 bits,
-  password unchanged) — a one-line vocab change. **DECISION FOR REVIEW: ship
+  password unchanged): a one-line vocab change. **DECISION FOR REVIEW: ship
   900 and monitor, or pre-emptively widen.**
 
-**Alternative — Option B (dedicated nameplate token):** keep the full
+**Alternative: Option B (dedicated nameplate token):** keep the full
 `adj-animal-NNN` (21.8 bits) as the password and have the server mint a
 separate short routing token (e.g. a 4-char base32 `nameplate`). Preserves all
 entropy in the PAKE and decouples rendezvous capacity from password entropy,
@@ -126,7 +126,7 @@ for >12-bit passwords forces it.
 ### 3.1 Variant and the identity-string footgun
 
 Use **`Spake2::<Ed25519Group>::start_symmetric`** (RustCrypto `spake2` 0.4.0).
-Symmetric because either peer may initiate (creator or claimer) — same choice
+Symmetric because either peer may initiate (creator or claimer): same choice
 magic-wormhole makes. **Both sides MUST pass the identical `Password` AND the
 identical `Identity`** or they derive two valid-but-different K's with no error
 (indistinguishable from a wrong password). The spike pins the identity to the
@@ -141,11 +141,11 @@ SPAKE2 here is a **single round**: each side computes one outbound element and
 finishes on the peer's element. No A/B role coordination is needed with
 `start_symmetric`.
 
-### 3.2 New socket.io events (additive — old `pair-*` events untouched)
+### 3.2 New socket.io events (additive: old `pair-*` events untouched)
 
 The PAKE rides the existing relay (`on_signal` is already a dumb opaque pipe).
 We reuse `pair-create`/`pair-claim` for rendezvous on the **nameplate**, then
-exchange PAKE bytes as opaque `signal` payloads (preferred — zero new server
+exchange PAKE bytes as opaque `signal` payloads (preferred: zero new server
 code, server stays a dumb relay) OR as dedicated events if telemetry is wanted:
 
 ```
@@ -180,7 +180,7 @@ produces fingerprints that fail the K-keyed confirmation.
 
 ---
 
-## 4. Key confirmation — the actual negative gate (NOT optional)
+## 4. Key confirmation: the actual negative gate (NOT optional)
 
 **SPAKE2 outputs K but does not tell either side the peer derived the same K.**
 A wrong-password peer silently gets a different K; an active relay can inject
@@ -203,7 +203,7 @@ recomputes under its own K. Spike results:
   of its choosing.
 
 This confirmation MAC is **literally `proof_for` for pairing #1, keyed by K
-instead of the not-yet-existing pinned secret** — it folds in the same sorted
+instead of the not-yet-existing pinned secret**: it folds in the same sorted
 DTLS fingerprints (`proof_for`, `cli/src/main.rs` ~470). The whole design is a
 natural extension of C20, not a bolt-on.
 
@@ -223,7 +223,7 @@ The `pair-keep` secret-over-DataChannel step is **removed** from the v2 path.
 This is the same HKDF-info construction already used for the direct-TCP PSK
 (`direct-transport.md` §"Key derivation"), keeping a single,
 auditable KDF pattern. The resulting `secret` drops straight into the existing
-`devices.json` `{name, secret}` store, `channel_of`, and `proof_for` — **no
+`devices.json` `{name, secret}` store, `channel_of`, and `proof_for`: **no
 downstream change**; pairing #2+ keeps working exactly as today.
 
 ### 5.2 MAC the DTLS fingerprints under K (server-MITM-on-enrollment detection)
@@ -232,7 +232,7 @@ The confirmation MAC (§4) already includes the sorted DTLS fingerprints
 `fp_lo, fp_hi`. If the server MITMs the DTLS handshake, the two sides see
 different fingerprint pairs, so their confirmation MACs disagree under the same
 K and the pairing aborts. This makes a **server-MITM on first enrollment
-cryptographically detectable** — the exact protection C20 gives reconnections,
+cryptographically detectable**: the exact protection C20 gives reconnections,
 now extended to pairing #1.
 
 ---
@@ -249,11 +249,11 @@ now extended to pairing #1.
   payloads marks a PAKE-capable client.
 - **Mixed-version pairing:** if exactly one side is `v:1` (old client), the
   pair either (a) refuses with a clear "update to pair securely" message, or
-  (b) — only if a transition window is required — falls back to the legacy
+  (b), only if a transition window is required, falls back to the legacy
   secret-over-DataChannel path **with an explicit, logged downgrade**. See §7:
   the safe default is **refuse the downgrade once both sides are v2**.
 
-### 6.1 Downgrade resistance (critical — the blind spot)
+### 6.1 Downgrade resistance (critical: the blind spot)
 
 A malicious server can strip the `v:2` flag from relayed messages to force the
 old vulnerable path. Therefore:
@@ -270,18 +270,18 @@ old vulnerable path. Therefore:
 
 ---
 
-## 7. Threat model — malicious server, before vs after
+## 7. Threat model: malicious server, before vs after
 
 | Capability of a malicious/compromised signaling server | Before (today) | After (PAKE v2) |
 |---|---|---|
-| See the spoken code | **Yes** (knows whole code) | **No** — sees only the nameplate; password never sent |
-| Read the pinned secret on FIRST pairing | **Yes** (DTLS-MITM + secret over DataChannel) | **No** — secret = HKDF(K), K not derivable, never transmitted |
-| MITM the first-pairing DTLS session undetected | **Yes** | **No** — fingerprints bound into K-keyed confirmation MAC; mismatch aborts |
-| Silently substitute its own key | **Yes** (it is an endpoint of each DTLS session) | **No** — `[gate:mitm]`: substitution fails confirmation |
+| See the spoken code | **Yes** (knows whole code) | **No**: sees only the nameplate; password never sent |
+| Read the pinned secret on FIRST pairing | **Yes** (DTLS-MITM + secret over DataChannel) | **No**: secret = HKDF(K), K not derivable, never transmitted |
+| MITM the first-pairing DTLS session undetected | **Yes** | **No**: fingerprints bound into K-keyed confirmation MAC; mismatch aborts |
+| Silently substitute its own key | **Yes** (it is an endpoint of each DTLS session) | **No**:`[gate:mitm]`: substitution fails confirmation |
 | Read the secret on RECONNECT (pair #2+) | No (C20 proof) | No (unchanged) |
 | Online-guess the password | n/a (had the code) | **~1 guess/code** (burn-on-claim) + 5/min rate limit |
-| Offline brute-force the password | n/a | **Impossible** — K never transits |
-| Deny service (force retry/fallback) | Yes | **Yes** (unavoidable for a relay) — but never drops auth |
+| Offline brute-force the password | n/a | **Impossible**: K never transits |
+| Deny service (force retry/fallback) | Yes | **Yes** (unavoidable for a relay): but never drops auth |
 | Force a downgrade to the readable path | n/a | **No** once both are v2 (§6.1) |
 
 **Residual risks the server still has:** denial of service (refuse to relay,
@@ -325,25 +325,25 @@ The pinned device record grows a capability list, **deny-by-default**:
 - **`proof_for(secret, ...)`**: unchanged for reconnect. The PAKE confirmation
   MAC is its pairing-#1 analogue keyed by K.
 - **Direct-TCP PSK** (`direct-transport.md`):
-  `HKDF(secret, "filament-direct-transport-v1")` — unchanged; it now keys off a
+  `HKDF(secret, "filament-direct-transport-v1")`: unchanged; it now keys off a
   secret that was *agreed*, not server-readable, strengthening that path too.
 - **Cross-context separation:** K → secret uses info
   `"filament-pair-pake-v1:pinned-secret"`; the confirmation MAC uses label
   `"filament-pake-confirm-v1"`. Distinct from the channel hash prefix and the
-  proof label — no cross-context key reuse.
+  proof label: no cross-context key reuse.
 
 ---
 
 ## 10. Gates the implementation must ship (each is a hard pass/fail)
 
-1. **mutual-key** — two honest peers with the same code derive the same
+1. **mutual-key**: two honest peers with the same code derive the same
    pinned secret; confirmation passes. (spike: `[gate:mutual-key]` ✓)
-2. **adversarial / server-can't-derive (NEGATIVE — the security test)** — a
+2. **adversarial / server-can't-derive (NEGATIVE, the security test)**, a
    relay/MITM without the password cannot derive K and cannot substitute its
    own key: confirmation MAC fails, pairing aborts, zero secret agreed.
    (spike: `[gate:mitm]`, `[gate:relay-blind]` ✓) *Per the ledger rule, an auth
    feature is VERIFIED only if this negative test exists.*
-3. **wrong-password-burns / no-retry** — a wrong password fails confirmation
+3. **wrong-password-burns / no-retry**: a wrong password fails confirmation
    AND consumes the nameplate, and the creator MUST NOT re-run the PAKE with the
    same password: a failed pairing forces a **re-mint with fresh words**, never
    a retry of the same code. This is what makes the "~1 online guess per code"
@@ -351,14 +351,14 @@ The pinned device record grows a capability list, **deny-by-default**:
    one password. (spike: `[gate:wrong-password]` ✓ for the crypto half; the
    burn-and-no-retry half is server-/client-side, to be gated against the real
    `pair_claim` + creator loop.)
-4. **browser↔CLI interop** — WASM and native derive the same secret from the
+4. **browser↔CLI interop**: WASM and native derive the same secret from the
    same code. (spike: `[gate:browser<->cli interop]` ✓)
-5. **capability deny-by-default** — a device with empty `caps` is refused any
+5. **capability deny-by-default**: a device with empty `caps` is refused any
    gated action; caps cannot be escalated without re-enrollment under K.
-6. **downgrade-refused** — with both sides v2, a server that strips `v:2`
+6. **downgrade-refused**: with both sides v2, a server that strips `v:2`
    cannot force the legacy readable-secret path. (to be gated against a real
    stripping fixture.)
-7. **no-regression** — existing remembered devices reconnect unchanged; C20
+7. **no-regression**: existing remembered devices reconnect unchanged; C20
    proof still holds for pair #2+.
 
 ---
@@ -379,13 +379,13 @@ The pinned device record grows a capability list, **deny-by-default**:
    `cargo build --release --target wasm32-unknown-unknown`); a production build
    via `wasm-pack` + `wasm-opt` and a slimmer KDF surface should shrink it. One
    SPAKE2 op is sub-second (curve25519-dalek). **Risk: bundle size for the web
-   app — measure post-`wasm-opt` before committing the WASM-shared path.**
+   app: measure post-`wasm-opt` before committing the WASM-shared path.**
 4. **Password entropy (the number a reviewer will probe).** The `adj-animal`
    password is 64×64 = 4096 ≈ **12 bits**, so a single online guess succeeds
    with p ≈ 1/4096. magic-wormhole's default words carry ~16 bits. 12 bits is
    plausibly fine here given **burn-on-claim (1 guess/code) + 5 claims/min
    rate-limit**, but it is the load-bearing number. **DECISION FOR REVIEW:
-   accept 1/4096, or widen the wordlists (e.g. 256×256 → 16 bits) — a wordlist
+   accept 1/4096, or widen the wordlists (e.g. 256×256 → 16 bits): a wordlist
    change, no protocol change.** Note this is the *password* entropy; it is
    independent of, and more security-relevant than, the nameplate entropy in #5.
 5. **Nameplate entropy (§2.2).** Ship 900-value (~9.8-bit) nameplate and
@@ -408,13 +408,13 @@ The pinned device record grows a capability list, **deny-by-default**:
 
 ## 12. Go / No-Go
 
-- **`spake2` crate: GO** (0.4.0, RustCrypto) — builds native + wasm32, derives
+- **`spake2` crate: GO** (0.4.0, RustCrypto): builds native + wasm32, derives
   matching K, fails correctly on wrong password. Caveat: unaudited (risk #1).
-- **WASM-shared browser path: GO** — WASM↔native interop proven
+- **WASM-shared browser path: GO**: WASM↔native interop proven
   (`[gate:browser<->cli interop]`). Browser and CLI can share ONE SPAKE2
-  implementation. (The pre-approved CLI-first fallback is **not needed** — but
+  implementation. (The pre-approved CLI-first fallback is **not needed**: but
   gate the final call on the post-`wasm-opt` bundle size, risk #3.)
-- **Overall approach: GO** — the magic-wormhole model (code-split → SPAKE2 over
+- **Overall approach: GO**: the magic-wormhole model (code-split → SPAKE2 over
   signaling → key-confirmation with DTLS-fingerprint binding → HKDF to the
   pinned secret) closes the first-pairing MITM gap, is strictly additive, and
   composes with `channel_of`/`proof_for`/direct-TCP unchanged.

@@ -1,9 +1,9 @@
 ---
 name: lab
-description: Drive the tunlion networking dev-lab — reproducible "lab as code" using Linux network namespaces. Bring up two-node topologies over pluggable link carriers (pipe/udp/wg/tunlion), ping/iperf/curl across the tunnel, inject loss/latency/stall faults, and tear down with no leaks. Use when the user wants to develop or test tunlion L3 (TUN-over-data-channel), compare a WireGuard vs tunlion data path, reproduce a stalled/flapping tunnel for transport-resilience work, or build small networking experiments on this host. Triggers: "the lab", "lab up", "spin up two nodes", "ping across the tunlion link", "test L3 / serve_tun", "wireguard vs tunlion", "stall the tunnel".
+description: Drive the tunlion networking dev-lab, reproducible "lab as code" using Linux network namespaces. Bring up two-node topologies over pluggable link carriers (pipe/udp/wg/tunlion), ping/iperf/curl across the tunnel, inject loss/latency/stall faults, and tear down with no leaks. Use when the user wants to develop or test tunlion L3 (TUN-over-data-channel), compare a WireGuard vs tunlion data path, reproduce a stalled/flapping tunnel for transport-resilience work, or build small networking experiments on this host. Triggers: "the lab", "lab up", "spin up two nodes", "ping across the tunlion link", "test L3 / serve_tun", "wireguard vs tunlion", "stall the tunnel".
 ---
 
-# lab — tunlion networking dev-lab
+# lab: tunlion networking dev-lab
 
 A reproducible **lab as code** (netlab-inspired, no heavy deps). Nodes are Linux
 **network namespaces** on this host; links are **pluggable providers**. The same
@@ -42,7 +42,7 @@ Full reference: `lab/README.md` relative to the checkout. Resources:
   `TUNLION_CONFIG_DIR` identities only. Verify the carrier's binary path and the
   checkout's target directory before execution; do not assume the installed
   production binary is the test artifact. Record source head and binary hash.
-- Always `lab down` (or `lab down --all`) when finished — teardown is leak-free
+- Always `lab down` (or `lab down --all`) when finished: teardown is leak-free
   and idempotent.
 
 ## Commands (all accept `--json` for machine-readable output)
@@ -63,7 +63,7 @@ lab/lab down [<lab>] [--all] [--purge-logs]
 
 - `<topology>`: a name under `lab/topologies/` (`two-nodes`, `wg-pair`,
   `filament-l3`) or a path to a YAML/JSON file.
-- `--link`: override the carrier — `pipe` (veth baseline), `udp` (userspace UDP),
+- `--link`: override the carrier:`pipe` (veth baseline), `udp` (userspace UDP),
   `wg` (real WireGuard), `tunlion` (tunlion data channel).
 - `fault value` examples: `lab fault loss two-nodes 20` (20%),
   `lab fault latency two-nodes delay=80ms`, `lab fault bandwidth two-nodes rate=1mbit`,
@@ -110,7 +110,7 @@ sudo lab/lab down --all --purge-logs    # tears down every lab + sweeps strays
   read `rtt_ms.avg` or `received_mbps`).
 - The `tunlion` carrier needs a few seconds to wire (data channel + relays);
   `up` waits for the path and `probe ping` retries. A first ping may still need
-  a moment — re-run `probe ping` if it transiently fails.
+  a moment: re-run `probe ping` if it transiently fails.
 - If `doctor` reports a missing tool/module, surface its install hint rather than
   forcing the carrier; offer a different `--link` if appropriate.
 - Always tear down when done.

@@ -1,13 +1,13 @@
-# C30 — The convergent session: ending the lost-emit disease class
+# C30: The convergent session: ending the lost-emit disease class
 
 Status: DESIGN (approved direction 2026-06-07; implementation follows
-cli-v0.2.1-beta.2). Companion to `resilience-cli.md` (the instances) — this
+cli-v0.2.1-beta.2). Companion to `resilience-cli.md` (the instances): this
 is the cure for the class.
 
 ## The disease, named precisely
 
 Five incidents in one day of live multi-device testing, every one the same
-shape — **session state held in N places, transitions edge-triggered, one
+shape: **session state held in N places, transitions edge-triggered, one
 lost edge = permanent divergence**:
 
 | Incident | Lost state | Bespoke belt that patched it |
@@ -52,11 +52,11 @@ if digest(desired) != digest(confirmed) or confirmed is stale (> 30 s):
 Key properties:
 
 - **Idempotent + full-state**: a sync can be applied twice, applied late, or
-  applied after any number of losses — the result is the same. No ordering,
+  applied after any number of losses: the result is the same. No ordering,
   no per-transition acks, no "did my join land?".
 - **The digest closes the loop on the server's beliefs.** The ack carries
   what the server actually holds for this sid: `{room, channels: n, lease
-  epoch}` — phase 2 adds a roster hash. The client never assumes; it
+  epoch}`; phase 2 adds a roster hash. The client never assumes; it
   compares.
 - **The old events remain as fast-path hints** (`peer-joined`, `known-peer`,
   `pair-used` keep UX snappy). The sync loop is the guarantee underneath.
@@ -66,21 +66,21 @@ Key properties:
 
 | Today's belt | Fate under C30 |
 |---|---|
-| rejoin belt (#14) | deleted — room is in `desired`, every sync re-ensures it |
-| subscribeKnown + ack-retry + 45 s reconcile + debounce (C28) | deleted — channels are in `desired` |
-| pair-create lease refresh (C24 server half) | absorbed — every sync refreshes the lease |
-| G-k quiet-exit | generalized — recv's exit reads the converged roster ("digest says alone"), not the absence of an event |
+| rejoin belt (#14) | deleted: room is in `desired`, every sync re-ensures it |
+| subscribeKnown + ack-retry + 45 s reconcile + debounce (C28) | deleted, channels are in `desired` |
+| pair-create lease refresh (C24 server half) | absorbed, every sync refreshes the lease |
+| G-k quiet-exit | generalized: recv's exit reads the converged roster ("digest says alone"), not the absence of an event |
 | `welcome`-handler re-subscribes (CLI ×3 call sites) | deleted |
 
-### Phase 2 — roster digest
+### Phase 2: roster digest
 
 The sync ack adds `peers: hash(sorted sids in your room + your channel
 matches)`. A client whose local roster hash disagrees re-fetches the roster
 (one `who` request) and reconciles tiles/links. A missed `peer-left` or
-`known-peer-left` now self-corrects within one tick — the entire G-k family,
+`known-peer-left` now self-corrects within one tick: the entire G-k family,
 structurally gone.
 
-### Phase 3 — link-level mini-sync (peer ↔ peer)
+### Phase 3: link-level mini-sync (peer ↔ peer)
 
 The same model one level down, over the DataChannel, every ~10 s:
 
@@ -111,7 +111,7 @@ Playwright runs: `?telLoss=0.3`.)
 
 ## Implementation order
 
-1. Server `sync` handler (idempotent ensure + digest ack) — additive, old
+1. Server `sync` handler (idempotent ensure + digest ack): additive, old
    clients unaffected.
 2. CLI `session` module; recv/up/send/pair loops swap their belts for it.
 3. Browser `lib/session.js`; useTunlion swaps its belts.

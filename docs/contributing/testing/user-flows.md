@@ -46,24 +46,24 @@ flag; this table will rot too.
 
 Disjoint paths so three people can work at once without a merge fight.
 
-**rig-verifier — `experiments/ux/**`.** The bash rig, Linux only, and that limit
+**rig-verifier:`experiments/ux/**`.** The bash rig, Linux only, and that limit
 is now explicit rather than accidental: it covers behaviour, not platform. Verb
 rename, delete scenario 07, convert seeded scenarios to `pair_two`, update the
 scenario table in `README.md`. The rig keeps its second job, driving asciinema
 for the gallery, which is presentation and does not need assertions.
 
-**new-renewer — Playwright, replacing `experiments/ux/web-scenarios.sh`.** The
+**new-renewer: Playwright, replacing `experiments/ux/web-scenarios.sh`.** The
 cli↔web scenarios 08, 09 and 10. Frontend changes are Playwright-verified here
 as a standing rule, so the browser half of the rig should not be bash.
 
-**crypto-guy — `cli/tests/capability_*.rs`.** The security cells, which are the
+**crypto-guy:`cli/tests/capability_*.rs`.** The security cells, which are the
 ones a UX rig is least able to judge. Highest priority is the revoked ×
 direct-blocked-fallback cell (#172), which is the 1.0.0 gate and is currently
 untested. Then: an expired invitation is refused as expired, a spent single-use
 invitation is refused as spent, and a delegated ceiling holds against a signed
 join-key cap rather than against the party being bounded.
 
-**chief-ux — `cli/tests/surface_*.rs`.** Snapshot tests of the non-interactive
+**chief-ux:`cli/tests/surface_*.rs`.** Snapshot tests of the non-interactive
 surface: help text, the banner, error messages, exit codes. Cheap, runs on all
 three platforms in the existing matrix.
 

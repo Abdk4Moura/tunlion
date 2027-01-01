@@ -111,7 +111,7 @@ carries its own ratchet for the same reason.
 `main.rs` first, at 97. That is where the user-facing flows are and where every
 bug above came from. The candidates in order:
 
-1. process liveness and daemon control (`daemon_alive`, spawn, detach) — three
+1. process liveness and daemon control (`daemon_alive`, spawn, detach): three
    bugs already, and the smallest genuinely portable surface: "is this pid our
    daemon", "start a detached daemon writing to this log".
 2. the ctl channel, which the armed-set change should mostly delete.

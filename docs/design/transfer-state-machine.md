@@ -1,9 +1,9 @@
-# Transfer link liveness — state machine
+# Transfer link liveness: state machine
 
 The status of one link carrying an in-flight transfer, as judged by the
 bytes-moved stall watchdog. Modeling it explicitly (rather than inferring it from
-scattered fields) makes a whole class of bug — *judging a still-establishing link
-by the flowing-transfer threshold* — **unrepresentable**.
+scattered fields) makes a whole class of bug, *judging a still-establishing link
+by the flowing-transfer threshold*: **unrepresentable**.
 
 Source: `cli/src/resilience.rs` (`Liveness`, `LiveObs`, `classify`,
 `phase_threshold`, `decide_stall_action`). Mirrors
@@ -20,7 +20,7 @@ number:
   few seconds.
 
 Charging an establishing link the tight flowing threshold (6 s) made the watchdog
-tear it down and rebuild it — and the rebuild's setup *also* exceeded 6 s, so it
+tear it down and rebuild it: and the rebuild's setup *also* exceeded 6 s, so it
 looped forever and delivered **zero bytes** (the exact hang the watchdog exists to
 prevent). The fix: the timeout is a property **of the phase**, chosen in exactly
 one place (`classify` / `phase_threshold`).
@@ -55,17 +55,17 @@ Inputs each tick (`LiveObs`): `in_flight`, `transport_up`, `flowed`
 
 States: `Idle · Establishing · Flowing · Stalled`.
 
-- `Idle` — nothing in flight; not watched.
-- `Establishing` — in flight, **no first byte yet** (no transport, or transport up
+- `Idle`: nothing in flight; not watched.
+- `Establishing`: in flight, **no first byte yet** (no transport, or transport up
   but pre-first-byte). Judged ONLY by `GRACE`. A link here can never be `Flowing`.
-- `Flowing` — a byte moved within the `STALL` window. Healthy.
-- `Stalled` — no progress past the phase's threshold → drive the ladder.
+- `Flowing`: a byte moved within the `STALL` window. Healthy.
+- `Stalled`: no progress past the phase's threshold → drive the ladder.
 
 `phase_threshold(flowed)` = `GRACE` if `!flowed` else `STALL`. This single mapping
 is the invariant: **a not-yet-flowed link is never judged by `STALL`.**
 
 After any repair the new transport reports `flowed = false`, so the machine
-re-enters `Establishing` and the generous grace applies again — which is what
+re-enters `Establishing` and the generous grace applies again: which is what
 breaks the destructive repair loop.
 
 ## 2. Correction ladder (once `Stalled`)
@@ -89,24 +89,24 @@ re-firing; observed progress clears the episode (`note_progress`).
 - The threshold is selected by phase inside `classify`; no call site picks a
   threshold, so "establishing judged by `STALL`" cannot occur.
 - A link with no transport is always `Establishing` (the *establishment* watchdog
-  C3 / `Ev::Stuck` owns "never connects"), never `Stalled` — the bytes watchdog
+  C3 / `Ev::Stuck` owns "never connects"), never `Stalled`: the bytes watchdog
   never repairs a link that has nothing to repair.
 - `classify` is pure and memoryless: the phase is a function of the observation,
   so there is no stored phase that can drift into a contradictory combination.
 
 ## Knobs
 
-- `TUNLION_STALL_MS` — flowing-transfer no-progress threshold (default 6 000).
-- `TUNLION_ESTABLISH_GRACE_MS` — before-first-byte grace (default 45 000; never
+- `TUNLION_STALL_MS`: flowing-transfer no-progress threshold (default 6 000).
+- `TUNLION_ESTABLISH_GRACE_MS`: before-first-byte grace (default 45 000; never
   below `stall_ms`).
 
 ## Faults this maps to
 
-- **0%/N% establishment loop on a high-RTT relay** — FIXED: `Establishing` uses
+- **0%/N% establishment loop on a high-RTT relay**: FIXED:`Establishing` uses
   `GRACE`; the repair loop can't form (beta.12, `cli-v0.2.1-beta.12`). Reproduced
   with `tc netem delay` and verified.
 - **Mid-transfer stall on a *direct* high-RTT link (NAT rebind / drop), recovery
-  wedges** — under investigation: the recovery/resume path after a flowing link
+  wedges**: under investigation: the recovery/resume path after a flowing link
   drops, distinct from the establishment loop above.
 
 ## Tests

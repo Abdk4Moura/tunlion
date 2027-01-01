@@ -17,7 +17,7 @@ networking layer, the CLI, and any UI all depend on this and nothing else.
 | Method | Path                | Returns |
 |--------|---------------------|---------|
 | GET    | `/api/config`       | `{ signaling: "socketio"\|"firebase", iceServers: RTCIceServer[], firebase: object\|null, chunkSize: number }` |
-| GET    | `/api/room`         | `{ room: string }` — stable default room derived from caller IP |
+| GET    | `/api/room`         | `{ room: string }`: stable default room derived from caller IP |
 | GET    | `/api/health`       | `{ ok: true }`, process liveness only (never consults Redis) |
 | GET    | `/health`           | readiness for monitors: 200 `{ ok: true, redis: "up"\|"not-configured" }`, 503 `{ ok: false, redis: "down" }` when the configured Redis does not answer a PING. An explicit route, never the SPA fallback |
 | GET    | `/` and `/rooms/:id`| the SPA (`index.html`) |
@@ -34,25 +34,25 @@ against both; a change here lands in both, with a conformance test.
 
 **client → server**
 - `join`   `{ room, name }`
-- `signal` `{ to, data }`  — relay `data` to peer whose id == `to`
+- `signal` `{ to, data }`: relay `data` to peer whose id == `to`
 - `leave`  `{}`
-- `subscribe` `{ channels: [sha256hex] }` — C12: raise known-device presence
-  channels. A channel id is `sha256("filament-pair:" + secret)` — the server
+- `subscribe` `{ channels: [sha256hex] }`: C12: raise known-device presence
+  channels. A channel id is `sha256("filament-pair:" + secret)`: the server
   never sees a secret, only meeting points. Re-send on every reconnect (a
   fresh sid loses its subscriptions). Implemented by the CLI AND the browser
-  (`lib/devices.js`): acknowledgement is mutual by construction — presence
+  (`lib/devices.js`): acknowledgement is mutual by construction, presence
   only lights up when both holders raise the same channel.
-- `sync` `{ v:1, room, name, uid, channels: [sha256hex] }` — C30: the
+- `sync` `{ v:1, room, name, uid, channels: [sha256hex] }`: C30: the
   convergent session's ONE idempotent emit, carrying the client's full
   desired session state. The server ensures membership (join flow only if
   the room changed), unions subscriptions, refreshes the lease, and replies
   with its digest `{ v:1, ok, room, channels, lease }` BOTH as the socket.io
   ack and as a `synced` event (the Rust client consumes events only). The
   old events above remain the fast path; clients re-sync whenever desired ≠
-  confirmed or confirmed is stale (30 s) — no single emit is load-bearing.
+  confirmed or confirmed is stale (30 s): no single emit is load-bearing.
   Phase 2: the digest also carries `peers` (welcome-shaped roster of the
-  caller's room, excluding self, sorted by sid, capped 32; only on ok:true)
-  — clients reconcile it so missed peer-joined/left self-correct.
+  caller's room, excluding self, sorted by sid, capped 32; only on ok:true):
+  clients reconcile it so missed peer-joined/left self-correct.
 
   **This reconciliation carries a TRANSPORT-RECOVERY obligation it was not
   designed for. Read this before changing its cadence or its adopt path.**
@@ -62,7 +62,7 @@ against both; a change here lands in both, with a conformance test.
   `fetch_config` network round trip, and on failure `main.rs` logs it and the
   loop moves on. `expired_direct` has already reaped the pending, so the
   trigger is consumed and no successor exists. What actually recovers the
-  transfer at that point is roster re-adoption — a mechanism added to fix a
+  transfer at that point is roster re-adoption, a mechanism added to fix a
   *signaling* defect (a client discarding this digest roster), never tuned,
   measured or documented as transport recovery.
 
@@ -83,13 +83,13 @@ against both; a change here lands in both, with a conformance test.
   peer known only via `channel` unless the digest's `channel_peers` reaches
   the adopt path. Both gaps are load-bearing, not incidental.
 - DataChannel control `{ type:"state", v:1, transfers:{id:bytes}, trusted,
-  away }` — C30 phase 3, sent every ~10 s per open link by both ends.
+  away }`: C30 phase 3, sent every ~10 s per open link by both ends.
   Receivers correct divergence: re-offer (resume) a "complete" transfer the
   peer holds short; re-prove once on trusted:false; clear away-marks on any
-  state ping (frozen peers can't ping). Additive — unknown types ignored.
+  state ping (frozen peers can't ping). Additive, unknown types ignored.
 
 **server → client**
-- `welcome`     `{ id, peers: [{ id, name }] }` — your id + who's already here.
+- `welcome`     `{ id, peers: [{ id, name }] }`: your id + who's already here.
   `id` is mandatory. The Flask relay always emits the Socket.IO sid at
   `backend/signaling.py:391`, and the Firebase adapter always emits its local
   id at `frontend/src/lib/signaling.js:161`; there is no supported welcome
@@ -101,21 +101,21 @@ against both; a change here lands in both, with a conformance test.
 - `peer-joined` `{ id, name }`
 - `peer-left`   `{ id }`
 - `signal`      `{ from, data }`
-- `known-peer`  `{ id, name, uid, channel }` — C12: a fellow subscriber of
+- `known-peer`  `{ id, name, uid, channel }`: C12: a fellow subscriber of
   `channel` is online (sent to BOTH sides, regardless of rooms). Signals to
-  that sid relay normally — links form room-lessly.
+  that sid relay normally: links form room-lessly.
 - `known-peer-left` `{ id, channel }`
 
 Convention: the **newer** peer always initiates the WebRTC offer.
 
 ### Rooms / discovery (REST)
-- `GET /api/room` → `{ room, network: "ipv4"|"ipv6"|"raw", scope: "auto" }` —
+- `GET /api/room` → `{ room, network: "ipv4"|"ipv6"|"raw", scope: "auto" }`,
   the **auto** room: everyone on the same network lands here automatically
   ("people near you"). IPv6 is grouped by /64 prefix, IPv4 by public address.
-- `GET /api/room/code` → `{ code, room, scope: "code" }` — a short human code to
+- `GET /api/room/code` → `{ code, room, scope: "code" }`: a short human code to
   pair **across** networks (different WiFi / mobile data).
 
-## UI contract — `useTunlion()`
+## UI contract: `useTunlion()`
 
 The UI imports `useTunlion()` and renders from its return value. It must not
 touch the socket, Firestore, or RTCPeerConnection directly.
@@ -181,7 +181,7 @@ touch the socket, Firestore, or RTCPeerConnection directly.
 - A `send` transfer is `offered` until the peer accepts, then `transferring` → `complete`, or `declined`.
 - `paused` = the link dropped mid-transfer but it CAN resume (the sender still
   holds the file / the receiver still holds the partial bytes). It resumes
-  automatically on re-pair — show a frozen progress bar + "resumes on
+  automatically on re-pair: show a frozen progress bar + "resumes on
   reconnect"; allow **clear** to abandon it.
 
 ### Signaling additions for resume
@@ -231,60 +231,60 @@ touch the socket, Firestore, or RTCPeerConnection directly.
 - Names are human labels, not identities: duplicates are allowed; ownership
   and pairing are keyed by the token/uid (and pairing secrets), not the name.
 
-### Part A — `peer.route` (the privacy/trust signal)
+### Part A: `peer.route` (the privacy/trust signal)
 Once a peer connects, `route` tells you the **physical path** ICE chose:
-- `"local"` — host↔host, straight across the LAN; **bytes never hit the internet**.
-- `"direct"` — peer-to-peer over the internet (NAT-traversed, no relay).
-- `"relayed"` — falling back through a TURN relay.
+- `"local"`: host↔host, straight across the LAN; **bytes never hit the internet**.
+- `"direct"`: peer-to-peer over the internet (NAT-traversed, no relay).
+- `"relayed"`: falling back through a TURN relay.
 Surface it on the peer tile (e.g. a small badge: `⟶ local` / `⟶ direct` / `⟶ relayed`).
 
-### Declared absences — `brb` / `back` (C21)
+### Declared absences: `brb` / `back` (C21)
 Control messages over the DataChannel (additive; unknown types are ignored):
-- `{ type: "brb", ttl: 120 }` — "I'm stepping away; hold the line for ttl
+- `{ type: "brb", ttl: 120 }`: "I'm stepping away; hold the line for ttl
   seconds." The browser broadcasts it on `visibilitychange → hidden` (a
   mobile file picker hides the whole tab). Receivers extend their disconnect
   grace / rejoin window to the declared ttl (capped 300 s) and suppress
   failure-path messaging.
-- `{ type: "back" }` — absence over; any other traffic implies it too.
+- `{ type: "back" }`: absence over; any other traffic implies it too.
 Waits become *informed*: longer when promised, shorter (45 s default) when a
 peer vanishes without a word.
 
-### Known devices — `pair-keep` / `pair-proof` (C12/C20)
+### Known devices: `pair-keep` / `pair-proof` (C12/C20)
 Control messages over the DataChannel; the browser implements both sides
 (`lib/devices.js`), mirroring the CLI byte-for-byte:
-- `{ type: "pair-keep", secret }` — "remember me." Sent by a `--remember`
+- `{ type: "pair-keep", secret }`: "remember me." Sent by a `--remember`
   sender after connect. The receiver persists `{name, secret}` (browser:
   localStorage `filament-known-devices`) and immediately `subscribe`s the
-  derived channel — from then on either side coming online finds the other
+  derived channel: from then on either side coming online finds the other
   through `known-peer`, no rooms, no codes. Acknowledgement is MUTUAL:
   a stored-but-unreciprocated secret does nothing (one-sided waving was the
   iPad↔CLI reconnect failure observed live 2026-06-07).
-- `{ type: "pair-proof", mac }` — trust, asserted per link.
+- `{ type: "pair-proof", mac }`: trust, asserted per link.
   `mac = HMAC-SHA256(secret, "filament-proof2:{proverUid}|{loUid}|{hiUid}|{loFp}|{hiFp}")`
   where uids and the two DTLS `a=fingerprint:` values (trimmed, uppercased)
   are sorted lexicographically. Binding to fingerprints means a channel
-  MITM'd by anyone — including the signaling server — fails verification.
+  MITM'd by anyone, including the signaling server, fails verification.
   Both sides prove; each verifies against every stored secret. Cross-impl
   parity is pinned by test vectors (cli `proof_matches_browser`, gate 16).
-- `{ type: "pair-keep-ack", ok }` — C27: the HUMAN's answer to pair-keep.
+- `{ type: "pair-keep-ack", ok }`: C27: the HUMAN's answer to pair-keep.
   Remembering is a trust grant, so the browser asks (consent banner) instead
   of auto-storing; the CLI answers from its `--remember` flag. On `ok:false`
-  the offering sender DISCARDS its stored half ("declined to be remembered")
-  — a kept-but-unreciprocated secret is exactly the one-sided dead weight
+  the offering sender DISCARDS its stored half ("declined to be remembered"):
+  a kept-but-unreciprocated secret is exactly the one-sided dead weight
   C12 cured. Silence (old clients) keeps legacy sender-stores behavior.
-- `{ type: "pair-proof-ack", ok }` — C27: the verifier's verdict on a proof.
-  `ok:false` means "never met you" — the prover drops its expectation for
+- `{ type: "pair-proof-ack", ok }`: C27: the verifier's verdict on a proof.
+  `ok:false` means "never met you": the prover drops its expectation for
   that link and tells the user to re-pair, instead of forever claiming an
   acquaintance the other side has no memory of.
 
 #### The `tunlion pair` ceremony
 A dedicated pairing-only flow (`tunlion pair [code] [--name X]`) that runs the
-`pair-keep`/`pair-keep-ack` exchange and exits — no file moves. One side mints a
+`pair-keep`/`pair-keep-ack` exchange and exits: no file moves. One side mints a
 one-time code (the **creator**); the other **claims** it. On connect exactly one
 fresh 64-hex secret crosses the link, by a single rule layered on the line-50
 WebRTC convention:
 - the **creator** sends `{type:"pair-keep", secret}` the moment the peer is
-  ready — it is always the one that hands the secret over;
+  ready: it is always the one that hands the secret over;
 - the **claimer** waits **3 s** and only then hands over ITS secret as a
   fallback, because browsers (and legacy peers) never initiate the keep. So a
   CLI↔CLI pair settles on the creator's secret; a browser-creator pair settles
@@ -292,7 +292,7 @@ WebRTC convention:
 Consent is mutual per C27: the browser asks (banner); a running `tunlion pair`
 IS consent and acks `{type:"pair-keep-ack", ok:true}` automatically. On `ok`
 both sides store `{name, secret}` (CLI: `devices.json`; browser: localStorage
-`filament-known-devices`) and subscribe the derived channel — "mutually
+`filament-known-devices`) and subscribe the derived channel: "mutually
 remembered". `--name` sets the local petname (a local alias; the secret is the
 identity).
 
@@ -700,20 +700,20 @@ the opaque relay like `direct`; stripping it only selects the old behaviour.
 
 ### One-time pairing (#11)
 `generateCode()` mints a **speakable, single-use** code (`clever-lynx-63`; or
-pass a custom keyword — collisions are rejected). Say it aloud; the other side
+pass a custom keyword: collisions are rejected). Say it aloud; the other side
 claims it via `pairWithCode()`. The claim is **atomic and additive**: the code
 burns on first use, the claimer joins the *creator's current room*
-(`roomScope === "pair"` on the claimer), and the creator never moves — nearby
+(`roomScope === "pair"` on the claimer), and the creator never moves, nearby
 detection stays intact. To add another person, mint another code. A second
 claim, or an eavesdropper after the fact, gets `invalid`. Unclaimed codes
 evaporate after 10 minutes.
 
-### Part B — discovery modes
+### Part B: discovery modes
 - `roomScope === "auto"` → "people near you"; show the `network` and that it's automatic.
 - `roomScope === "code"` → show the big `roomCode` to read aloud; offer "back to nearby" (`useAutoRoom`).
 - Provide a "pair with code" entry (calls `pairWithCode`) and a "create code" button (`generateCode`).
 
-### Part C — `localHelper`
+### Part C: `localHelper`
 When `localHelper.available`, optionally show its `peers` as "found on your LAN
 (offline)". It's a presence hint from the native helper; absent by default.
 
@@ -827,11 +827,11 @@ Promoting a session to a remembered relationship. This extends the existing
 `pair-keep` / `pair-keep-ack` control messages (see *Known devices*); v:1
 messages keep their present behaviour exactly.
 
-- `{ type:"pair-keep", v:2, offer_id, secret, name }` — the offer. `offer_id` is
+- `{ type:"pair-keep", v:2, offer_id, secret, name }`: the offer. `offer_id` is
   a fresh 16-hex nonce. `name` is the OFFERER's proposed display name for
   itself; it is a suggestion, never authoritative, and the receiver's petname
   stays local (C12: names are local aliases for secrets).
-- `{ type:"pair-keep-ack", v:2, offer_id, ok }` — the answer. It MUST echo the
+- `{ type:"pair-keep-ack", v:2, offer_id, ok }`: the answer. It MUST echo the
   `offer_id` it answers. An ack whose `offer_id` matches no outstanding offer is
   ignored. A v:1 ack (no `offer_id`) answers the single most recent outstanding
   offer, which is the legacy behaviour.
@@ -852,7 +852,7 @@ Invariants:
   findable and mutually authenticated. It authorizes nothing. A receiver that
   infers any capability from having been remembered is non-conformant.
 
-### `pass` — a Grant to a person key with a device budget
+### `pass`: a Grant to a person key with a device budget
 
 A pass is a widening op in the capability ledger, governed by exactly the L5
 rules that govern `Grant`, plus two restrictions of its own.
@@ -877,7 +877,7 @@ Pass { id, author: key, subject: person_key,
   leaf.
 - **The device budget.** Each distinct `device_pub` appearing in a live `Accept`
   that names this pass consumes one slot. An `Accept` that would take the count
-  past `devices` is refused at ingest, with reason `budget` — distinct from
+  past `devices` is refused at ingest, with reason `budget`: distinct from
   `denied` and from `paused`, because the remedy is "the grantor raises the
   count", not "ask again".
 - **The card is a carrier, not an authority.** The card handed to a person
@@ -1845,7 +1845,7 @@ command that mentions one now carries the LIVE endpoint state:
 - The daemon reconciles `expose.json` on a short tick even where there is no
   unix control socket (Windows), so `expose` is verified on every platform.
 
-## `filament-peerloop::l3` — the overlay library (embedding)
+## `filament-peerloop::l3`: the overlay library (embedding)
 
 The CLI daemon is now a caller of this library, not the owner of a second copy.
 Enable Cargo feature `l3` (it implies `mesh`). The public API is:

@@ -10,12 +10,12 @@
 `filament_peerloop::driver` now owns the engine *runtime* around a receive or
 daemon dispatch, not just a cancellation latch:
 
-- `Cancellation` — the latched, per-call stop request (unchanged).
-- `Readiness` / `ReadyWatch` — a publish-once readiness edge with an awaitable
+- `Cancellation`: the latched, per-call stop request (unchanged).
+- `Readiness` / `ReadyWatch`: a publish-once readiness edge with an awaitable
   half. The dispatch raises it after required setup; a supervisor can wait with
   a bound. A dispatch that returns without publishing reports `NotPublished`,
   never "ready".
-- `Engine<T>` — spawns exactly one dispatch task, owns its `JoinHandle`, and
+- `Engine<T>`: spawns exactly one dispatch task, owns its `JoinHandle`, and
   exposes `ready`, `request_stop`, `stop`, `stop_within` and `wait`. `stop` /
   `wait` consume the engine and join the dispatch's own epilogue. `stop_within`
   borrows instead: on a bound expiry it returns `TimedOut` and **retains** the
@@ -77,7 +77,7 @@ caller: the CLI's process runtime, or the runtime `tunlion-core` creates per
   | `Ended(Ok)` | yes | `Stopped` | the task was joined and returned cleanly |
   | `Ended(Err)` | yes | `Failed` | the task was joined and returned an error (or panicked) |
 
-  A start replaces only `None` / `Ended` — states where the prior task was
+  A start replaces only `None` / `Ended`: states where the prior task was
   actually **joined** and its outcome retrieved. While a stop is claimed
   (`Stopping`) a concurrent start and a concurrent stop both fail with
   `EngineStopping`; a bound expiry (`TimedOut`) refuses a start with
@@ -109,7 +109,7 @@ The loop no longer names a CLI function. The remaining machine-bound sectors
 arrive through grouped capability traits in `recv::ports` (their method count is
 the host-effect surface, not a split target):
 
-- `RecvIdentity` — proof/expose, cert renewal, join-key enrolment, provisional
+- `RecvIdentity`: proof/expose, cert renewal, join-key enrolment, provisional
   identity, device naming/revocation and the fleet host answers. Proof/expose,
   renewal, provisional identity, naming/revocation and the local certificate
   now live in `recv::identity::IdentityService` and `recv::store`, with an
@@ -120,20 +120,20 @@ the host-effect surface, not a split target):
   binding moved to `recv::roster` and `recv::membership`; the fleet rendezvous
   facts moved to `recv::fleet_rv::FleetService` with an explicit announce path
   and route list. The CLI forwards all of them.
-- `RecvStore` — the mutating half of the devices/capability store. Its
+- `RecvStore`: the mutating half of the devices/capability store. Its
   host-neutral implementation now lives in `recv::store`: a `DeviceStore`
   opened on an explicit root implements the whole port (device records, the
   capability store's owner-signed ops, provisional/local identity sidecars).
   The CLI constructs one on its process config directory and forwards, so there
   is one implementation rather than a callback-only wrapper.
-- `RecvServers` — the process effects of the optional inbound servers. The
+- `RecvServers`: the process effects of the optional inbound servers. The
   forward admission protocol moved to `recv::servers::open_forward`; the CLI
   still supplies PTY/exec/sync/mount/ssh primitives through this boundary.
-- `RecvDaemon` — warm links, mounts, bootstraps, reach liveness, revocation
+- `RecvDaemon`: warm links, mounts, bootstraps, reach liveness, revocation
   snapshots and the userspace proxy. The CLI implementation forwards to
   `daemon_ctl`, `revocation_live`, `wg`, `subnet_forward`, `sshd` and
   `proxy_state`.
-- `RecvPrompt` — the code prompt/confirmation and raw-mode guard.
+- `RecvPrompt`: the code prompt/confirmation and raw-mode guard.
 
 `RecvEnv` is the process snapshot the CLI resolves (name, uid, terminal
 interactivity, quiet window, L2/direct posture, consent token).

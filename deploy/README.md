@@ -6,9 +6,9 @@ services**: nothing binds the host's public web ports, the image is built in CI
 scales up/down in seconds.
 
 - **Frontend**: static, served by the Cloudflare Worker `filament` (`tunlion.autumated.com`).
-- **API** — Flask signaling, reached via a **Cloudflare Tunnel** (no open ports).
-- **Redis** — shared room registry + Socket.IO message queue (lets the api scale).
-- **coturn** — self-hosted STUN/TURN (`turn.tunlion.autumated.com:3478`).
+- **API**: Flask signaling, reached via a **Cloudflare Tunnel** (no open ports).
+- **Redis**: shared room registry + Socket.IO message queue (lets the api scale).
+- **coturn**: self-hosted STUN/TURN (`turn.tunlion.autumated.com:3478`).
 
 ```
    browser ───── static SPA ─────► Worker filament (tunlion.autumated.com)
@@ -35,7 +35,7 @@ scales up/down in seconds.
 Zero Trust → Networks → Tunnels → **Create a tunnel** (named, e.g. `tunlion`):
 1. Add a **Public Hostname**: `api.filament.autumated.com` → type `HTTP` →
    URL `api:8000`. (That hostname is the api service on the VPS's compose
-   network — cloudflared runs there.)
+   network: cloudflared runs there.)
 2. Copy the tunnel **token** → it goes in `.env` as `CF_TUNNEL_TOKEN`.
 
 ## 2. Bring the stack up on the VPS (one-time)
@@ -48,7 +48,7 @@ cp .env.example .env
 docker compose up -d
 docker compose ps
 ```
-This starts cloudflared + redis + coturn + 1 api. (api pulls from GHCR — make the
+This starts cloudflared + redis + coturn + 1 api. (api pulls from GHCR, make the
 package public first, step 4, or `docker login ghcr.io` once.) Check:
 - `curl https://api.filament.autumated.com/api/health` → `{"ok":true}`
 - `/api/config` lists your `turn:` server with a fresh `username`/`credential`.
@@ -69,7 +69,7 @@ moving the custom domain to the new Worker first.
 
 ## 4. Auto-deploy the backend (GitHub Actions)
 `.github/workflows/deploy-backend.yml` **builds the image in CI**, pushes it to
-GHCR, then SSHes in to `docker compose pull api && up -d --no-deps api` — only
+GHCR, then SSHes in to `docker compose pull api && up -d --no-deps api`: only
 the tiny api container restarts; cloudflared/redis/coturn are untouched.
 
 - Make the GHCR package **public** once: GitHub → your profile → Packages →
@@ -85,7 +85,7 @@ the tiny api container restarts; cloudflared/redis/coturn are untouched.
   | `DEPLOY_PATH` | `/opt/tunlion` |
   | `DROPLET_PORT` | (optional) default `22` |
 
-## 5. Scaling — fast, up or down
+## 5. Scaling: fast, up or down
 The api is **stateless behind Redis**, so add/remove replicas in seconds:
 ```bash
 cd /opt/tunlion/deploy
@@ -96,19 +96,19 @@ cloudflared round-robins across replicas; any replica can serve any peer (Redis
 shares room state + delivery). To resize a single container instead, bump
 `API_CPUS`/`API_MEM` in `.env` and `docker compose up -d --no-deps api`.
 
-**Reality check on what to scale:** signaling is *cheap* — it only relays small
+**Reality check on what to scale:** signaling is *cheap*, it only relays small
 SDP/ICE messages; the files themselves go peer-to-peer and never touch the
 VPS. One eventlet worker handles thousands of concurrent connections, so the
 api rarely needs replicas. The component that grows with usage is **coturn**
-(it relays real media bytes for hard-NAT peers) — scale that with bandwidth /
+(it relays real media bytes for hard-NAT peers): scale that with bandwidth /
 more relay ports / additional coturn nodes.
 
 For metric-driven *auto*scaling (CPU/conns trigger replica count), point a
-controller at `./scale.sh`, or move to an orchestrator (Swarm/Nomad/k8s HPA) —
+controller at `./scale.sh`, or move to an orchestrator (Swarm/Nomad/k8s HPA),
 the Redis groundwork here makes the api ready for it.
 
 ## 6. Verify end-to-end
-1. Open `https://tunlion.autumated.com` in two devices — tiles appear.
+1. Open `https://tunlion.autumated.com` in two devices: tiles appear.
 2. Send a file.
 3. Route badge: `LAN` / `P2P` / `RELAY`. Force a relay across two networks to
    exercise coturn.
@@ -149,7 +149,7 @@ alerts every time it has to. The fix only lasts as long as those processes: the
 alert exists to ask why the shield went missing, not to announce that it is back.
 
 ## TURN reachability
-Clients are handed the **raw VPS IP** for TURN (not the `turn.` hostname —
+Clients are handed the **raw VPS IP** for TURN (not the `turn.` hostname,
 it's orange-clouded behind Cloudflare, which can't proxy TURN). coturn listens
 on **:3478 and :443** (udp+tcp, public IP only via `--listening-ip`): the :443
 fallback passes strict mobile/corporate networks that block odd ports. For the
@@ -160,7 +160,7 @@ issue a cert for it.
 - Every container is capped via `.env` (`API_MEM`, `COTURN_CPUS`, …). Defaults
   total well under what's free; raise them as load grows.
 - The API runs gunicorn's **eventlet** worker (`gunicorn<24`, which still bundles
-  it). eventlet logs a deprecation warning — harmless.
+  it). eventlet logs a deprecation warning, harmless.
 - TURN credentials are **ephemeral** (time-limited HMAC); the browser never holds
   a standing TURN password. Keep `FIL_TURN_SECRET` secret. `.env` is gitignored.
 - coturn never gets the secret on its command line (where `ps` and

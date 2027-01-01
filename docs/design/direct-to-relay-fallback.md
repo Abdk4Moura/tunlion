@@ -6,8 +6,8 @@
 
 `bring_up_to_known` (l2.rs:983) unconditionally races a direct-QUIC dial against
 WebRTC. When direct-quic binds (i.e. the local host has a usable network
-interface) but the resulting L2 stream fails or stalls — common on virtualized /
-hyperkit / hostile NAT environments — the user gets a hard 45s timeout error
+interface) but the resulting L2 stream fails or stalls, common on virtualized /
+hyperkit / hostile NAT environments: the user gets a hard 45s timeout error
 ("couldn't establish a link") with no automatic fallback.
 
 The product promise is "it just connects so long as both are up" (Tailscale-style
@@ -83,7 +83,7 @@ The `Relaying` state is new. The model must verify that:
 1. Every establisher eventually transitions from `L2Pending` to either `L2Open`
    or `Relaying -> L2Open`
 2. No deadlocks (the WebRTC transport must still be available when fallback
-   fires — it must not have been closed by the direct-QUIC win)
+   fires: it must not have been closed by the direct-QUIC win)
 3. The fallback preserves pairwise authentication (identity proof over relay
    must match the identity proof that direct-QUIC would have produced)
 
@@ -112,7 +112,7 @@ direct-quic stall to verify fallback (future test, not part of this design).
 
 ## Non-goals (for this PR)
 
-- Relay fallback for file transfer (send/recv) — this is a separate transport
+- Relay fallback for file transfer (send/recv): this is a separate transport
   decision
 - Relay fallback for daemon-to-daemon links (those are already warm-held)
 - TURN relay server provisioning (production already has `turn:tunlion.autumated.com:3478`)
@@ -121,7 +121,7 @@ direct-quic stall to verify fallback (future test, not part of this design).
 ## CI caveat: macOS hyperkit runner
 
 The macOS ARM64 GitHub runner uses hyperkit virtualization with a bridge
-network that blocks ALL transports — direct-quic AND WebRTC srflx/relay
+network that blocks ALL transports: direct-quic AND WebRTC srflx/relay
 candidates (proven by 5-run empirical measurement, July 2026). The relay path
 relies on ICE srflx candidates which require a routable host candidate; on
 hyperkit the bridge IP (192.168.64.x) is local-only and the STUN-reflexive

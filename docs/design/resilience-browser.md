@@ -2,20 +2,20 @@
 
 Tunlion has three interacting state machines:
 
-1. **Room / signaling** — `signaling.py` (server) + `signaling.js` (client). Tracks
+1. **Room / signaling**:`signaling.py` (server) + `signaling.js` (client). Tracks
    who is in a room and relays opaque WebRTC payloads. Convention: roles are
    assigned by a deterministic tiebreaker (see #1), not by join order.
-2. **Per-peer negotiation** — `webrtc.js` `PeerLink`: `new → offer/answer/ICE →
+2. **Per-peer negotiation**: `webrtc.js` `PeerLink`: `new → offer/answer/ICE →
    connected → (disconnected) → failed/closed`.
-3. **Per-file transfer** — `webrtc.js`: `offered → transferring → complete |
+3. **Per-file transfer**: `webrtc.js`: `offered → transferring → complete |
    declined | failed`.
 
 Most flakiness lives in the *seams* between these, and reconnection stresses
-every seam at once. This doc records each failure mode we found and fixed —
-problem, then solution — so the reasoning isn't lost.
+every seam at once. This doc records each failure mode we found and fixed,
+problem, then solution: so the reasoning isn't lost.
 
 > The Rust CLI (`../cli/`) reimplements the client side of this protocol and
-> keeps its own ledger — including which of the 11 fixes below it has and
+> keeps its own ledger: including which of the 11 fixes below it has and
 > hasn't earned yet: [`resilience-cli.md`](resilience-cli.md).
 
 ---
@@ -70,14 +70,14 @@ held in `_pendingCandidates` and flushed by `_flushCandidates()` right after
 reconnect.
 
 **Problem.** `upsertPeer` **added if missing**. But a closed `PeerLink`'s async
-callbacks still fired afterward — `_detectRoute` reschedules via `setTimeout`
-for ~2s, and in-flight `onconnectionstatechange` events arrive late — and each
+callbacks still fired afterward:`_detectRoute` reschedules via `setTimeout`
+for ~2s, and in-flight `onconnectionstatechange` events arrive late: and each
 late `onStatus`/`onRoute` re-`upsert`ed (re-created) the tile we'd just removed.
 
-**Solution.** Two parts: (a) a `_closed` guard — `close()` sets it and replaces
+**Solution.** Two parts: (a) a `_closed` guard:`close()` sets it and replaces
 `onStatus`/`onRoute`/`onTransfer` with no-ops, and `_detectRoute` bails when
 closed; (b) split the hook's `upsertPeer` into `addPeer` (used only by
-`makeLink`) and `updatePeer` (status/route — **never adds**). A late callback
+`makeLink`) and `updatePeer` (status/route: **never adds**). A late callback
 can no longer resurrect a removed tile.
 *Files:* `webrtc.js` (`close`, `_detectRoute`), `useTunlion.js` (`addPeer` /
 `updatePeer`).
@@ -104,7 +104,7 @@ so concurrent senders never clobber it.
 ## 5. A drop mid-transfer left an un-clearable "transferring" row
 
 **Symptom.** Lose the connection while a file is moving and the row is stuck at
-"transferring" forever — the **clear** button only shows for terminal states, so
+"transferring" forever: the **clear** button only shows for terminal states, so
 it can't even be dismissed.
 
 **Problem.** `onconnectionstatechange('failed')` updated the *peer* status but
@@ -125,7 +125,7 @@ fine connection and forced a full re-pair.
 But `disconnected` is frequently **transient** and ICE can recover on its own.
 
 **Solution.** Treat `disconnected` as soft: show "connecting", have the impolite
-peer call `restartIce()` to nudge recovery, and start a **6s grace timer** —
+peer call `restartIce()` to nudge recovery, and start a **6s grace timer**,
 only if it hasn't returned to `connected` by then do we declare failure.
 *Files:* `webrtc.js` (`onconnectionstatechange`, `_dcTimer`).
 
@@ -134,7 +134,7 @@ only if it hasn't returned to `connected` by then do we declare failure.
 **Symptom.** Stray "connecting" tiles for peers that had already left.
 
 **Problem.** `linksRef.get(from) || makeLink({ id: from })` created a brand-new
-answerer link for **any** sid that sent **any** signal — including a stale or
+answerer link for **any** sid that sent **any** signal, including a stale or
 duplicate message from a departed peer.
 
 **Solution.** Only an incoming **offer** (`description` of type `offer`) may
@@ -147,10 +147,10 @@ create a new link; stray answers/candidates from unknown sids are ignored.
 "failed").
 
 **Problem.** ICE only times out (→ `failed`) once offer **and** answer have
-been exchanged. If a signaling message is lost — the one offer relayed to a
+been exchanged. If a signaling message is lost, the one offer relayed to a
 just-died sid, the peer's tab suspended mid-handshake, an SDP error swallowed
 by the signal queue, or a both-polite deadlock from politeness compared over
-mismatched (stale) sids — nothing ever starts ICE, nothing ever fails, and
+mismatched (stale) sids: nothing ever starts ICE, nothing ever fails, and
 nothing retries. Infinite "connecting".
 
 **Solution.** Three layers:
@@ -158,7 +158,7 @@ nothing retries. Infinite "connecting".
   `onStuck` → the hook tears the link down and **recreates it** (fresh offer,
   fresh ICE config), twice, then marks the peer `failed` honestly.
 - **Politeness by stable uid** (`politeRole`): roles are compared over the
-  per-tab uids, which survive reconnects — so one side holding a stale sid can
+  per-tab uids, which survive reconnects: so one side holding a stale sid can
   no longer produce two polite peers waiting on each other.
 - **Explicit `createOffer()/createAnswer()`** instead of the no-arg
   `setLocalDescription()`, which throws on older Safari and silently killed
@@ -190,7 +190,7 @@ tiles), one of them never connecting.
 
 **Problem.** Registry entries were only removed by the disconnect handler. An
 api **restart/crash kills its sockets without running handlers**, orphaning
-those entries in the Redis room hash for up to 24h — and every subsequent
+those entries in the Redis room hash for up to 24h, and every subsequent
 `welcome` hands the zombies to clients as roster entries. Confirmed live: the
 room hash contained `gentle-fox` under **two sids with the same tab-uid**, one
 from a connection that died in an api recreate. A second, transient variant:
@@ -198,11 +198,11 @@ during a reconnect, `peer-joined` (new sid) can arrive before `peer-left` (old
 sid), briefly duplicating the tile.
 
 **Solution.** Two layers:
-- **Server — liveness leases:** every connection holds a `tunlion:live:{sid}`
+- **Server: liveness leases:** every connection holds a `tunlion:live:{sid}`
   key (`EX 120`) refreshed every 45s by the instance that owns it; `peers_in`
   returns only leased entries and **lazily deletes** dead ones the first time
   anyone looks. Orphans now disappear ≤2 minutes after any crash/restart.
-- **Client — uid supersede:** a tab has exactly one live connection, so when a
+- **Client: uid supersede:** a tab has exactly one live connection, so when a
   link arrives for a uid we already display under an older sid, the old
   link/tile is replaced immediately. This also erases the transient
   reconnect-window duplicate.
@@ -213,13 +213,13 @@ sid), briefly duplicating the tile.
 
 **Why.** When auto-discovery can't see the person next to you (different
 carriers, AP isolation, CGNAT splitting the room hash), the human channel is
-the best signaling there is — *say a word across the table*. The old code rooms
+the best signaling there is: *say a word across the table*. The old code rooms
 were persistent: anyone who overheard the code could join it later.
 
 **How.** `pair-create` registers a speakable code (`clever-lynx-63`, or a
-chosen keyword — `SET NX` rejects collisions so strangers can't cross-pair) for
-10 minutes. `pair-claim` consumes it **atomically** (`GETDEL`) — exactly one
-claim, ever — verifies the creator's liveness lease, then sends the claimer
+chosen keyword:`SET NX` rejects collisions so strangers can't cross-pair) for
+10 minutes. `pair-claim` consumes it **atomically** (`GETDEL`): exactly one
+claim, ever: verifies the creator's liveness lease, then sends the claimer
 into the **creator's current room**. Pairing is ADDITIVE: the creator never
 moves (nearby/auto-room detection stays intact), each code admits exactly one
 person, and minting another code adds another person to the same group. An
@@ -227,7 +227,7 @@ overheard code is worthless the moment the real partner claims it; before
 that, an attacker must out-race the person physically beside you.
 
 **Bug fixed along the way:** the UI's create button passes the click event as
-the first argument — `generateCode(keyword)` must type-guard (`typeof keyword
+the first argument: `generateCode(keyword)` must type-guard (`typeof keyword
 === 'string'`) and the server's `_norm_code` must reject non-strings, else the
 event object crashed the handler and the button silently did nothing.
 *Files:* `backend/signaling.py` (`pair_create`/`pair_claim`, events),
@@ -237,7 +237,7 @@ event object crashed the handler and the button silently did nothing.
 
 **Symptom.** Android: tapping a peer tile opens the system file picker, which
 backgrounds the tab; by the time a file is chosen, the other device (iPad)
-has watched the connection die — and the chosen file's offer fires into a
+has watched the connection die: and the chosen file's offer fires into a
 dead link.
 
 **Problem.** Two compounding rules tuned for the wrong case: (a) the
@@ -485,39 +485,39 @@ replayed against the Rust rules from `proofs/link_manager_vectors.json`
 run in the PR that introduced these fixes): concurrent-transfer framing
 roundtrip with interleaved chunks (#4), candidate buffering + ordering (#2),
 impolite glare-ignore (#1), fail-on-drop (#5), and the closed-guard (#3). Full
-end-to-end negotiation still needs two real browsers — these state-machine
+end-to-end negotiation still needs two real browsers, these state-machine
 fixes are unit-tested where they can be, and verified live by reconnect/transfer
 testing on two devices.
 
 ## Transfer resume (feature, builds on the fixes above)
 
 **Problem.** P2P transfers die with the connection. After the resilience fixes
-a drop re-paired automatically, but a half-sent video still restarted from 0 —
+a drop re-paired automatically, but a half-sent video still restarted from 0,
 on flaky mobile paths that can mean never finishing.
 
 **Solution.** Three pieces:
-1. **Stable identity** — each tab mints a session `uid` carried through
+1. **Stable identity**: each tab mints a session `uid` carried through
    `join`/`welcome`/`peer-joined`, so peers recognize "same device, new
    connection" after a drop (socket ids change every reconnect).
-2. **State that outlives the link** — partial receive buffers and unfinished
+2. **State that outlives the link**: partial receive buffers and unfinished
    outgoing `File`s live in hook-owned stores (`partialsRef`/`outgoingRef`),
    not in the per-connection `PeerLink`. `_failActive` marks such transfers
    `paused` instead of `failed`.
-3. **Offset handshake** — when a new channel opens to a peer whose `uid`
+3. **Offset handshake**: when a new channel opens to a peer whose `uid`
    matches a paused send, the sender re-offers with `resume: true`; the
    receiver (which already accepted once) auto-accepts with
    `offset: bytesReceived`; the sender streams `file.slice(offset…)`. Chunk
    framing (#4) keys everything by transfer id, so resumed bytes land in the
    same buffer.
 
-**Limit:** resume requires the sender's *tab* to still be alive — a page reload
+**Limit:** resume requires the sender's *tab* to still be alive, a page reload
 revokes the browser's file handle, and there is nothing to stream from. That's
 a platform boundary (no filesystem access), not a design choice.
 
 ## Known remaining limits (by design)
 
 - **In-flight transfers now pause + resume** across drops (above) when the
-  sender's tab survives; a sender reload still loses the transfer — the browser
+  sender's tab survives; a sender reload still loses the transfer, the browser
   revokes file handles on navigation.
 - **Multi-instance API scaling** needs the Redis registry (already wired); the
   glare fix (#1) is what makes that safe.

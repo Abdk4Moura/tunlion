@@ -28,7 +28,7 @@ GoodNet  N=2  -> PROVEN (4 states)        GoodNet  N=3  -> PROVEN (64 states)
 Degraded N=2  -> PROVEN (K=1,2,3)         Degraded N=3  -> PROVEN (K=1: 4544, K=2: 66976 states)
 ```
 0 invariant violations, 0 deadlocks, 0 unreachable-terminal states, 0 post-fault
-states that can't self-heal — in all runs.
+states that can't self-heal: in all runs.
 
 ## Companion: the transport-lifecycle proof
 
@@ -45,11 +45,11 @@ python3 transport_lifecycle_model.py
 Every bug in the multi-stream throughput push (a dead-link **corpse** that blocks
 its own re-dial; a **lost delivery-ack** from a premature QUIC close; a
 **both-answerer role** that dials nothing) lived in the gap *between* the
-establishment model and the liveness classifier — each assumed the other owned a
+establishment model and the liveness classifier, each assumed the other owned a
 transport-less-but-established link. This model closes that gap. It encodes the
 three fixes as independent booleans and checks all 2³ combinations, proving:
 
-- **GoodNet** (perfect DO↔DO link): correct **⟺ `role ∧ (teardown ∨ guard)`** —
+- **GoodNet** (perfect DO↔DO link): correct **⟺ `role ∧ (teardown ∨ guard)`**,
   verified on all 8 combos. Each conjunct is necessary; together sufficient.
 - **Degraded** (real mid-transfer drops): the liveness-aware re-dial (`guard`)
   becomes *independently* necessary; all fixes on → self-heals in bounded steps.
@@ -59,8 +59,8 @@ The design write-up is [`docs/design/transport-lifecycle.md`](../docs/design/tra
 ## Companion: the transport-upgrade proof
 
 `transport_upgrade_model.py` covers the layer the other two structurally cannot
-see. Both of them model a **single** transport slot, so the upgrade — two paths,
-one destroyed in order to try the other — is not representable in either. They
+see. Both of them model a **single** transport slot, so the upgrade, two paths,
+one destroyed in order to try the other: is not representable in either. They
 stayed green through every defect below, and a clean run from an instrument that
 cannot represent the fault is not evidence.
 
@@ -75,7 +75,7 @@ of making the resulting gap smaller: reordering `establish()`, carrying
 roster reconciliation, and the macOS regression. They are one defect. This model
 makes it a state predicate:
 
-> **I-GAP** — no live path, and no armed successor.
+> **I-GAP**: no live path, and no armed successor.
 
 It checks three designs (`EAGER` = main, `LATE` = the promote-intent branches,
 `PATHSET` = build-alongside-then-promote) across 2⁴ environments, and refuses to
@@ -104,8 +104,8 @@ not an armed successor, so a `D_BURNT` state was added; and a pending can be
 same gap by a second route. Together they cost `EAGER` an environment (5/8 → 4/8)
 and `LATE` one (2/8 → 1/8).
 
-`ctrl_carries` — *can a transfer **complete** over the post-PAKE link without that
-link first being destroyed and rebuilt?* — is a free parameter rather than an
+`ctrl_carries`: *can a transfer **complete** over the post-PAKE link without that
+link first being destroyed and rebuilt?*, is a free parameter rather than an
 assumption. Gate 0 derives it: `False` is the only value reproducing all four
 observed outcomes (2/4 with it `True`). Four points against one free bit is a fit
 as much as a derivation, so the falsification test carried the weight, and it has
@@ -203,17 +203,17 @@ python3 stall_ladder_model.py
 
 - **I1 glare-freedom** (safety, structural): of any pair the lexically-lesser
   uid is the sole OFFERER. `polite_role` is a strict total order, so exactly one
-  side offers — glare can't deadlock. (net.rs:1002; webrtc.js:314; CONTRACT.md:66)
+  side offers: glare can't deadlock. (net.rs:1002; webrtc.js:314; CONTRACT.md:66)
 - **I2 no half-open** (safety): never one endpoint READY while the other has
   given up (FAIL) or never started (IDLE).
-- **No deadlock** (safety): every non-terminal state has an enabled transition —
+- **No deadlock** (safety): every non-terminal state has an enabled transition,
   a watchdog/grace/stall timer always exists to break a wait. This is *the*
   "never stuck at any point in time" guarantee.
 - **Liveness AG-EF**: from every reachable state a terminal is reachable (no
   stuck SCC). GoodNet's terminal is always CONNECTED; Degraded's is CONNECTED or
   an honest clean FAIL, and post-fault states can always still reach CONNECTED.
 - **Bounded recovery**: the BFS depth (`depth<=`) is a finite upper bound on
-  steps-to-settle — recovery per fault is bounded, never open-ended.
+  steps-to-settle: recovery per fault is bounded, never open-ended.
 
 ## State <-> code mapping (faithfulness)
 
@@ -239,7 +239,7 @@ proof, so it is spelled out. Both clients implement the same protocol
 ## Honest boundary
 
 This proves the **signaling + establishment logic** as abstracted here. It does
-**not** prove WebRTC's own ICE/DTLS stack or the OS network — those are
+**not** prove WebRTC's own ICE/DTLS stack or the OS network, those are
 assumption A4 ("a path exists" = what "good internet" means). It checks bounded
 N and a bounded fault budget. The model is hand-extracted, not mechanically
 generated from the code, so the mapping table above is the thing to keep honest
@@ -247,7 +247,7 @@ as the code changes.
 
 The payoff is the clean separation the whack-a-mole was missing: **every failure
 mode we have chased (zombie links, ghost presence, the 15s stall) is a violation
-of a Tier-1 assumption — a real network fault — and Tier-1 proves each one
+of a Tier-1 assumption, a real network fault, and Tier-1 proves each one
 recovers in bounded time. There is no GoodNet failure.** New protocol changes
 should update the model + mapping first, re-run this, and stay green.
 
