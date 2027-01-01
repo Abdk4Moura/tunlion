@@ -163,7 +163,7 @@ fn this_daemon() -> Daemon {
 fn persist_blocking(roots: &[Root]) {
     static SWEPT: std::sync::Once = std::sync::Once::new();
     let Some(dir) = ROOTS_AT.get().map(|f| f()) else { return };
-    let _ = std::fs::create_dir_all(&dir);
+    let _ = crate::recv::store::create_private_dir_all(&dir);
     SWEPT.call_once(|| sweep_records_blocking(&dir));
     let path = dir.join(std::process::id().to_string());
     let tmp = dir.join(format!(".{}.tmp", std::process::id()));
