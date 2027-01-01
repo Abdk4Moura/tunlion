@@ -112,7 +112,8 @@ release build failed and nothing was published under it.
   row. A request to use a network or an exit node shows as the owner's
   card.
 - Waiting group changes show on the Groups page with Confirm and Discard.
-  Revoke and End ask first, with Cancel the default.
+  Revoke on a rule asks first, with Cancel the default; End now on a
+  device acts at once and offers Undo.
 - Make a join key says before the click what this device will ask (the
   owner's phone, then Touch ID), and a key that is not made says why.
 - An offline device's page says when it was last seen and what is known
@@ -206,10 +207,35 @@ release build failed and nothing was published under it.
   1.4 MB).
 
 ### More changes and fixes
+- `tunlion ssh` works to every device the daemon can reach: it used to
+  report "the daemon holds no link" for a device whose answer carried no
+  ssh host keys, and now says plainly when the device runs no sshd (on a
+  Mac, Remote Login is off) and to use `tunlion shell`. ssh, `nc`,
+  `forward` and a mount wait for a link that is still coming up, as `exec`
+  and `shell` do, including right after the daemon starts. A device with no
+  kernel overlay no longer waits 10 s on the system resolver first, and the
+  name line names the device instead of printing its key twice.
+- End now on a device's page ends that device's files, folders, shell and
+  service access here, including access it got from a pairing code, and
+  says so by name. Extend is offered only where the end can move: it keeps
+  a shell's accounts and a service's name, and the new end is the one the
+  rules will enforce (a temporary member's access never outlasts its
+  membership). Routes and exit nodes stay the owner's to end with
+  `tunlion revoke`.
+- Windows desktop: the installer ships the signed Wintun driver DLL, so the
+  overlay runs in kernel mode when tunlion runs as Administrator from an
+  all-users install; it puts tunlion on the command line by default
+  (`/NOPATH` opts out, an update keeps the earlier choice) with `tl` beside
+  it. The hints no longer send Windows users to `up --install --system`.
+- `tl` comes with the desktop app wherever it puts tunlion on the command
+  line: `/usr/bin/tl` from the .deb and .rpm when the name is free,
+  `~/.local/bin/tl` on macOS and for the AppImage.
 - Groups can be deleted: `tunlion group <g> delete` (`--preview` shows who
   loses what) and "Delete group" on a group's page in the desktop app. One
   owner-approved change takes every member out and revokes every rule that
-  names the group, and says which. `@default` and `@all` cannot be deleted,
+  names the group, and says which, including devices whose membership has
+  ended, so renewing one does not bring the group back; the name is free
+  to use again. `@default` and `@all` cannot be deleted,
   and a group a join key still admits devices into is refused until the key
   is revoked. `tunlion groups` now lists only groups that something holds
   (a member, an open join key or a rule), so a group emptied of members and
