@@ -7791,7 +7791,7 @@ mod tests {
         assert_eq!(both(&bare.0), (None, Some(UNREADABLE_STATE)), "active without genesis");
         // The daemon asks the verified check before it serves, so neither
         // store above starts one.
-        let recv = include_str!("recv/dispatch.rs");
+        let recv = tunlion_source_scan::source!("recv/dispatch.rs");
         let body = recv.split("async fn recv_run(").nth(1).unwrap();
         let asked = body.find("crate::access_store::StateCheck::Verified").expect("the daemon's start asks the verified check");
         assert!(asked < body.find("let opened_flow").unwrap(), "the check comes after the daemon started serving");

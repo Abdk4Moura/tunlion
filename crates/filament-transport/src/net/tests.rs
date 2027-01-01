@@ -378,7 +378,7 @@ fn a_closed_peer_connection_hears_nothing() {
     closed.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(!heard_counts(&closed));
     // The reader stamps `last_heard` only through this one question.
-    let src = include_str!("../net.rs");
+    let src = tunlion_source_scan::source!("../net.rs");
     let stamps = src.matches("last_heard.store(").count();
     let gated = src.matches("if n > 0) && heard_counts(&closed)").count();
     assert_eq!((stamps, gated), (1, 1), "a second place stamps the peer heard");
