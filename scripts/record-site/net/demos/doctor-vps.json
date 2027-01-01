@@ -1,0 +1,3 @@
+{"cols":110,"rows":36,"device":"ci-runner","ps1":"ci-runner $ ","title":"ci-runner: tunlion doctor vps","steps":[
+ {"type":"cmd","text":"tunlion doctor vps","timeout":120,"after":3}
+]}

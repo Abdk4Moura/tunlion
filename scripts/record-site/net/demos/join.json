@@ -1,0 +1,6 @@
+{"cols":96,"rows":18,"device":"ci-runner","ps1":"ci-runner $ ","title":"ci-runner: join with an expiring key, then one exec","steps":[
+ {"type":"cmd","text":"TUNLION_JOIN_KEY=$CI_JOIN_KEY tunlion up --detach --name-as ci-runner","timeout":90,"after":1.5},
+ {"type":"pause","s":4},
+ {"type":"cmd","text":"tunlion devices","timeout":40,"after":1.5},
+ {"type":"cmd","text":"tunlion exec vps --json -- uname -sm","timeout":60,"after":2.5}
+]}

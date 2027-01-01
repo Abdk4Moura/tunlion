@@ -1,0 +1,3 @@
+{"cols":96,"rows":8,"device":"vps","ps1":"vps $ ","title":"vps: 50 ssh connections to ci-runner, another network","steps":[
+ {"type":"cmd","text":"./ssh-timing runner@ci-runner 50","timeout":400,"after":2.5}
+]}

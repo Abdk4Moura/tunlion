@@ -1,0 +1,18 @@
+#!/bin/sh
+# ssh-timing DEVICE [N]: N fresh ssh connections (default 50) to DEVICE over
+# tunlion, each timed from start to the remote `true` returning.
+dev=$1; n=${2:-50}; ok=0; t=$(mktemp)
+for i in $(seq "$n"); do
+  s=$(date +%s%N)
+  if tunlion ssh "$dev" -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes true 2>/dev/null; then
+    ok=$((ok + 1)); echo $(( ($(date +%s%N) - s) / 1000000 )) >> "$t"; printf '.'
+  else
+    printf 'x'
+  fi
+done
+echo
+sort -n "$t" | awk -v ok="$ok" -v n="$n" '{a[NR]=$1} END {
+  if (NR == 0) { printf "0 of %d connected\n", n; exit }
+  printf "%d of %d connected   p50 %.2f s   p90 %.2f s   max %.2f s\n", ok, n,
+    a[int((NR + 1) * 0.5)] / 1000, a[int(NR * 0.9 + 0.5)] / 1000, a[NR] / 1000 }'
+rm -f "$t"
