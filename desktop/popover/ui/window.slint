@@ -2581,8 +2581,11 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                         if root.sheet == "mcode": Text {
-                                            text: root.make-name == "" ? (root.make-kind == 0 && root.fleet-here ? "For a device of yours, under the name it gives itself." : "Under the name they give themselves.")
-                                                : root.make-kind == 0 && root.fleet-here ? "For your device " + root.make-name + "." : "For " + root.make-name + ".";
+                                            // A code `add --for device` shows is for a device of
+                                            // yours: where it cannot make one, it refuses and
+                                            // shows no code.
+                                            text: root.make-name == "" ? (root.make-kind == 0 ? "For a device of yours, under the name it gives itself." : "Under the name they give themselves.")
+                                                : root.make-kind == 0 ? "For your device " + root.make-name + "." : "For " + root.make-name + ".";
                                             font-size: TypeSize.small;
                                             color: Theme.sub;
                                             wrap: word-wrap;

@@ -1528,6 +1528,9 @@ pub struct Fleet {
     /// `touchid_offered`): what a join key is made with here.
     pub touchid: bool,
     pub lines: Vec<(String, String, String)>,
+    /// Why `add --for device` refuses here, in the CLI's words (`owner list
+    /// --json` `own_device_refused`); `None` where it makes a device yours.
+    pub own_refused: Option<String>,
 }
 
 
@@ -1569,8 +1572,9 @@ fn owner_line(owner: &Value, here: &str) -> String {
 /// with now (`owner list --json` `owner_key_here`: the device key file, or
 /// this Mac's Touch ID key with its helper ready).
 pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value>, here: &str) -> Fleet {
+    let own_refused = owner.and_then(|o| o["own_device_refused"].as_str()).map(tunlion_desktop_common::clean_line);
     let Some(owner) = owner.filter(|o| o["owner_key_here"] == true) else {
-        return Fleet::default();
+        return Fleet { own_refused, ..Fleet::default() };
     };
     let owner_line = owner_line(owner, here);
     let mut lines = vec![("Owner keys".to_string(), String::new(), owner_line)];
@@ -1613,7 +1617,7 @@ pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value
     if !groups.is_empty() {
         lines.push(("Groups".into(), groups.len().to_string(), groups.join(", ")));
     }
-    Fleet { here: true, touchid: owner["touchid_offered"] == true, lines }
+    Fleet { here: true, touchid: owner["touchid_offered"] == true, lines, own_refused }
 }
 
 /// One setting from `set --json`.
@@ -2018,11 +2022,15 @@ fn here_words(here: &str) -> String {
     if here.trim().is_empty() { "this device".to_string() } else { here.trim().to_lowercase_first() }
 }
 
-/// My own new device, someone at it. Only a device that holds a live owner
-/// key here (`fleet_here`) makes it one of your devices. Pure.
-pub fn own_plan(name: &str, fleet_here: bool, here: &str) -> Plan {
-    let join = if fleet_here { OwnJoin::Owner } else { OwnJoin::Paired };
-    tunlion_desktop_common::let_in::own_plan(name, join, &here_words(here))
+/// My own new device, someone at it: the code `add --for device` makes, or,
+/// where it refuses here, its refusal in its own words (`refused`, the
+/// CLI's `own_device_refused`) and nothing to run. Never a guess of another
+/// outcome. Pure.
+pub fn own_plan(name: &str, refused: Option<&str>) -> Plan {
+    match refused {
+        Some(words) => Plan { line: words.to_string(), argv: None },
+        None => tunlion_desktop_common::let_in::own_plan(name, OwnJoin::Owner),
+    }
 }
 
 /// What they get, as a clause; "" when nothing is ticked. Pure.
@@ -3504,9 +3512,7 @@ mod tests {
                 }
             }
             for name in ["", "phone", " lap top", "-x"] {
-                for fleet in [true, false] {
-                    lines.push(own_plan(name, fleet, here).line);
-                }
+                lines.push(own_plan(name, None).line);
             }
         }
         for g in ["ci", "", "two words"] {
@@ -3532,13 +3538,19 @@ mod tests {
     /// a name that is not plain runs nothing.
     #[test]
     fn my_own_device_with_someone_at_it_is_a_pairing_code() {
-        let p = own_plan(" phone ", true, "This Mac");
+        let p = own_plan(" phone ", None);
         assert_eq!(p.argv.unwrap(), ["add", "--for", "device", "--name", "phone", "--via", "code", "--json"]);
         assert!(p.line.starts_with("Whoever uses this code joins your devices as phone."), "{}", p.line);
-        let p = own_plan("", false, "This Mac");
+        let p = own_plan("", None);
         assert_eq!(p.argv.unwrap(), ["add", "--for", "device", "--via", "code", "--json"]);
-        assert!(p.line.contains("is paired with this Mac under the name it gives itself. Only a device that holds your owner key"), "{}", p.line);
-        assert_eq!(own_plan("--out=x", true, "This Mac").argv, None);
+        assert_eq!(own_plan("--out=x", None).argv, None);
+        // Where `add --for device` refuses, the page says the CLI's refusal
+        // and runs nothing: no sentence of the window's own (bug 7).
+        let refused = "This device cannot make another device one of yours: your owner key is on studio (1a2b3c4d), not here.";
+        let p = own_plan("phone", Some(refused));
+        assert_eq!((p.line.as_str(), p.argv), (refused, None));
+        let owner = json!({"owner_key_here": false, "own_device_refused": refused, "credentials": []});
+        assert_eq!(fleet(Some(&owner), None, None, "This Mac").own_refused.as_deref(), Some(refused));
     }
 
     /// My own device, nobody at it: the join key's argv and sentence from

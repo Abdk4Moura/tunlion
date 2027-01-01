@@ -12,13 +12,14 @@ pub struct Plan {
     pub argv: Option<Vec<String>>,
 }
 
-/// How a pairing code makes the device that uses it one of yours, or not.
+/// How a pairing code makes the device that uses it one of yours. Where
+/// `add --for device` would refuse, the window shows the CLI's refusal
+/// instead (`owner list --json` `own_device_refused`): no sentence here
+/// guesses another outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnJoin {
-    /// This device holds your owner key: the code alone makes it yours.
+    /// This device makes it yours: the code alone does.
     Owner,
-    /// It does not: the code only pairs the two.
-    Paired,
     /// The device that shows the code asks you first (the phone).
     AsksFirst,
 }
@@ -45,9 +46,8 @@ pub fn own_code_args(name: &str) -> Option<Vec<String>> {
     Some(argv)
 }
 
-/// My own new device, someone at it: a pairing code. `here` is this device in
-/// words ("this Mac").
-pub fn own_plan(name: &str, join: OwnJoin, here: &str) -> Plan {
+/// My own new device, someone at it: a pairing code.
+pub fn own_plan(name: &str, join: OwnJoin) -> Plan {
     let n = name.trim();
     let Some(argv) = own_code_args(n) else {
         return Plan { line: "Use a plain name: letters and numbers, not starting with -.".into(), argv: None };
@@ -56,9 +56,6 @@ pub fn own_plan(name: &str, join: OwnJoin, here: &str) -> Plan {
     let once = "The code works once, for 10 minutes, and only proves someone typed it, not whose device it is.";
     let line = match join {
         OwnJoin::Owner => format!("Whoever uses this code joins your devices{called}. {once}"),
-        OwnJoin::Paired => format!(
-            "Whoever uses this code is paired with {here}{called}. Only a device that holds your owner key can make it one of your devices. {once}"
-        ),
         OwnJoin::AsksFirst => format!(
             "The device that uses this code joins your devices{called} only after you check its name and key here and say yes."
         ),

@@ -1671,11 +1671,13 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
     if kind != 0 {
         return;
     }
-    // The argv of the plan whose sentence the page shows.
-    let Some(argv) = wm::own_plan(&name, c.st.borrow().fleet.here, &c.st.borrow().here).argv else {
+    // The argv of the plan whose sentence the page shows; with none, that
+    // sentence says why (a name that is not plain, or the CLI's refusal).
+    let plan = wm::own_plan(&name, c.st.borrow().fleet.own_refused.as_deref());
+    let Some(argv) = plan.argv else {
         if c.st.borrow().code.is_none() {
             ui.set_make_tone(2);
-            ui.set_make_line("Use a plain name: letters and numbers, not starting with -.".into());
+            ui.set_make_line(plan.line.into());
             ui.set_sheet("mdone".into());
         }
         return;
@@ -3083,7 +3085,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
         let c = c.clone();
         ui.on_own_line(move |name| {
             let s = c.st.borrow();
-            wm::own_plan(&name, s.fleet.here, &s.here).line.into()
+            wm::own_plan(&name, s.fleet.own_refused.as_deref()).line.into()
         });
     }
     ui.on_key_line_for(|group, temporary, many, len| wm::key_plan(&group, temporary, many, len).line.into());

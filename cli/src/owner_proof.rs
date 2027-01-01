@@ -987,22 +987,6 @@ fn read_owner_device_key(config_dir: &Path) -> Option<(Ed25519KeyPair, [u8; 32])
     Some((kp, public))
 }
 
-/// Pure: is `disk_pub` a live owner-device credential held on `self_dev`?
-/// Only such a key is offered or used to sign: a key file that is not (yet)
-/// a credential, one held elsewhere, or one cut (its device frozen) or
-/// removed, would not count.
-pub(crate) fn owner_device_key_offerable(
-    creds: &[CredentialSummary],
-    self_dev: &DeviceKey,
-    disk_pub: &[u8; 32],
-) -> bool {
-    let holder = device_id(self_dev);
-    let key = PublicKey::ed25519(*disk_pub);
-    creds.iter().any(|c| {
-        c.live && c.kind == CredKind::Device && c.key == key && c.held_on.as_deref() == Some(holder.as_str())
-    })
-}
-
 /// Pure: the credential whose key `disk_pub` is, unless it was removed. Its
 /// key file is never overwritten: a live key would be lost, and a frozen one
 /// may count again after an unfreeze.
@@ -1011,17 +995,14 @@ fn owner_device_key_kept<'c>(creds: &'c [CredentialSummary], disk_pub: &[u8; 32]
     creds.iter().find(|c| c.key == key && (c.live || !c.removed))
 }
 
-/// The on-disk owner-device key, only when it is a live owner-device
-/// credential held on this device.
+/// The on-disk owner-device key, only when it is the owner key this device
+/// signs with (`owner_authority::owner_key_here_for`'s `device_key`).
 pub(crate) fn offered_owner_device_key(
     config_dir: &Path,
     ps: &PersistentAccessStore,
     self_dev: Option<&DeviceKey>,
 ) -> Option<Ed25519KeyPair> {
-    let self_dev = self_dev?;
-    let (kp, disk_pub) = read_owner_device_key(config_dir)?;
-    let creds = collect_credentials(ps.store(), Some(self_dev), ps.local_state(), now_utc_secs());
-    owner_device_key_offerable(&creds, self_dev, &disk_pub).then_some(kp)
+    filament_peerloop::owner_authority::owner_device_signer_for(config_dir, ps, self_dev?)
 }
 
 /// The owner-device key the interactive prompt may offer: the one
@@ -1038,22 +1019,14 @@ fn interactive_offer(
     offered_owner_device_key(config_dir, ps, self_dev)
 }
 
-/// Pure: is `public` a live passkey credential this device may sign with? A
-/// passkey declared as held on another device is not offered here even if a
-/// copy of the sealed key exists.
-pub(crate) fn touchid_key_offerable(
-    creds: &[CredentialSummary],
-    self_dev: &DeviceKey,
-    public: &[u8; 33],
-) -> bool {
+/// Whether `public` is a live passkey credential held on `self_dev`, by
+/// the owner's one holder rule (`owner_authority::keys_held_here`). A
+/// passkey held on another device, or on none, is not held here.
+fn touchid_key_held(ps: &PersistentAccessStore, self_dev: &DeviceKey, public: &[u8; 33]) -> bool {
     let key = PublicKey { alg: Alg::P256, key: public.to_vec() };
-    let holder = device_id(self_dev);
-    creds.iter().any(|c| {
-        c.live
-            && c.kind == CredKind::Passkey
-            && c.key == key
-            && c.held_on.as_deref().is_none_or(|h| h == holder.as_str())
-    })
+    filament_peerloop::owner_authority::keys_held_here(ps, self_dev)
+        .iter()
+        .any(|h| h.live && h.kind == CredKind::Passkey && h.key == key)
 }
 
 /// Pure: the credential whose key `public` is, unless it was removed. Its
@@ -1069,37 +1042,35 @@ fn touchid_key_kept<'c>(creds: &'c [CredentialSummary], public: &[u8; 33]) -> Op
     })
 }
 
-/// The Touch ID key the interactive prompt may offer: only when the helper is
-/// installed, the verifier is the built-in relying party the key was made for,
-/// and the stored public key is a live passkey credential this device holds.
+/// The Touch ID key the interactive prompt may offer: the passkey this
+/// device signs with (`owner_authority::owner_key_here_for`: held here, the
+/// helper this build pins ready), when the verifier is the built-in relying
+/// party the key was made for.
 pub(crate) fn offered_touchid_key(
     config_dir: &Path,
     ps: &PersistentAccessStore,
     self_dev: Option<&DeviceKey>,
     verifier: &OwnerVerifier,
 ) -> Option<[u8; 33]> {
-    if !crate::touchid::available() || verifier.rp != RelyingParty::tunlion() {
+    if verifier.rp != RelyingParty::tunlion() {
         return None;
     }
-    let self_dev = self_dev?;
-    if !crate::touchid::paths(config_dir).sealed.is_file() {
-        return None;
-    }
-    let public = crate::touchid::stored_public_key(config_dir)?;
-    let creds = collect_credentials(ps.store(), Some(self_dev), ps.local_state(), now_utc_secs());
-    touchid_key_offerable(&creds, self_dev, &public).then_some(public)
+    let key = filament_peerloop::owner_authority::owner_key_here_for(config_dir, ps, self_dev?).passkey?;
+    (key.alg == Alg::P256).then(|| key.key.try_into().ok()).flatten()
 }
 
-/// Does this device hold an owner key it can sign with now: its owner-device
-/// key file, a live credential held here ([`offered_owner_device_key`]), or
-/// this Mac's Touch ID key with its helper installed and pinned
-/// ([`offered_touchid_key`]). No Windows Hello signer exists yet, and a
-/// security key is held on no device. `owner list --json` gives it as
-/// `owner_key_here`: the app shows Fleet and join keys by it, and never
-/// decides it from the credentials itself.
-pub(crate) fn owner_key_here(config_dir: &Path, ps: &PersistentAccessStore, self_dev: Option<&DeviceKey>) -> bool {
-    offered_owner_device_key(config_dir, ps, self_dev).is_some()
-        || offered_touchid_key(config_dir, ps, self_dev, &OwnerVerifier::tunlion()).is_some()
+/// The CLI's passkey signer (`owner_authority::register_passkey_signer`):
+/// this Mac's Touch ID key, when its files here are `key` and the helper
+/// this build pins is ready (`touchid::readiness`).
+pub(crate) fn touchid_signs(dir: &Path, key: &PublicKey) -> bool {
+    crate::touchid::readiness().is_ok() && filament_peerloop::owner_authority::touchid_files_match(dir, key)
+}
+
+/// `owner list --json`'s `owner_key_here`: whether this device holds an
+/// owner key it can sign with now, `owner_authority`'s one answer. The app
+/// shows Fleet and join keys by it, and never decides it itself.
+pub(crate) fn owner_key_here(config_dir: &Path, ps: &PersistentAccessStore) -> bool {
+    filament_peerloop::owner_authority::owner_key_here_in(config_dir, Some(ps)).any()
 }
 
 /// A credential the interactive prompt may sign with, in the order offered.
@@ -2648,8 +2619,7 @@ fn record_setup_keys(
         match key {
             SetupKey::TouchId => {
                 // A resumed setup that already recorded this Mac's key keeps it.
-                let creds = collect_credentials(ps.store(), Some(&self_dev), ps.local_state(), now_utc_secs());
-                if let Some(held) = crate::touchid::stored_public_key(config_dir).filter(|k| touchid_key_offerable(&creds, &self_dev, k)) {
+                if let Some(held) = crate::touchid::stored_public_key(config_dir).filter(|k| touchid_key_held(ps, &self_dev, k)) {
                     out.touchid = Some(held);
                     continue;
                 }
@@ -3295,6 +3265,11 @@ pub(crate) async fn owner_cmd(
                         "ok": true,
                         "active": false,
                         "has_files": has_files,
+                        "owner_key_here": false,
+                        "own_device_refused": crate::dispatch::own_device_choice_for_authority(
+                            &filament_peerloop::owner_authority::owner_authority(&config_dir),
+                        )
+                        .err(),
                     }));
                 } else if has_files {
                     ui::say(
@@ -3312,6 +3287,8 @@ pub(crate) async fn owner_cmd(
             let live_creds = creds.iter().filter(|c| c.live).count();
             let own_history_count = self_dev.as_ref().map(|d| ps.store().history(d).len()).unwrap_or(0);
             let ls = ps.local_state();
+            // Held here, by the owner's one holder rule.
+            let held_here = self_dev.as_ref().map(|me| filament_peerloop::owner_authority::keys_held_here(&ps, me)).unwrap_or_default();
             if json_output {
                 ui::json_out(&json!({
                     "ok": true,
@@ -3333,7 +3310,14 @@ pub(crate) async fn owner_cmd(
                     "touchid_offered": offered_touchid_key(&config_dir, &ps, self_dev.as_ref(), &OwnerVerifier::tunlion()).is_some(),
                     // An owner key this device signs with now: the app's
                     // Fleet and join keys follow it.
-                    "owner_key_here": owner_key_here(&config_dir, &ps, self_dev.as_ref()),
+                    "owner_key_here": owner_key_here(&config_dir, &ps),
+                    // Why `add --for device` would refuse here, in its own
+                    // words; null where it makes the device yours. The app
+                    // shows this, never a guess of its own.
+                    "own_device_refused": crate::dispatch::own_device_choice_for_authority(
+                        &filament_peerloop::owner_authority::owner_authority_in(&config_dir, Some(&ps)),
+                    )
+                    .err(),
                     "credentials": creds.iter().map(|c| json!({
                         "kind": cred_kind_name(c.kind),
                         "rank": c.rank,
@@ -3342,7 +3326,7 @@ pub(crate) async fn owner_cmd(
                         "public_key": c.key_hex,
                         "held_on": c.held_on,
                         // Held on this device: the app's Fleet page names it.
-                        "here": c.held_on.is_some() && c.held_on == self_dev.as_ref().map(device_id),
+                        "here": held_here.iter().any(|h| h.key == c.key),
                         "live": c.live,
                         "removed": c.removed,
                         "state": c.state,
@@ -5598,7 +5582,7 @@ mod tests {
         assert_eq!((p.rank, p.live), (3, true));
         assert!(!creds.iter().any(|c| c.kind == CredKind::Device), "a file key beside the Touch ID key");
         assert!(!owner_device_key_path(&dir.0).exists(), "a key file was written");
-        assert!(touchid_key_offerable(&creds, &dev, &public), "routine owner actions are not offered Touch ID");
+        assert!(touchid_key_held(&ps, &dev, &public), "routine owner actions are not offered Touch ID");
         let declared_by = |signer: &PublicKey| {
             ps.store().iter().any(|(_, s)| matches!(&s.object, Object::CredAdd { cred } if cred.key == key) && &s.signer == signer)
         };
@@ -6044,15 +6028,15 @@ mod tests {
         let (mut ps, phrase, dev) = phrase_store(&dir);
         let (_, public) = gen_p256();
         let creds = |ps: &PersistentAccessStore| collect_credentials(ps.store(), Some(&dev), ps.local_state(), now_utc_secs());
-        assert!(!touchid_key_offerable(&creds(&ps), &dev, &public), "offered before it is a credential");
+        assert!(!touchid_key_held(&ps, &dev, &public), "offered before it is a credential");
         ps.insert_signed(&sign_phrase(&phrase, touchid_credential(&public, "Touch ID", dev))).unwrap();
-        assert!(touchid_key_offerable(&creds(&ps), &dev, &public));
+        assert!(touchid_key_held(&ps, &dev, &public));
         assert!(touchid_key_kept(&creds(&ps), &public).is_some_and(|c| c.live));
         // The same key declared held on another device is not offered here.
         let (_k, other) = gen_ed();
         let (_, other_public) = gen_p256();
         ps.insert_signed(&sign_phrase(&phrase, touchid_credential(&other_public, "elsewhere", other))).unwrap();
-        assert!(!touchid_key_offerable(&creds(&ps), &dev, &other_public), "offered a key held elsewhere");
+        assert!(!touchid_key_held(&ps, &dev, &other_public), "offered a key held elsewhere");
         // A frozen holder's key counts again after an unfreeze: kept, not live.
         let (_k2, frozen) = gen_ed();
         let (_, frozen_public) = gen_p256();
@@ -6066,7 +6050,7 @@ mod tests {
         ))
         .unwrap();
         assert!(touchid_key_kept(&creds(&ps), &public).is_none());
-        assert!(!touchid_key_offerable(&creds(&ps), &dev, &public));
+        assert!(!touchid_key_held(&ps, &dev, &public));
     }
 
     /// The enrolment's own declaration and a batch signed with Touch ID are
@@ -6096,7 +6080,7 @@ mod tests {
         assert_eq!(c.kind, CredKind::Passkey);
         assert_eq!(c.held_on, Some(device_id(&dev)));
         assert!(ps.store().iter().any(|(_, s)| s.object == batch), "the Touch ID-signed batch did not survive reopen");
-        assert!(touchid_key_offerable(&creds, &dev, &public));
+        assert!(touchid_key_held(&ps, &dev, &public));
     }
 
     /// A passkey approves adding another passkey here exactly as every
