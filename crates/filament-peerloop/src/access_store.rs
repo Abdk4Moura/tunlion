@@ -2314,9 +2314,12 @@ pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: 
                     (live, engine.is_revoked(&g), applied)
                 })
             });
-            let (signer_live, revoked, ends_at) = converted.unwrap_or((false, false, grant.until));
-            let ended = ends_at.is_some_and(|u| u <= now);
             let subject_cut = matches!(&grant.from, Grantee::Device(d) if !engine.device_ok(&device_id(d)));
+            let (signer_live, revoked, applied) = converted.unwrap_or((false, false, grant.until));
+            // A cut device's grant is cut, not ended: the membership it lost
+            // is its standing, said by `subject_cut`, never an end that passed.
+            let ends_at = if subject_cut { grant.until } else { applied };
+            let ended = ends_at.is_some_and(|u| u <= now);
             GrantRow { name, grant, signer, signer_live, revoked, ends_at, ended, subject_cut }
         })
         .collect()
