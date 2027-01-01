@@ -358,7 +358,26 @@ impl RecvLoop<'_> {
                         // are installed (`Exits::in_use`), never the choice.
                         if let Some(m) = l3.as_ref() {
                             let exits = m.exits();
-                            o.insert("exits".into(), json!({ "allowed": exits.allowed, "inUse": exits.in_use }));
+                            // And the routers an exit grant names for this
+                            // device that cannot carry it, with the router's
+                            // own reason (`mesh::route::unusable_exits`).
+                            let snap = access_cache.decision_snapshot(&host.config_dir());
+                            let me = host.device_pubkey_bytes();
+                            let now = host.now_secs();
+                            let rank = |via: &[u8; 32]| match (&snap, &me) {
+                                (Some(s), Some(me)) => ["0.0.0.0/0", "::/0"]
+                                    .iter()
+                                    .map(|d| crate::access_gate::route_rank_in(&s.store, &s.local, me, via, d, now))
+                                    .max()
+                                    .unwrap_or(0),
+                                _ => 0,
+                            };
+                            let unusable = crate::mesh::route::unusable_exits(l3_claims.claims().map(|c| {
+                                let advertises = c.advertised.iter().any(|a| crate::access_gate::is_exit_cidr(a));
+                                (c.who.as_str(), rank(&c.via), advertises, &c.facts)
+                            }));
+                            let unusable: Vec<Value> = unusable.iter().map(|u| json!({ "router": u.router, "why": u.why })).collect();
+                            o.insert("exits".into(), json!({ "allowed": exits.allowed, "inUse": exits.in_use, "unusable": unusable }));
                         }
                     }
                     req.reply(&json!({ "ok": true, "l3": state })).await;

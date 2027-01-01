@@ -526,6 +526,12 @@ fn facts_message(pubkey: &[u8; 32], seq: u64, cb: &[u8], facts: &Facts) -> Vec<u
             msg.extend_from_slice(part.as_bytes());
         }
     }
+    // Only when present, so a router that forwards signs what it always did.
+    if let Some(why) = &facts.cannot_forward {
+        msg.extend_from_slice(b"cannot-forward");
+        msg.extend_from_slice(&(why.len() as u32).to_be_bytes());
+        msg.extend_from_slice(why.as_bytes());
+    }
     msg
 }
 
@@ -545,14 +551,22 @@ pub struct Network {
 pub struct Facts {
     pub forwards: bool,
     pub networks: Vec<Network>,
+    /// Why it cannot forward, when it cannot: a reason code
+    /// (`filament_peerloop::mesh::route::ForwardBlock::code`), so a device
+    /// granted an exit through it can say why the exit is not usable.
+    pub cannot_forward: Option<String>,
 }
 
 impl Facts {
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut v = serde_json::json!({
             "forwards": self.forwards,
             "networks": self.networks.iter().map(|n| serde_json::json!({"cidr": n.cidr, "iface": n.iface})).collect::<Vec<_>>(),
-        })
+        });
+        if let Some(why) = &self.cannot_forward {
+            v["cannotForward"] = serde_json::json!(why);
+        }
+        v
     }
 
     /// Absent or malformed fields read as none.
@@ -565,7 +579,12 @@ impl Facts {
                     .collect()
             })
             .unwrap_or_default();
-        Facts { forwards: v["forwards"].as_bool().unwrap_or(false), networks }
+        // A reason is a short code; anything else is not one.
+        let cannot_forward = v["cannotForward"]
+            .as_str()
+            .filter(|w| !w.is_empty() && w.len() <= 32 && w.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'))
+            .map(str::to_string);
+        Facts { forwards: v["forwards"].as_bool().unwrap_or(false), networks, cannot_forward }
     }
 }
 
@@ -805,7 +824,7 @@ mod tests {
     fn signed_facts_survive_the_wire_and_any_change_drops_them() {
         let id = ident();
         let cb: &[u8] = b"link-binding";
-        let facts = Facts { forwards: true, networks: vec![Network { cidr: "192.168.1.0/24".into(), iface: "Ethernet 2".into() }] };
+        let facts = Facts { forwards: true, networks: vec![Network { cidr: "192.168.1.0/24".into(), iface: "Ethernet 2".into() }], cannot_forward: None };
         let a = id.with_facts(id.announce(4, cb), cb, facts.clone());
         let back = Announce::from_json(&a.to_json()).unwrap();
         assert_eq!(back.verify_facts(cb), facts);
@@ -821,6 +840,19 @@ mod tests {
         later.seq = 5;
         assert_eq!(later.verify_facts(cb), Facts::default(), "spliced onto another announce");
         assert_eq!(Announce::from_json(&id.announce(1, cb).to_json()).unwrap().verify_facts(cb), Facts::default());
+        // Why it cannot forward travels signed too: a router that forwards
+        // signs what it always did, and a stripped or changed reason drops
+        // the facts.
+        let blocked = Facts { forwards: false, networks: vec![], cannot_forward: Some("userspace".into()) };
+        let b = Announce::from_json(&id.with_facts(id.announce(6, cb), cb, blocked.clone()).to_json()).unwrap();
+        assert_eq!(b.verify_facts(cb), blocked);
+        let mut stripped = b.clone();
+        stripped.facts.cannot_forward = None;
+        assert_eq!(stripped.verify_facts(cb), Facts::default());
+        let mut other = b.clone();
+        other.facts.cannot_forward = Some("platform".into());
+        assert_eq!(other.verify_facts(cb), Facts::default());
+        assert_eq!(Facts::from_json(&serde_json::json!({"forwards": false, "cannotForward": "Not A Code!"})).cannot_forward, None);
     }
 
     #[test]

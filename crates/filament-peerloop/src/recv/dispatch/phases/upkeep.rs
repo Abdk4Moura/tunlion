@@ -1309,6 +1309,7 @@ impl RecvLoop<'_> {
         let facts = filament_overlay::Facts {
             forwards,
             networks: networks.into_iter().map(|(cidr, iface)| filament_overlay::Network { cidr, iface }).collect(),
+            cannot_forward: crate::mesh::route::forward_block(l3.is_userspace()).map(|b| b.code().to_string()),
         };
         if !l3.set_served(crate::mesh::route::Served { routes: routes.clone(), facts }) {
             return;

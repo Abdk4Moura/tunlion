@@ -121,12 +121,83 @@ pub fn on_network(p: &Prefix, networks: &[Prefix]) -> bool {
     networks.iter().any(|n| n.len <= p.len && n.contains(p.addr))
 }
 
-/// Can this device forward for peers: Linux, with the kernel TUN (a
-/// userspace overlay has no kernel route to forward from; macOS and Windows
-/// forwarding is not built). The one answer the serve decision, the facts a
-/// device announces and the CLI's own pick list read. Pure.
+/// Why a device cannot forward for peers. Its code travels signed in the
+/// device's announce (`Facts::cannot_forward`), so a device granted an exit
+/// through it says why the exit is not usable; every client words it with
+/// `api_types::exit_unusable_words`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardBlock {
+    /// A Linux device on the userspace overlay: no kernel route to forward
+    /// from.
+    Userspace,
+    /// Not Linux: forwarding is built for Linux only.
+    Platform,
+}
+
+impl ForwardBlock {
+    pub const ALL: [ForwardBlock; 2] = [ForwardBlock::Userspace, ForwardBlock::Platform];
+
+    /// The code its announce carries.
+    pub fn code(self) -> &'static str {
+        match self {
+            ForwardBlock::Userspace => "userspace",
+            ForwardBlock::Platform => "platform",
+        }
+    }
+}
+
+/// What the router side of an exit grant says when the router advertises
+/// nothing that grant names: the router is linked and forwards, but is not
+/// serving it now (the grant not yet judged there).
+pub const NOT_SERVING: &str = "not-serving";
+
+/// THE answer to "can this device forward for peers, and if not why": Linux,
+/// with the kernel TUN (a userspace overlay has no kernel route to forward
+/// from; macOS and Windows forwarding is not built). Pure.
+pub fn forward_block(userspace: bool) -> Option<ForwardBlock> {
+    if !cfg!(target_os = "linux") {
+        Some(ForwardBlock::Platform)
+    } else if userspace {
+        Some(ForwardBlock::Userspace)
+    } else {
+        None
+    }
+}
+
+/// Can this device forward for peers ([`forward_block`] is none). The one
+/// answer the serve decision, the facts a device announces and the CLI's own
+/// pick list read. Pure.
 pub fn can_forward(userspace: bool) -> bool {
-    cfg!(target_os = "linux") && !userspace
+    forward_block(userspace).is_none()
+}
+
+/// A router an owner grant names this device's exit through, that this
+/// device cannot use: its name and why ([`ForwardBlock::code`] from its
+/// signed facts, or [`NOT_SERVING`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnusableExit {
+    pub router: String,
+    pub why: String,
+}
+
+/// THE answer to "which exit nodes are granted to this device but cannot
+/// carry it", from each linked router: its name, the owner rank behind an
+/// exit route through it to this device (either family), whether it
+/// advertises an exit route, and its signed facts. Granted (rank at least
+/// `EXIT_MIN_RANK`) and advertising none: unusable, with the router's own
+/// reason. Sorted by router, each once. Pure.
+pub fn unusable_exits<'a>(routers: impl IntoIterator<Item = (&'a str, u8, bool, &'a filament_overlay::Facts)>) -> Vec<UnusableExit> {
+    let mut out: Vec<UnusableExit> = routers
+        .into_iter()
+        .filter(|(_, rank, advertises, _)| *rank >= tunlion_access::net::EXIT_MIN_RANK && !*advertises)
+        .map(|(router, _, _, facts)| UnusableExit {
+            router: router.to_string(),
+            why: facts.cannot_forward.clone().unwrap_or_else(|| NOT_SERVING.to_string()),
+        })
+        .collect();
+    out.sort_by(|a, b| a.router.cmp(&b.router));
+    out.dedup_by(|a, b| a.router == b.router);
+    out
 }
 
 /// THE router's decision: which prefixes this device serves (forwards for
@@ -827,5 +898,34 @@ mod tests {
         for pref in [ExitPref::Granted, ExitPref::Off, ExitPref::Router("studio".into())] {
             assert_eq!(exit_choice(&pref, &two), exit_choice(&pref, &rev));
         }
+    }
+
+    /// A router that cannot forward says why, one reason per case, and the
+    /// device its exit grant names says that router is granted but cannot
+    /// carry it, never that nothing is granted.
+    #[test]
+    fn a_granted_exit_a_router_cannot_carry_is_said_with_its_reason() {
+        assert_eq!(forward_block(true), Some(if cfg!(target_os = "linux") { ForwardBlock::Userspace } else { ForwardBlock::Platform }));
+        assert_eq!(can_forward(false), cfg!(target_os = "linux"));
+        assert_eq!(can_forward(false), forward_block(false).is_none());
+        let codes: Vec<&str> = ForwardBlock::ALL.iter().map(|b| b.code()).collect();
+        assert!(!codes.contains(&NOT_SERVING), "{codes:?}");
+        let userspace = filament_overlay::Facts { forwards: false, networks: vec![], cannot_forward: Some("userspace".into()) };
+        let forwarding = filament_overlay::Facts { forwards: true, ..Default::default() };
+        let got = unusable_exits([
+            ("dovm", 3, false, &userspace),
+            ("nas", 3, true, &forwarding),
+            ("lan", 1, false, &userspace),
+            ("studio", 2, false, &forwarding),
+            ("dovm", 3, false, &userspace),
+        ]);
+        assert_eq!(
+            got,
+            vec![
+                UnusableExit { router: "dovm".into(), why: "userspace".into() },
+                UnusableExit { router: "studio".into(), why: NOT_SERVING.into() },
+            ],
+            "granted at rank 2 or more and advertising none; an advertising router is usable, a rank-1 grant is no exit grant"
+        );
     }
 }

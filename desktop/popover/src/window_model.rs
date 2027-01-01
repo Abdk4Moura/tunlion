@@ -287,7 +287,17 @@ pub fn exit_pick(exits: Option<&Value>, setting: Option<&str>) -> ExitPick {
     let named = !(setting.is_empty() || none || setting.eq_ignore_ascii_case("granted"));
     // The line under the picker says what holds now; the choices are the
     // one picker every client shows.
-    let sub = if c.rows.len() == 1 && !named {
+    // Granted, but no router can carry it: the router's own reason, in the
+    // words every client shows (`api_types::exit_unusable_words`).
+    let unusable: Vec<String> = exits
+        .and_then(|e| e["unusable"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|u| Some(tunlion_desktop_common::api_types::exit_unusable_words(&safe_text(u["router"].as_str()?), u["why"].as_str()?)))
+        .collect();
+    let sub = if c.rows.len() == 1 && !named && !unusable.is_empty() {
+        unusable.join(" ")
+    } else if c.rows.len() == 1 && !named {
         "No exit node is granted to this device.".to_string()
     } else if none {
         "Internet traffic goes out directly, not through an exit node.".to_string()
@@ -2541,6 +2551,12 @@ mod tests {
             assert_eq!(p.choices, [("none".to_string(), "None".to_string())]);
             assert_eq!((p.picked, p.sub.as_str()), (0, "No exit node is granted to this device."));
         }
+        // Granted, but the router runs without the kernel overlay: said, with
+        // its reason, never "not granted".
+        let ex = json!({"allowed": [], "inUse": null, "unusable": [{"router": "dovm", "why": "userspace"}]});
+        let p = exit_pick(Some(&ex), Some(""));
+        assert_eq!(p.choices, [("none".to_string(), "None".to_string())]);
+        assert_eq!(p.sub, "Granted, but dovm cannot carry it: it runs without the kernel overlay.");
     }
 
     #[test]
