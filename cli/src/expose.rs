@@ -219,19 +219,11 @@ pub(crate) fn service_target(host: &str, port: u16) -> Option<(String, u16)> {
     }
 }
 
-/// One service as a line, `tunlion doctor` style: the name to open, where it
-/// is, and who may use it (or whether you may). Pure.
+/// One service as a line, `tunlion doctor` style: the name to open, then
+/// the core's words for where it is and who may use it. Pure.
 pub(crate) fn service_line(r: &filament_peerloop::services_view::ServiceRow, width: usize) -> String {
     let pad = width.saturating_sub(r.name.chars().count());
-    let open = format!("http://{}", r.name);
-    let tail = if r.mine {
-        format!("port {}, for {}", r.port, if r.who.is_empty() { "nobody yet".to_string() } else { r.who.join(", ") })
-    } else if r.usable {
-        format!("on {}, port {}", r.device, r.port)
-    } else {
-        format!("on {}, not shared with this device", r.device)
-    };
-    format!("    {open}{}  {tail}", " ".repeat(pad))
+    format!("    http://{}{}  {}", r.name, " ".repeat(pad), r.said)
 }
 
 /// Where this device serves its shared `port` locally: the target `expose`

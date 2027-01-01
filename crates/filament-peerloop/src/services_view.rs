@@ -32,6 +32,20 @@ pub struct ServiceRow {
     pub who: Vec<String>,
     /// Whether this device may use it.
     pub usable: bool,
+    /// The row in words after its name, the same on every client
+    /// ([`said`]).
+    pub said: String,
+}
+
+/// A row's words after its name: where it is and who may use it. Pure.
+pub fn said(mine: bool, device: &str, port: u16, who: &[String], usable: bool) -> String {
+    if mine {
+        format!("port {port}, for {}", if who.is_empty() { "nobody yet".to_string() } else { who.join(", ") })
+    } else if usable {
+        format!("on {device}, port {port}")
+    } else {
+        format!("on {device}, not shared with this device")
+    }
 }
 
 /// The words for who may use a service: every member, or each device by
@@ -61,15 +75,19 @@ pub fn rows(store: &Store, local: &LocalState, me: &DeviceKey, names: &BTreeMap<
         .filter_map(|(name, e, s)| {
             let dev = *by_v6.get(&s.device)?;
             let mine = dev == *me;
+            let device = if mine { names.get(me).cloned().unwrap_or_else(|| "this device".into()) } else { e.name.clone() };
+            let who = if mine { audience(store, me, &s.name, names) } else { Vec::new() };
+            let usable = may(&dev, s.port);
             Some(ServiceRow {
+                said: said(mine, &device, s.port, &who, usable),
                 name,
                 service: s.name.clone(),
-                device: if mine { names.get(me).cloned().unwrap_or_else(|| "this device".into()) } else { e.name.clone() },
+                device,
                 device_key: hex::encode(dev),
                 port: s.port,
                 mine,
-                who: if mine { audience(store, me, &s.name, names) } else { Vec::new() },
-                usable: may(&dev, s.port),
+                who,
+                usable,
             })
         })
         .collect();
