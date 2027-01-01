@@ -1594,9 +1594,13 @@ impl Conn {
                 "replaying buffered transport-offer from {} on link install",
                 built.peer_id
             ));
-            let _ = self
-                .tx
-                .send(Ev::Signal(buffered_offer_signal(&built.peer_id, offer)));
+            let mut signal = buffered_offer_signal(&built.peer_id, offer);
+            // The replay says what the original offer said beyond its
+            // candidates (its nonce, whether its port is fixed).
+            if let Some(facts) = self.direct.peer_offers.get(&built.peer_id) {
+                facts.stamp(&mut signal["data"]);
+            }
+            let _ = self.tx.send(Ev::Signal(signal));
         }
     }
 

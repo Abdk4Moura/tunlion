@@ -2341,6 +2341,7 @@ pub async fn race_connect_answered(
         context,
         endpoint,
         None,
+        None,
         peer_cands,
         secret,
         peer_id,
@@ -2390,6 +2391,7 @@ pub async fn race_connect_legs(
     context: &crate::TransportContext,
     endpoint: BoundEndpoint,
     inbound: Option<listener::Expect>,
+    nonces: Option<(String, String)>,
     peer_cands: Vec<String>,
     secret: &str,
     peer_id: String,
@@ -2484,21 +2486,29 @@ pub async fn race_connect_legs(
     // The pair secret's key, and the two devices every tag of this race is
     // bound to (`handshake::LinkIds`): this end's uid and the peer's, the
     // same two the role election reads.
+    // With both offers' nonces, the attempts too.
     struct RaceAuth {
         tkey: [u8; 32],
         me: String,
         peer: String,
+        nonces: Option<(String, String)>,
     }
     impl RaceAuth {
         fn ids(&self, is_dialer: bool) -> LinkIds<'_> {
+            let n = self.nonces.as_ref().map(|(mine, peer)| (mine.as_str(), peer.as_str()));
             if is_dialer {
-                LinkIds { dialer: &self.me, acceptor: &self.peer }
+                LinkIds { dialer: &self.me, acceptor: &self.peer, nonces: n }
             } else {
-                LinkIds { dialer: &self.peer, acceptor: &self.me }
+                LinkIds { dialer: &self.peer, acceptor: &self.me, nonces: n.map(|(m, p)| (p, m)) }
             }
         }
     }
-    let tkey = Arc::new(RaceAuth { tkey: transport_key(secret), me: my_uid.clone(), peer: peer_uid.clone() });
+    let tkey = Arc::new(RaceAuth {
+        tkey: transport_key(secret),
+        me: my_uid.clone(),
+        peer: peer_uid.clone(),
+        nonces: nonces.clone(),
+    });
 
     // One future that resolves to an authenticated (conn, send, recv) or errors.
     async fn auth_conn(
@@ -2685,7 +2695,7 @@ pub async fn race_connect_legs(
         // new selection rule.
         match inbound {
             Some(expect) => {
-                expect.expect_peer(&my_uid, &peer_uid);
+                expect.expect_peer(&my_uid, &peer_uid, nonces.as_ref().map(|(m, p)| (m.as_str(), p.as_str())));
                 futs.push(Box::pin(accept_listened(context, expect, endpoint.clone(), route, handshook.clone())));
             }
             None => {

@@ -76,6 +76,7 @@ impl Conn {
         self.direct_pending.insert(
             pid.to_string(),
             DirectPending {
+                offer_nonce: String::new(),
                 attempt,
                 auth,
                 race_task: None,

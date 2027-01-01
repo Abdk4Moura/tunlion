@@ -69,7 +69,21 @@ struct Waiter {
     /// This end's uid and the peer's, once known.
     me: String,
     peer: Option<String>,
+    /// (this attempt's nonce, the peer's offer's), when both carry one.
+    nonces: Option<(String, String)>,
     tx: tokio::sync::oneshot::Sender<Accepted>,
+}
+
+impl Waiter {
+    /// The devices (and attempts) the dialer's tag must name: the peer
+    /// dialing, this end accepting.
+    fn ids(&self) -> Option<LinkIds<'_>> {
+        Some(LinkIds {
+            dialer: self.peer.as_deref()?,
+            acceptor: &self.me,
+            nonces: self.nonces.as_ref().map(|(mine, peer)| (peer.as_str(), mine.as_str())),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -109,6 +123,9 @@ impl Drop for Expect {
     fn drop(&mut self) {
         let mut w = self.listener.waiters.lock().unwrap_or_else(|p| p.into_inner());
         w.list.retain(|x| x.id != self.id);
+        drop(w);
+        // A connection parked as ambiguous may match the claim left behind.
+        self.listener.changed.notify_waiters();
     }
 }
 
@@ -128,6 +145,8 @@ impl ClaimHandle {
         if let Some(l) = self.listener.upgrade() {
             let mut w = l.waiters.lock().unwrap_or_else(|p| p.into_inner());
             w.list.retain(|x| x.id != self.id);
+            drop(w);
+            l.changed.notify_waiters();
         }
     }
 
@@ -150,14 +169,15 @@ impl Expect {
         ClaimHandle { id: self.id, listener: Arc::downgrade(&self.listener) }
     }
 
-    /// Name the link's two devices (this end's uid, the peer's), when the
-    /// peer's was not known at the claim: until then nothing verifies
-    /// against this claim.
-    pub fn expect_peer(&self, me: &str, peer: &str) {
+    /// Name the link's two devices (this end's uid, the peer's) and, when
+    /// both offers carried one, the two attempts' nonces (this attempt's, the
+    /// peer's): until the peer is named nothing verifies against this claim.
+    pub fn expect_peer(&self, me: &str, peer: &str, nonces: Option<(&str, &str)>) {
         let mut w = self.listener.waiters.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(x) = w.list.iter_mut().find(|x| x.id == self.id) {
             x.me = me.to_string();
             x.peer = Some(peer.to_string());
+            x.nonces = nonces.map(|(m, p)| (m.to_string(), p.to_string()));
         }
         drop(w);
         self.listener.changed.notify_waiters();
@@ -221,6 +241,7 @@ impl DirectListener {
             tkey: super::transport_key(secret),
             me: me.to_string(),
             peer: peer.map(str::to_string),
+            nonces: None,
             tx,
         });
         drop(w);
@@ -290,8 +311,9 @@ pub fn port_fixed(context: &crate::TransportContext, port: u16) -> bool {
 /// devices when the peer's is known.
 struct Claim<'a> {
     tkey: &'a [u8; 32],
-    me: &'a str,
-    peer: Option<&'a str>,
+    /// What the dialer's tag must name (`Waiter::ids`); `None` until the
+    /// attempt names its peer.
+    ids: Option<LinkIds<'a>>,
 }
 
 /// Which registered attempt an inbound connection is for: the one whose key
@@ -303,8 +325,7 @@ struct Claim<'a> {
 fn pick(claims: &[Claim<'_>], km: &[u8; 32], tag: &[u8; 32]) -> Option<usize> {
     let mut hits = Vec::new();
     for (i, c) in claims.iter().enumerate() {
-        let Some(peer) = c.peer else { continue };
-        let ids = LinkIds { dialer: peer, acceptor: c.me };
+        let Some(ids) = c.ids else { continue };
         if super::ct_eq(&super::auth_tag_bound(c.tkey, km, "dialer", ids), tag) {
             hits.push(i);
         }
@@ -397,7 +418,9 @@ async fn accept_loop(
 /// Read the dialer's tag (within [`TAG_BUDGET`]), find its attempt, answer,
 /// and hand the connection over. When no claim matches yet, wait up to
 /// [`PARK_BUDGET`] for the claims to change and look again; close it when
-/// none does.
+/// none does, and stop at once when the dialer gives up (the connection
+/// closes). The matching claim is taken only once this end's answer is
+/// written, so a connection that dies meanwhile leaves the claim to the next.
 async fn hand_over(conn: quinn::Connection, waiters: &Mutex<Waiters>, changed: &tokio::sync::Notify) -> Result<()> {
     let km = super::keying_material(&conn)?;
     let read = async {
@@ -413,33 +436,48 @@ async fn hand_over(conn: quinn::Connection, waiters: &Mutex<Waiters>, changed: &
             return Err(anyhow!("an inbound connection from {} sent no tag in time", conn.remote_address()));
         }
     };
-    let take = || {
-        let mut w = waiters.lock().unwrap_or_else(|p| p.into_inner());
-        let claims: Vec<Claim<'_>> =
-            w.list.iter().map(|x| Claim { tkey: &x.tkey, me: &x.me, peer: x.peer.as_deref() }).collect();
-        let hit = pick(&claims, &km, &tag);
-        drop(claims);
-        hit.map(|i| w.list.remove(i))
+    // The claim that matches, looked at but not taken: (its id, this end's
+    // answer to write).
+    let find = || {
+        let w = waiters.lock().unwrap_or_else(|p| p.into_inner());
+        let claims: Vec<Claim<'_>> = w.list.iter().map(|x| Claim { tkey: &x.tkey, ids: x.ids() }).collect();
+        let hit = pick(&claims, &km, &tag)?;
+        let x = &w.list[hit];
+        let answer = super::auth_tag_bound(&x.tkey, &km, "acceptor", x.ids()?);
+        Some((x.id, answer))
     };
     let parked_until = tokio::time::Instant::now() + PARK_BUDGET;
-    let waiter = loop {
+    let (id, answer) = loop {
         // Armed before the look, so a change between the two is not missed.
         let next = changed.notified();
         tokio::pin!(next);
         next.as_mut().enable();
-        if let Some(w) = take() {
-            break w;
+        if let Some(found) = find() {
+            break found;
         }
-        if tokio::time::timeout_at(parked_until, next).await.is_err() {
-            conn.close(quinn::VarInt::from_u32(0x4e41), b"no attempt");
-            return Err(anyhow!("DIRECT-AUTH-FAIL: no direct attempt here matches the dialer from {}", conn.remote_address()));
+        tokio::select! {
+            _ = conn.closed() => {
+                return Err(anyhow!("a parked connection from {} closed before a claim matched it", conn.remote_address()));
+            }
+            r = tokio::time::timeout_at(parked_until, next) => {
+                if r.is_err() {
+                    conn.close(quinn::VarInt::from_u32(0x4e41), b"no attempt");
+                    return Err(anyhow!("DIRECT-AUTH-FAIL: no direct attempt here matches the dialer from {}", conn.remote_address()));
+                }
+            }
         }
     };
-    let Some(peer) = waiter.peer.as_deref() else {
-        return Err(anyhow!("a claim without its peer was picked"));
+    send.write_all(&answer).await.context("write auth tag")?;
+    // Answered: now take the claim, if it is still there (it may have been
+    // withdrawn or taken while the answer was written).
+    let waiter = {
+        let mut w = waiters.lock().unwrap_or_else(|p| p.into_inner());
+        w.list.iter().position(|x| x.id == id).map(|i| w.list.remove(i))
     };
-    let ids = LinkIds { dialer: peer, acceptor: &waiter.me };
-    send.write_all(&super::auth_tag_bound(&waiter.tkey, &km, "acceptor", ids)).await.context("write auth tag")?;
+    let Some(waiter) = waiter else {
+        conn.close(quinn::VarInt::from_u32(0x4e41), b"attempt ended");
+        return Err(anyhow!("the attempt for {} ended while it was answered", conn.remote_address()));
+    };
     if let Err(back) = waiter.tx.send(Accepted { conn, send, recv }) {
         back.conn.close(quinn::VarInt::from_u32(0x4e41), b"attempt ended");
     }
@@ -499,6 +537,7 @@ mod tests {
             &ctx,
             a.endpoint,
             a.inbound,
+            None,
             cands,
             secret,
             format!("sid-{them}"),
@@ -623,16 +662,19 @@ mod tests {
     fn only_the_one_claim_for_that_device_pair_matches() {
         let key = super::super::transport_key("fleet");
         let km = [7u8; 32];
-        let from_b = super::super::auth_tag_bound(&key, &km, "dialer", LinkIds { dialer: "uid-b", acceptor: "uid-vps" });
-        let claim = |peer: &'static str| Claim { tkey: &key, me: "uid-vps", peer: Some(peer) };
+        let from_b = super::super::auth_tag_bound(&key, &km, "dialer", LinkIds { dialer: "uid-b", acceptor: "uid-vps", nonces: None });
+        let claim = |peer: &'static str| Claim {
+            tkey: &key,
+            ids: Some(LinkIds { dialer: peer, acceptor: "uid-vps", nonces: None }),
+        };
         assert_eq!(pick(&[claim("uid-a")], &km, &from_b), None, "A's claim never takes B's dial");
         assert_eq!(pick(&[claim("uid-a"), claim("uid-b")], &km, &from_b), Some(1));
         assert_eq!(pick(&[claim("uid-b"), claim("uid-b")], &km, &from_b), None, "two live claims: refused, not guessed");
-        let unnamed = Claim { tkey: &key, me: "uid-vps", peer: None };
+        let unnamed = Claim { tkey: &key, ids: None };
         assert_eq!(pick(&[unnamed], &km, &from_b), None, "a claim with no peer named yet takes nothing");
         let unbound = super::super::auth_tag(&key, &km, "dialer");
         assert_eq!(pick(&[claim("uid-b")], &km, &unbound), None, "an unbound tag (filament-direct/3) never matches");
-        let reflected = super::super::auth_tag_bound(&key, &km, "acceptor", LinkIds { dialer: "uid-b", acceptor: "uid-vps" });
+        let reflected = super::super::auth_tag_bound(&key, &km, "acceptor", LinkIds { dialer: "uid-b", acceptor: "uid-vps", nonces: None });
         assert_eq!(pick(&[claim("uid-b")], &km, &reflected), None, "an acceptor's tag is never taken for a dialer's");
     }
 
@@ -666,7 +708,7 @@ mod tests {
             let t0 = std::time::Instant::now();
             let conn = ep.connect(target, "filament-direct").unwrap().await.expect("handshake with the listener");
             let key = super::super::transport_key("pair");
-            let ids = LinkIds { dialer: "uid-peer", acceptor: "uid-vps" };
+            let ids = LinkIds { dialer: "uid-peer", acceptor: "uid-vps", nonces: None };
             super::super::authenticate_bound(&conn, &key, true, Some(ids)).await.expect("the legitimate dial is answered");
             assert!(t0.elapsed() < TAG_BUDGET, "it waited for the flood's tag budget: {:?}", t0.elapsed());
             drop(me);
@@ -717,10 +759,16 @@ mod tests {
     /// Dial `target` as device `peer` to device `me` under `secret`, and
     /// authenticate as the dialer.
     async fn dial_as(ep: &Endpoint, target: std::net::SocketAddr, secret: &str, peer: &str, me: &str) -> Result<()> {
+        dial_with(ep, target, secret, LinkIds { dialer: peer, acceptor: me, nonces: None }).await.map(|_| ())
+    }
+
+    /// Dial `target` and authenticate as the dialer naming `ids`; the
+    /// connection, once answered.
+    async fn dial_with(ep: &Endpoint, target: std::net::SocketAddr, secret: &str, ids: LinkIds<'_>) -> Result<quinn::Connection> {
         let conn = ep.connect(target, "filament-direct")?.await?;
         let key = super::super::transport_key(secret);
-        super::super::authenticate_bound(&conn, &key, true, Some(LinkIds { dialer: peer, acceptor: me })).await?;
-        Ok(())
+        super::super::authenticate_bound(&conn, &key, true, Some(ids)).await?;
+        Ok(conn)
     }
 
     /// Second review finding 2: Initials from spoofed source addresses (here
@@ -812,7 +860,7 @@ mod tests {
             let dial = dial_as(&ep, target, "pair", "uid-peer", "uid-vps");
             let name_later = async {
                 tokio::time::sleep(Duration::from_millis(400)).await;
-                claim.expect_peer("uid-vps", "uid-peer");
+                claim.expect_peer("uid-vps", "uid-peer", None);
                 tokio::time::timeout(BOUND, claim.accepted()).await
             };
             let (dialed, got) = tokio::join!(dial, name_later);
@@ -820,6 +868,109 @@ mod tests {
             got.expect("in time").expect("the attempt got the early dial");
         };
         tokio::time::timeout(Duration::from_secs(60), run).await.expect("within 60s");
+    }
+
+    /// Final review (1): a dialer that gives up while parked is dropped at
+    /// once, and the claim it would have matched stays for the next dial.
+    #[tokio::test]
+    async fn a_dialer_that_gave_up_while_parked_takes_no_claim() {
+        let run = async {
+            let pv = free_port();
+            let vps = context_with_port(pv);
+            start(&vps).unwrap();
+            let l = vps.direct_listener().unwrap();
+            let mut claim = l.expect("pair", "uid-vps", None);
+            let target: std::net::SocketAddr = format!("127.0.0.1:{pv}").parse().unwrap();
+            // The dialer sends its tag, is parked (the peer is not named yet),
+            // and gives up.
+            let quitter = client_at("127.0.0.1");
+            let conn = quitter.connect(target, "filament-direct").unwrap().await.unwrap();
+            let key = super::super::transport_key("pair");
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            let ids = LinkIds { dialer: "uid-peer", acceptor: "uid-vps", nonces: None };
+            send.write_all(&super::super::auth_tag_bound(&key, &conn_km(&conn), "dialer", ids)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            conn.close(0u32.into(), b"gave up");
+            drop(conn);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            claim.expect_peer("uid-vps", "uid-peer", None);
+            assert_eq!(l.claims(), 1, "the quitter's connection took the claim");
+            // The next dial gets it.
+            let ep = client_at("127.0.0.1");
+            let (dialed, got) = tokio::join!(
+                dial_as(&ep, target, "pair", "uid-peer", "uid-vps"),
+                tokio::time::timeout(BOUND, claim.accepted()),
+            );
+            dialed.expect("the next dial is answered");
+            got.expect("in time").expect("the claim got the next dial, not an error");
+        };
+        tokio::time::timeout(Duration::from_secs(60), run).await.expect("within 60s");
+    }
+
+    fn conn_km(conn: &quinn::Connection) -> [u8; 32] {
+        super::super::keying_material(conn).unwrap()
+    }
+
+    /// Final review (2): the tags bind both attempts' nonces, so a dial from
+    /// the peer's earlier attempt never matches this attempt's claim, while
+    /// one naming the current two does.
+    #[tokio::test]
+    async fn a_dial_from_another_attempt_never_matches() {
+        let run = async {
+            let pv = free_port();
+            let vps = context_with_port(pv);
+            start(&vps).unwrap();
+            let l = vps.direct_listener().unwrap();
+            let mut claim = l.expect("pair", "uid-vps", None);
+            claim.expect_peer("uid-vps", "uid-peer", Some(("vps-new", "peer-new")));
+            let target: std::net::SocketAddr = format!("127.0.0.1:{pv}").parse().unwrap();
+            let old = LinkIds { dialer: "uid-peer", acceptor: "uid-vps", nonces: Some(("peer-old", "vps-new")) };
+            let ep = client_at("127.0.0.1");
+            assert!(dial_with(&ep, target, "pair", old).await.is_err(), "the peer's earlier attempt was answered");
+            let none = LinkIds { dialer: "uid-peer", acceptor: "uid-vps", nonces: None };
+            assert!(dial_with(&ep, target, "pair", none).await.is_err(), "a dial naming no attempts was answered");
+            let now = LinkIds { dialer: "uid-peer", acceptor: "uid-vps", nonces: Some(("peer-new", "vps-new")) };
+            let (dialed, got) = tokio::join!(dial_with(&ep, target, "pair", now), tokio::time::timeout(BOUND, claim.accepted()));
+            dialed.expect("the current attempt's dial is answered");
+            got.expect("in time").expect("the claim got it");
+        };
+        tokio::time::timeout(Duration::from_secs(60), run).await.expect("within 60s");
+    }
+
+    /// Final review (3): a dial parked as ambiguous (two identical claims) is
+    /// looked at again when one claim is withdrawn, or dropped, and goes to
+    /// the one left.
+    #[tokio::test]
+    async fn an_ambiguous_dial_is_matched_when_a_claim_goes() {
+        for by_drop in [false, true] {
+            let run = async {
+                let pv = free_port();
+                let vps = context_with_port(pv);
+                start(&vps).unwrap();
+                let l = vps.direct_listener().unwrap();
+                let first = l.expect("pair", "uid-vps", Some("uid-peer"));
+                let mut second = l.expect("pair", "uid-vps", Some("uid-peer"));
+                let target: std::net::SocketAddr = format!("127.0.0.1:{pv}").parse().unwrap();
+                let ep = client_at("127.0.0.1");
+                let resolve = async {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let kept = if by_drop {
+                        drop(first);
+                        None
+                    } else {
+                        first.handle().withdraw();
+                        Some(first)
+                    };
+                    let got = tokio::time::timeout(BOUND, second.accepted()).await;
+                    drop(kept);
+                    got
+                };
+                let (dialed, got) = tokio::join!(dial_as(&ep, target, "pair", "uid-peer", "uid-vps"), resolve);
+                dialed.expect("the parked dial is answered once one claim goes");
+                got.expect("in time").expect("the claim left got it");
+            };
+            tokio::time::timeout(Duration::from_secs(60), run).await.expect("within 60s");
+        }
     }
 
     /// An inbound connection that no attempt claims is closed, not parked.
@@ -837,7 +988,7 @@ mod tests {
         .expect("handshake in time")
         .expect("QUIC handshake with the listener");
         let tkey = super::super::transport_key("not-mine");
-        let ids = LinkIds { dialer: "uid-peer", acceptor: "uid-me" };
+        let ids = LinkIds { dialer: "uid-peer", acceptor: "uid-me", nonces: None };
         let r = tokio::time::timeout(BOUND, super::super::authenticate_bound(&conn, &tkey, true, Some(ids)))
             .await
             .expect("auth ends in time");

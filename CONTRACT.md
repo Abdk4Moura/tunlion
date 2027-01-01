@@ -437,7 +437,12 @@ A signaled race's tags (`filament-direct/4`) are bound to the two devices:
 the dialer writes `HMAC(tkey, km || "|dialer|" || len16(d) || d || len16(a)
 || a)` and the acceptor answers with the same over `"|acceptor|"`, where `d`
 is the dialer's install uid and `a` the acceptor's, each end naming itself
-and the peer as the role election does. A daemon receives every direct dial
+and the peer as the role election does. When both ends' transport-offers
+carried a `"nonce"` (a fresh random value per attempt, hex), both tags then
+add `"|n|" || len16(dn) || dn || len16(an) || an`, the dialer's and the
+acceptor's attempt nonces, so a connection from an earlier attempt of either
+end never authenticates for a later one; when either offer carried none (a
+one-shot command), neither end adds it. A daemon receives every direct dial
 on one UDP port (`direct-port`, 47822 by default) and hands a connection to
 the attempt whose key and pair of uids produced the tag, so a sibling's dial
 under the shared fleet secret never lands on another sibling's attempt. The

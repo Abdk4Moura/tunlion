@@ -551,25 +551,40 @@ pub(crate) fn auth_tag(tkey: &[u8; 32], km: &[u8; 32], who: &str) -> [u8; 32] {
 /// of a race bind the connection to that pair of devices: a dial from a
 /// sibling that holds the same secret (the fleet secret) never verifies as
 /// another sibling's.
+///
+/// `nonces` is (the dialer's attempt nonce, the acceptor's), each from its
+/// transport-offer, when both offers carried one: it binds the connection to
+/// that pair of attempts, so a connection from an earlier attempt of either
+/// end never authenticates for a later one.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LinkIds<'a> {
     pub dialer: &'a str,
     pub acceptor: &'a str,
+    pub nonces: Option<(&'a str, &'a str)>,
 }
 
 /// [`auth_tag`] bound to the two devices of the link: HMAC(transport_key,
 /// keying_material || "|" || who || "|" || len16(dialer) || dialer ||
-/// len16(acceptor) || acceptor). Pure.
+/// len16(acceptor) || acceptor), followed, when the link's attempts carry
+/// nonces, by "|n|" || len16(dialer_nonce) || dialer_nonce ||
+/// len16(acceptor_nonce) || acceptor_nonce. Pure.
 pub(crate) fn auth_tag_bound(tkey: &[u8; 32], km: &[u8; 32], who: &str, ids: LinkIds<'_>) -> [u8; 32] {
     let mut msg = Vec::with_capacity(32 + 16 + ids.dialer.len() + ids.acceptor.len() + 5);
     msg.extend_from_slice(km);
     msg.push(b'|');
     msg.extend_from_slice(who.as_bytes());
     msg.push(b'|');
-    for id in [ids.dialer, ids.acceptor] {
-        let len = u16::try_from(id.len()).unwrap_or(u16::MAX);
+    let mut put = |v: &str, msg: &mut Vec<u8>| {
+        let len = u16::try_from(v.len()).unwrap_or(u16::MAX);
         msg.extend_from_slice(&len.to_be_bytes());
-        msg.extend_from_slice(&id.as_bytes()[..usize::from(len)]);
+        msg.extend_from_slice(&v.as_bytes()[..usize::from(len)]);
+    };
+    put(ids.dialer, &mut msg);
+    put(ids.acceptor, &mut msg);
+    if let Some((d, a)) = ids.nonces {
+        msg.extend_from_slice(b"|n|");
+        put(d, &mut msg);
+        put(a, &mut msg);
     }
     hmac_sha256_raw(tkey, &msg)
 }

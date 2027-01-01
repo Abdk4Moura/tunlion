@@ -645,6 +645,7 @@ async fn a_race_keeps_the_refusal_of_a_peer_of_another_version() {
             &ctx,
             ep,
             None,
+            None,
             vec![addr.to_string()],
             "secret",
             "pid-old".to_string(),
@@ -1762,6 +1763,7 @@ async fn the_claimed_address_is_named_only_after_it_stayed_silent() {
         let won = race_connect_legs(
             &crate::TransportContext::default(),
             ep,
+            None,
             None,
             vec![silent.to_string()],
             "secret",

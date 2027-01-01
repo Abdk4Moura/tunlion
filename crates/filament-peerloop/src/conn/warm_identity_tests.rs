@@ -1896,6 +1896,7 @@ async fn different_uid_is_not_reused_as_the_same_device() {
 /// arms for a confirmed code ceremony (`ephemeral`).
 fn promote_pending(attempt: net::AttemptId, sid: &str, secret: &str) -> DirectPending {
     DirectPending {
+        offer_nonce: String::new(),
         attempt,
         auth: DirectAuth::device(1, "box", "00"),
         race_task: None,
@@ -2868,6 +2869,7 @@ async fn a_browser_transport_hint_establishes_without_the_direct_wait() {
     conn.direct_pending.insert(
         pid.to_string(),
         DirectPending {
+            offer_nonce: String::new(),
             attempt: net::AttemptId::next(),
             auth: DirectAuth::device(1, "web", "00"),
             race_task: None,
@@ -2962,6 +2964,7 @@ async fn a_transport_hint_binds_nothing_without_its_own_pending() {
     conn.direct_pending.insert(
         "sid-someone-else".into(),
         DirectPending {
+            offer_nonce: String::new(),
             attempt: net::AttemptId::next(),
             auth: DirectAuth::device(1, "other", "11"),
             race_task: None,
@@ -3022,6 +3025,7 @@ async fn a_hint_fills_an_empty_binding_and_never_overwrites_one() {
         conn.direct_pending.insert(
             pid.into(),
             DirectPending {
+                offer_nonce: String::new(),
                 attempt: net::AttemptId::next(),
                 auth: DirectAuth::device(1, secret.0, secret.1),
                 race_task: None,
@@ -3105,6 +3109,7 @@ async fn an_offer_from_a_cli_peer_does_not_cancel_its_direct_race() {
     conn.direct_pending.insert(
         pid.to_string(),
         DirectPending {
+            offer_nonce: String::new(),
             attempt: net::AttemptId::next(),
             auth: DirectAuth::device(1, "box", "00"),
             race_task: None,
@@ -3311,6 +3316,7 @@ fn armed_promotion(
     conn.direct_pending.insert(
         pid.to_string(),
         DirectPending {
+            offer_nonce: String::new(),
             attempt,
             auth: DirectAuth::ephemeral(1),
             race_task: None,
@@ -3352,6 +3358,7 @@ fn expired_direct_pending(conn: &mut Conn, pid: &str, deadline: Instant) {
     conn.direct_pending.insert(
         pid.to_string(),
         DirectPending {
+            offer_nonce: String::new(),
             attempt: net::AttemptId::next(),
             auth: DirectAuth::fleet(1),
             race_task: None,
@@ -4113,6 +4120,7 @@ fn build_state_with_tx(generation: u32) -> (BuildState, mpsc::UnboundedSender<Ev
 
 fn direct_pending_with(attempt: net::AttemptId, secret: (&str, &str)) -> DirectPending {
     DirectPending {
+        offer_nonce: String::new(),
         attempt,
         auth: DirectAuth::device(1, secret.0, secret.1),
         race_task: None,
