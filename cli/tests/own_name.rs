@@ -1,6 +1,6 @@
-//! A device has one name for itself, wherever it is asked for: `TUNLION_NAME`
-//! and `set name` win over the host's name for `addr` (and for `join`, which
-//! takes the same maker).
+//! A device has one name for itself, wherever it is asked for
+//! (`device_name::this_device`): the owner-signed name once the owner named
+//! it, else `TUNLION_NAME`, else `set name`, else the host's.
 //!
 //! `setup` enrols this device under the name it is given, signed by the owner,
 //! so from then on the name is the owner's: `set name` is the signed rename of
@@ -58,12 +58,18 @@ fn made_device(label: &str, name: &str, primary: bool) -> std::path::PathBuf {
     dir
 }
 
+/// `setup --name` is the owner naming this device (a signed Enrol), and
+/// TUNLION_NAME names a device only until the owner has named it: `addr`
+/// says the signed name, whatever the environment proposes. (Before the
+/// owner names it, TUNLION_NAME wins over the setting and the host:
+/// `tests::an_unnamed_mesh_device_takes_tunlion_name_over_its_setting`.)
 #[test]
-fn addr_names_this_device_by_tunlion_name_not_the_host() {
+fn addr_names_an_owner_named_device_by_its_signed_name_not_tunlion_name() {
     let dir = made_device("env", "first-name", false);
     let (ok, out) = run(&dir, &[("TUNLION_NAME", "studio-mac")], &["addr", "--json"]);
     assert!(ok, "addr: {out}");
-    assert!(out.contains("\"name\":\"studio-mac\"") || out.contains("\"name\": \"studio-mac\""), "{out}");
+    assert!(out.contains("\"name\":\"first-name\"") || out.contains("\"name\": \"first-name\""), "{out}");
+    assert!(!out.contains("studio-mac"), "TUNLION_NAME renamed an owner-named device: {out}");
 }
 
 #[test]
