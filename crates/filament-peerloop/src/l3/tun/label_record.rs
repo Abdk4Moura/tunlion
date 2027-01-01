@@ -141,7 +141,7 @@ pub fn settle(dir: &std::path::Path, owner: u32, fresh: &[(&str, Upstream)], now
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::l3::tun::utun_helper::{parse, validate, Host};
+    use crate::l3::tun::helper::{parse, validate, Host};
 
     const T0: u64 = 1_800_000_000;
     const HOUR: u64 = 3600;

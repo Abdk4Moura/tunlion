@@ -759,7 +759,7 @@ mod tests {
         all.extend(helper_amend(&r, &ExitRoutes { capture: r.capture.clone(), bypass: vec!["104.16.0.1/32".into()] }).unwrap());
         for line in &all {
             assert!(
-                matches!(crate::l3::tun::utun_helper::parse(line), Ok(crate::l3::tun::utun_helper::Request::Exit(_))),
+                matches!(crate::l3::tun::helper::parse(line), Ok(crate::l3::tun::helper::Request::Exit(_))),
                 "{line}"
             );
         }

@@ -995,7 +995,7 @@ pub(crate) fn utun_helper_dns_cleanup_failed(err: &anyhow::Error) {
     ui::say(&wording::utun_helper_dns_cleanup_failed(err));
 }
 
-pub(crate) fn utun_helper_warn_note(note: &str) {
+pub(crate) fn helper_warn_note(note: &str) {
     ui::say(&format!("  {} {note}", ui::paint(ui::Tone::Warn, "!")));
 }
 

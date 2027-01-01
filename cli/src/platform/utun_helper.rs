@@ -84,6 +84,7 @@ fn options(args: &[&str]) -> Result<Options> {
     Ok(Options { owner: owner.ok_or_else(|| anyhow::anyhow!("--owner-uid is required"))?, allow, exits })
 }
 
+use filament_peerloop::l3::tun::helper;
 use filament_peerloop::l3::tun::utun_helper::PROTOCOL;
 
 /// The helper protocol recorded in a plist, if any (a helper installed before
@@ -103,23 +104,20 @@ fn installed_allow() -> Vec<String> {
 }
 
 /// What to tell the person about an installed helper's protocol: nothing when
-/// it is ours, whatever build installed it; a refresh when it differs. Pure.
-fn protocol_note(installed: Option<u32>) -> Option<String> {
-    match installed {
-        Some(p) if p == PROTOCOL => None,
-        Some(p) => Some(format!("the network helper speaks protocol {p}, this tunlion needs {PROTOCOL}; refresh it: tunlion up --install")),
-        None => Some(format!("the network helper predates protocol {PROTOCOL}; refresh it: tunlion up --install")),
-    }
+/// it is ours, whatever build installed it; a refresh when it differs
+/// (`helper::protocol_note`, shared with the Windows overlay service). Pure.
+fn note_for(installed: Option<u32>) -> Option<String> {
+    helper::protocol_note("the network helper", installed, PROTOCOL)
 }
 
 /// What to tell the person about an installed helper's plist: its protocol
-/// ([`protocol_note`]), else a refresh when it was installed without exit
+/// ([`note_for`]), else a refresh when it was installed without exit
 /// nodes allowed (a hand-run install, or a protocol 5 build before the
 /// opt-in), which `up --install` then reinstalls with them. Pure.
 fn plist_note(plist_text: Option<&str>) -> Option<String> {
-    protocol_note(plist_text.and_then(protocol_in)).or_else(|| {
+    note_for(plist_text.and_then(protocol_in)).or_else(|| {
         (!plist_text.is_some_and(|t| t.contains("<string>--allow-exit</string>"))).then(|| {
-            "the network helper was installed without exit nodes allowed; refresh it: tunlion up --install".to_string()
+            helper::refresh("the network helper was installed without exit nodes allowed")
         })
     })
 }
@@ -179,23 +177,23 @@ fn plan(exe: &Path, owner: u32) -> Vec<String> {
             exe.display()
         ),
         format!("  2. write {PLIST} and load it (launchctl bootstrap system)"),
-        format!(
-            "It listens on {SOCKET} for uid {owner} only (any process of that uid can use it), \
-             serves one session at a time, creates the utun, sets its overlay addresses, and \
-             routes only the overlay and private space (10/8, 172.16/12, 192.168/16, 100.64/10, \
-             fc00::/7) that no other route already covers. Public prefixes need \
-             --allow-route <prefix> at install. It is installed with exit nodes allowed \
-             (--allow-exit): while this Mac uses an exit node its owner granted, the helper \
-             sends all internet traffic into the utun (0.0.0.0/1 and 128.0.0.0/1, and the \
-             IPv6 halves when the exit serves IPv6) and keeps the addresses the daemon itself \
-             needs on your gateway, until the session ends. It holds no keys. `tunlion uninstall` removes it."
-        ),
-        "The kernel overlay is machine-wide, as on Linux: other local users' apps reach the mesh \
-         as this device. If this account is deleted, uninstall the helper first, or a new \
-         account given the same uid inherits it."
+    ]
+    .into_iter()
+    .chain(helper::install_disclosure(
+        &format!("{SOCKET} for uid {owner} only"),
+        "the utun",
+        "It is installed with exit nodes allowed (--allow-exit): while this Mac uses an exit node \
+         its owner granted, the helper sends all internet traffic into the utun (0.0.0.0/1 and \
+         128.0.0.0/1, and the IPv6 halves when the exit serves IPv6) and keeps the addresses the \
+         daemon itself needs on your gateway, until the session ends.",
+    ))
+    .chain([
+        "If this account is deleted, uninstall the helper first, or a new account given the same \
+         uid inherits it."
             .into(),
         format!("Command: {}", install_command(exe, owner)),
-    ]
+    ])
+    .collect()
 }
 
 fn require_root() -> Result<()> {
@@ -354,7 +352,7 @@ pub(crate) fn offer(caps: &UiCapability) {
                 crate::render::line("  network helper: installed (kernel overlay)");
                 return;
             }
-            Some(note) => crate::render::utun_helper_warn_note(&note),
+            Some(note) => crate::render::helper_warn_note(&note),
         }
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| "tunlion".into());
@@ -412,14 +410,14 @@ mod tests {
     fn only_a_protocol_change_asks_for_a_refresh() {
         let ours = plist(501, PROTOCOL, &[], true);
         assert_eq!(protocol_in(&ours), Some(PROTOCOL));
-        assert_eq!(protocol_note(protocol_in(&ours)), None, "same protocol, any build: no nag");
+        assert_eq!(note_for(protocol_in(&ours)), None, "same protocol, any build: no nag");
         let older = plist(501, PROTOCOL - 1, &[], true);
-        let note = protocol_note(protocol_in(&older)).unwrap();
+        let note = note_for(protocol_in(&older)).unwrap();
         assert!(note.contains(&format!("protocol {}", PROTOCOL - 1)) && note.contains("tunlion up --install"), "{note}");
         // A helper installed with a build stamp instead of a protocol.
         let stamped = ours.replace(&format!("--protocol</string><string>{PROTOCOL}"), "--build</string><string>0.9.4+abc1234");
         assert_eq!(protocol_in(&stamped), None);
-        assert!(protocol_note(None).unwrap().contains("predates"));
+        assert!(note_for(None).unwrap().contains("predates"));
         // `serve` takes the recorded protocol and nothing malformed.
         assert!(options(&["--owner-uid", "501", "--protocol", "2"]).is_ok());
         assert!(options(&["--owner-uid", "501", "--protocol", "two"]).is_err());

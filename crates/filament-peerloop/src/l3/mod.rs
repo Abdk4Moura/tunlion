@@ -661,7 +661,7 @@ impl ExitRunner {
         match self.capture {
             Capture::PolicyTable => policy_route::run_plan(&exit_route::teardown_plan()),
             // A helper that does not know `exit` installed none.
-            Capture::SplitDefault => helper_run(&[exit_route::HELPER_OFF.to_string()]).or_else(|e| if e == HELPER_PREDATES_EXIT { Ok(()) } else { Err(e) }),
+            Capture::SplitDefault => helper_run(&[exit_route::HELPER_OFF.to_string()]).or_else(|e| if e == helper_predates_exit() { Ok(()) } else { Err(e) }),
             Capture::VpnInterface | Capture::Unsupported => Ok(()),
         }
     }
@@ -695,8 +695,9 @@ impl ExitRunner {
 }
 
 /// What an older network helper's refusal of `exit` is reported as.
-const HELPER_PREDATES_EXIT: &str =
-    "the network helper predates exit nodes; refresh it: tunlion up --install";
+fn helper_predates_exit() -> String {
+    tun::helper::refresh(&format!("{} predates exit nodes", tun::helper::HELPER_NAME))
+}
 
 /// Send the network helper these `exit` requests in order, stopping at the
 /// first refusal.
@@ -705,8 +706,8 @@ fn helper_run(lines: &[String]) -> Result<(), String> {
     {
         for line in lines {
             if let Err(e) = tun::exit_request(line) {
-                if e.downcast_ref::<tun::utun_helper::Refused>().is_some_and(|r| r.unknown_request()) {
-                    return Err(HELPER_PREDATES_EXIT.to_string());
+                if e.downcast_ref::<tun::helper::Refused>().is_some_and(|r| r.unknown_request()) {
+                    return Err(helper_predates_exit());
                 }
                 return Err(format!("{e:#}"));
             }
@@ -2978,7 +2979,8 @@ mod tests {
         let banner = diagnose_tun_failure(&denied, false);
         assert!(banner.contains("not elevated"), "{banner}");
         assert!(banner.contains(super::tun::kernel_overlay_how(super::tun::OverlayPlatform::Windows)), "{banner}");
-        assert!(!banner.contains("--install"), "{banner}");
+        // The fix is the overlay service, which `up --install` offers.
+        assert!(banner.contains("overlay service") && banner.contains("tunlion up --install"), "{banner}");
         assert!(banner.contains(&denied), "keep the original error: {banner}");
         assert!(!banner.contains("wintun.dll is missing"), "{banner}");
 

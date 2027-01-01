@@ -6,16 +6,25 @@
 #   pwsh -File scripts/fetch-wintun.ps1 -Dest <dir>
 #
 # Supply-chain integrity: the archive is pinned to its SHA256 before anything
-# is extracted, then the DLL must carry a valid WireGuard LLC Authenticode
-# signature. Either check failing throws. The amd64 DLL matches
+# is extracted, the DLL to its own SHA256, and it must carry a valid
+# WireGuard LLC Authenticode signature. The pins live in
+# packaging/windows-payload.txt. Either check failing throws. The amd64 DLL matches
 # x86_64-pc-windows-msvc. Writes <Dest>\wintun.dll and prints its path.
 param(
   [Parameter(Mandatory = $true)][string]$Dest
 )
 $ErrorActionPreference = 'Stop'
 
-$Version = '0.14.1'
-$Sha256 = '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
+# Version and pins come from the one Windows payload manifest.
+$manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\packaging\windows-payload.txt')
+function Pin([string]$key) {
+  $line = $manifest | Where-Object { $_ -match "^$([regex]::Escape($key)) " } | Select-Object -First 1
+  if (-not $line) { throw "packaging/windows-payload.txt has no '$key'" }
+  return ($line -split '\s+')[-1]
+}
+$Version = Pin 'wintun-version'
+$Sha256 = Pin 'wintun-zip-sha256'
+$DllSha256 = Pin 'wintun-dll-sha256 amd64'
 $Url = "https://www.wintun.net/builds/wintun-$Version.zip"
 
 $work = Join-Path ([IO.Path]::GetTempPath()) ("wintun-" + [Guid]::NewGuid().ToString('N'))
@@ -30,6 +39,8 @@ try {
   if ($actual -ne $Sha256) { throw "wintun-$Version.zip SHA256 mismatch: got $actual expected $Sha256" }
   Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $work 'x') -Force
   $dll = Join-Path $work 'x\wintun\bin\amd64\wintun.dll'
+  $dllActual = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLower()
+  if ($dllActual -ne $DllSha256) { throw "wintun.dll SHA256 mismatch: got $dllActual expected $DllSha256" }
   $sig = Get-AuthenticodeSignature -LiteralPath $dll
   if ($sig.Status -ne 'Valid') { throw "wintun.dll Authenticode not Valid: $($sig.Status)" }
   if ($sig.SignerCertificate.Subject -notmatch 'WireGuard LLC') {

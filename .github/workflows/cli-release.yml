@@ -166,6 +166,8 @@ jobs:
             throw "$tl does not have the Tunlion ownership marker"
           }
           Copy-Item -LiteralPath $tl -Destination out/
+          # Exactly what packaging/windows-payload.txt says a Windows package ships.
+          ./scripts/check-windows-payload.ps1 -Dir out
           Compress-Archive -Path "out/*" -DestinationPath "tunlion-${{ matrix.target }}.zip"
       - uses: actions/upload-artifact@v4
         with:
