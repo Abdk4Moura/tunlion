@@ -4,8 +4,9 @@
 //! in `access`: whose it is, made by a pairing, and that Extend cannot move
 //! it past the pairing).
 //!
-//! - The page offers End now and no Extend; End now runs `revoke` of exactly
-//!   that grant, and the line with its buttons goes away.
+//! - The page offers End now and no Extend; End now runs the CLI's End for
+//!   that device, by its key (`grants end KEY`), and the line with its
+//!   buttons goes away.
 //! - Nothing the window says names the device by a key fragment.
 //! - The sidebar's People row draws the name, never a bare "…": the name
 //!   keeps its room beside "14 hours ago" and the end chip.
@@ -32,8 +33,9 @@ case "$1 $2" in
   "grants --json") cat "$d/grants.json" ;;
   "requests --json") echo '{"api_version":1,"ok":true,"verb":"requests","asks":[],"ending_soon":[],"devices":{"online":0,"total":1}}' ;;
   "status --json") echo '{"ok":true,"verb":"status","running":true,"recent":[]}' ;;
-  "revoke $GRANT_NAME")
-    echo '{"ok":true,"action":"revoke","summary":"s","hash":"h","signed_by":"this device"}'
+  "grants end")
+    [ "$3" = "$KEY" ] || exit 2
+    echo '{"ok":true,"action":"end","device":"device-557a","key":"'"$3"'","ended":[{"grant":"'"$GRANT_NAME"'","verb":"files"}],"undo":false,"message":"Ended device-557a\u0027s access here (files)."}'
     cp "$d/devices-after.json" "$d/devices.json"; cp "$d/grants-after.json" "$d/grants.json" ;;
   *) exit 2 ;;
 esac
@@ -79,7 +81,7 @@ fn fake(now: u64) -> std::path::PathBuf {
         std::fs::write(dir.join(f), v.to_string()).unwrap();
     }
     let exe = dir.join("tunlion");
-    std::fs::write(&exe, FAKE.replace("$GRANT_NAME", GRANT)).unwrap();
+    std::fs::write(&exe, FAKE.replace("$GRANT_NAME", GRANT).replace("$KEY", KEY)).unwrap();
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
     // SAFETY: set before any thread of this test reads the environment.
     unsafe {
@@ -95,7 +97,7 @@ fn buttons(ui: &pop::AppWindow, label: &str) -> Vec<ElementHandle> {
 }
 
 fn revokes(d: &Path) -> Vec<String> {
-    std::fs::read_to_string(d.join("argv.log")).unwrap_or_default().lines().filter(|l| l.starts_with("revoke ") || l.starts_with("grant ")).map(str::to_string).collect()
+    std::fs::read_to_string(d.join("argv.log")).unwrap_or_default().lines().filter(|l| !l.starts_with("grants --json") && !l.starts_with("devices") && !l.starts_with("requests") && !l.starts_with("status")).map(str::to_string).collect()
 }
 
 thread_local! {
@@ -153,12 +155,12 @@ fn end_now_ends_a_code_pairing_and_the_row_goes() {
     assert_eq!(end.len(), 1);
     assert_eq!(end[0].accessible_enabled(), Some(true));
 
-    // End now: exactly the pairing's grant is revoked, once; the line and its
+    // End now: the CLI's End for that device, by key, once; the line and its
     // buttons go; nothing said names a key.
     end[0].invoke_accessible_default_action();
     until("the toast", || ui.get_toast().starts_with("Ended device-557a's access"));
     assert!(ui.get_toast().ends_with("(files)."), "it says what it ended: {}", ui.get_toast());
-    assert_eq!(revokes(&dir), [format!("revoke {GRANT} --json")]);
+    assert_eq!(revokes(&dir), [format!("grants end {KEY} --json")]);
     assert_eq!(ui.get_grant_line(), -1, "End now stayed after the access ended");
     assert!(buttons(&ui, "End device-557a's access now").is_empty(), "the End now button is still drawn");
     let line = ui.get_device_lines().row_data(0).unwrap();

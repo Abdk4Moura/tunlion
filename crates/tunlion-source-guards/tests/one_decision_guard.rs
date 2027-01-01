@@ -277,11 +277,23 @@ fn only_access_here_decides_a_devices_own_access_here() {
     let desktop = shipped(&["desktop"]);
     let by_words = calls(&desktop, &["summary.starts_with(", "summary.contains(", "summary.find("]);
     assert!(by_words.is_empty(), "a client finds grants by their summary words: {by_words:?}");
-    let grants = calls(&desktop, &["grant_args("]);
-    let allowed = |h: &String| h.starts_with("desktop/common/src/grants.rs:") || h.starts_with("desktop/popover/src/window.rs:");
-    assert!(grants.iter().all(allowed), "a new grant is asked for outside grants.rs (Extend) and the window's Undo: {grants:?}");
-    // The window's one other `grant_args`: Undo, which re-grants the end a
-    // grant had, never a moved one.
-    let window: Vec<&String> = grants.iter().filter(|h| h.starts_with("desktop/popover/src/window.rs:")).collect();
-    assert_eq!(window.len(), 1, "the window asks for a grant only in Undo: {window:?}");
+}
+
+/// Ending, extending and restoring a device's access are the CLI's actions
+/// (`tunlion grants end|extend|restore KEY`: it picks the grants, signs and
+/// revokes as one change, and says the words). The window's End now, Extend
+/// and Undo, the popover and the tray run those and render the answer: none
+/// of them builds a `grant` or `revoke` argv, or picks grants to sign.
+#[test]
+fn the_desktop_never_composes_an_access_end_or_extend() {
+    let clients = shipped(&["desktop/common/src/grants.rs", "desktop/common/src/answer.rs", "desktop/popover/src/window.rs", "desktop/popover/src/lib.rs", "desktop/tray/src"]);
+    assert!(clients.len() >= 5, "the scan saw {} files", clients.len());
+    let composed = calls(
+        &clients,
+        &["\"grant\".into()", "\"revoke\".into()", "[\"grant\",", "[\"revoke\",", "grant_args(", "revoke_args(", "regrant_args(", "extends_to).min()", "+ 3600"],
+    );
+    assert!(composed.is_empty(), "a client composes an access change the CLI owns: {composed:?}");
+    // And the CLI's actions are asked for only through grants.rs.
+    let cli = shipped(&["cli/src"]);
+    assert_eq!(calls(&cli, &["pub(crate) async fn access_cmd("]).len(), 1, "one CLI entry for grants end|extend|restore");
 }

@@ -148,7 +148,7 @@ pub(crate) fn lockdown_off_actions(warm: Option<&serde_json::Value>) -> Vec<(Str
 /// directory empty (guard `a_look_leaves_a_fresh_directory_empty`).
 fn is_a_look(cmd: &Cmd) -> bool {
     match cmd {
-        Cmd::Status { .. } | Cmd::Grants | Cmd::Rules | Cmd::Groups | Cmd::History { .. } | Cmd::Addr { .. } | Cmd::Id { action: None } => true,
+        Cmd::Status { .. } | Cmd::Grants { action: None } | Cmd::Rules | Cmd::Groups | Cmd::History { .. } | Cmd::Addr { .. } | Cmd::Id { action: None } => true,
         Cmd::Devices { action, .. } => action.is_none(),
         Cmd::Pending { action } => action.is_none(),
         Cmd::Owner { action } => action.is_none(),
@@ -2184,7 +2184,8 @@ pub(crate) async fn async_main() -> Result<()> {
         Cmd::Group { group, action, devices, preview, auth } => {
             crate::rules_cmd::group_cmd(group, action, devices, preview, auth, ui_caps.json || cli.json, cli.yes).await
         }
-        Cmd::Grants => crate::grant_cmd::grants_cmd(ui_caps.json || cli.json),
+        Cmd::Grants { action: None } => crate::grant_cmd::grants_cmd(ui_caps.json || cli.json),
+        Cmd::Grants { action: Some(action) } => crate::grant_cmd::access_cmd(action, ui_caps.json || cli.json).await,
         Cmd::Revoke { grant, auth } => {
             crate::grant_cmd::revoke_cmd(grant, auth, ui_caps.json || cli.json, cli.yes).await
         }

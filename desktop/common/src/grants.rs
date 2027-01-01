@@ -1,8 +1,9 @@
-//! Access grants on this device, through the CLI's engine-backed object
-//! commands (#1002): `grants --json`, `grant FROM VERB --until WHEN --json`
-//! and `revoke NAME --json`. The app window's End now, Extend and Undo and
-//! the tray's Extend run these and nothing else; nothing here writes a
-//! capability store.
+//! Access grants on this device, through the CLI: `grants --json` (the
+//! grants, each with the CLI's decision of whose own access here it is), and
+//! one device's own access ended, extended or restored by the CLI as one
+//! change: `grants end|extend|restore KEY --json`. The app window's End now,
+//! Extend and Undo and the tray's Extend run these and render the answer;
+//! they never compose grants and revokes themselves.
 //!
 //! - A grant on this device is signed by this device (exit 0, `signed_by`).
 //! - One that needs owner proof, with no person at a prompt, is queued (exit
@@ -45,9 +46,6 @@ pub struct Access {
     /// Extend cannot move it (no end, or it already ends with the code
     /// pairing or enrolment it rests on).
     pub extends_to: Option<u64>,
-    /// `grant --on` that makes the same grant again (its accounts, or its
-    /// service); None: this device, the default.
-    pub on: Option<String>,
 }
 
 /// `grants --json`. None when the CLI has no such command (main before
@@ -76,22 +74,11 @@ pub fn parse(v: &Value) -> Option<Vec<Grant>> {
                         device: d.to_ascii_lowercase(),
                         by_pairing: g["access"]["by"].as_str() == Some("pairing"),
                         extends_to: g["access"]["extends_to"].as_u64(),
-                        on: g["access"]["on"].as_str().map(str::to_string),
                     }),
                 })
             })
             .collect(),
     )
-}
-
-/// The verb word `grant` takes for a capability as `devices --json` names
-/// it.
-pub fn verb(cap: &str) -> &str {
-    match cap {
-        "transfer" | "files" => "files",
-        "mount" | "folders" => "folders",
-        other => other,
-    }
 }
 
 /// The grants that are the device with key `key` (hex)'s own access on this
@@ -102,60 +89,56 @@ pub fn of_device<'a>(all: &'a [Grant], key: &str) -> Vec<&'a Grant> {
     all.iter().filter(|g| g.counts && !key.is_empty() && g.access.as_ref().is_some_and(|a| a.device.eq_ignore_ascii_case(key))).collect()
 }
 
-/// The grant for the device with key `key` and `cap` on this device, if one
-/// counts.
-pub fn for_cap<'a>(all: &'a [Grant], key: &str, cap: &str) -> Option<&'a Grant> {
-    of_device(all, key).into_iter().find(|g| g.verb == verb(cap))
+/// `grants end KEY --json`: the CLI ends every grant that is that device's
+/// own access here, as one change.
+pub fn end_args(key: &str) -> Vec<String> {
+    ["grants", "end", key, "--json"].map(String::from).to_vec()
 }
 
-/// What End now ends, in words, each once in this order: "files, folders,
-/// shell, services". The CLI never lists a route as a device's own access
-/// here (it is the owner's), so none is said ended.
-pub fn ended_words(grants: &[&Grant]) -> String {
-    let has = |v: &str| grants.iter().any(|g| g.verb == v);
-    [("files", "files"), ("folders", "folders"), ("shell", "shell"), ("connect", "services")]
-        .into_iter()
-        .filter(|(v, _)| has(v))
-        .map(|(_, w)| w)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// The steps "Extend 1 hour" runs for these grants: for each the CLI can
-/// extend, a new grant to `device` (the name commands take) ending where the
-/// CLI said, then the old one revoked. Empty: nothing can be extended.
-pub fn extend_args(grants: &[&Grant], device: &str) -> Vec<Vec<String>> {
-    let mut steps = vec![];
-    for g in grants {
-        let Some(to) = g.access.as_ref().and_then(|a| a.extends_to) else { continue };
-        steps.push(regrant_args(g, device, Some(to)));
-        steps.push(revoke_args(&g.name));
+/// `grants extend KEY [--cap CAP] --json`: the CLI moves the end of that
+/// device's own access here (one capability's, when `cap` is given) by an
+/// hour, to what the engine allows, as one change.
+pub fn extend_args(key: &str, cap: Option<&str>) -> Vec<String> {
+    let mut a: Vec<String> = ["grants", "extend", key].map(String::from).to_vec();
+    if let Some(cap) = cap {
+        a.extend(["--cap".into(), cap.into()]);
     }
-    steps
-}
-
-/// `grant DEVICE VERB [--on ON] --until WHEN --json`: WHEN is Unix seconds
-/// (an exact end, as Undo needs), or `never`; ON names the accounts or the
-/// service when the grant has them.
-pub fn grant_args(device: &str, cap: &str, until: Option<u64>, on: Option<&str>) -> Vec<String> {
-    let mut a: Vec<String> = vec!["grant".into(), device.into(), verb(cap).into()];
-    if let Some(on) = on {
-        a.extend(["--on".into(), on.into()]);
-    }
-    a.extend(["--until".into(), until.map_or_else(|| "never".to_string(), |t| t.to_string()), "--json".into()]);
+    a.push("--json".into());
     a
 }
 
-/// `grant` for the same grant `g` again to `device`, ending at `until`: its
-/// verb and `--on` exactly as the CLI said them, so a shell keeps its
-/// accounts and a connect its service.
-pub fn regrant_args(g: &Grant, device: &str, until: Option<u64>) -> Vec<String> {
-    grant_args(device, &g.verb, until, g.access.as_ref().and_then(|a| a.on.as_deref()))
+/// `grants restore KEY GRANT... --json`: Undo, the grants `grants end`
+/// ended, brought back by the CLI.
+pub fn restore_args(key: &str, grants: &[String]) -> Vec<String> {
+    let mut a: Vec<String> = ["grants", "restore", key].map(String::from).to_vec();
+    a.extend(grants.iter().cloned());
+    a.push("--json".into());
+    a
 }
 
-/// `revoke NAME --json`.
-pub fn revoke_args(name: &str) -> Vec<String> {
-    vec!["revoke".into(), name.into(), "--json".into()]
+/// What `grants end|extend|restore` did, in the CLI's words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Done {
+    /// The sentence to show, as the CLI said it.
+    pub message: String,
+    /// Extend: the new end (the earliest, when several moved).
+    pub until: Option<u64>,
+    /// End: the grants `grants restore` takes to undo it, when the CLI said
+    /// it can bring them back; None: no Undo.
+    pub undo: Option<Vec<String>>,
+}
+
+/// The answer of a `grants end|extend|restore` that succeeded (its last JSON
+/// line). None when it printed none.
+pub fn done(out: &str) -> Option<Done> {
+    let v = out.lines().rev().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok().filter(|v| v["ok"].as_bool() == Some(true)))?;
+    Some(Done {
+        message: crate::plain_keys(v["message"].as_str()?),
+        until: v["until"].as_u64(),
+        undo: (v["undo"].as_bool() == Some(true))
+            .then(|| v["ended"].as_array().map(|a| a.iter().filter_map(|e| e["grant"].as_str().map(str::to_string)).collect()))
+            .flatten(),
+    })
 }
 
 /// What a `grant` or `revoke` did.
@@ -232,47 +215,32 @@ mod tests {
         assert_eq!(mine, ["aa11", "ee55"], "not on another device, not a group's, not revoked");
         assert_eq!(of_device(&r, &SAM.to_ascii_uppercase()).len(), 2, "hex in any case");
         assert!(of_device(&r, "").is_empty());
-        assert_eq!(for_cap(&r, SAM, "transfer").map(|g| g.name.as_str()), Some("aa11"));
-        assert_eq!(for_cap(&r, SAM, "shell"), None);
         assert_eq!(r[0].access.as_ref().map(|a| a.by_pairing), Some(true));
         assert_eq!(parse(&json!({"ok": false})), None, "no grants command: not available");
     }
 
+    /// End, Extend and Undo are one CLI action each, by the device's key:
+    /// the client names the device and the capability, never a grant to sign
+    /// or revoke.
     #[test]
-    fn end_now_says_what_it_ended() {
-        let r = rows();
-        assert_eq!(ended_words(&of_device(&r, SAM)), "files, folders");
-        assert_eq!(ended_words(&[]), "");
+    fn end_extend_and_undo_are_the_clis_actions_by_key() {
+        assert_eq!(end_args(SAM), ["grants", "end", SAM, "--json"]);
+        assert_eq!(extend_args(SAM, None), ["grants", "extend", SAM, "--json"]);
+        assert_eq!(extend_args(SAM, Some("transfer")), ["grants", "extend", SAM, "--cap", "transfer", "--json"]);
+        assert_eq!(restore_args(SAM, &["aa".into(), "bb".into()]), ["grants", "restore", SAM, "aa", "bb", "--json"]);
     }
 
-    /// A shell as alice is granted again as alice, a connect to a service
-    /// again to that service: Extend and Undo pass the CLI's `--on`.
+    /// The answer is the CLI's: its sentence, the new end, and Undo only when
+    /// it said Undo can bring the grants back.
     #[test]
-    fn a_regrant_keeps_accounts_and_service() {
-        let all = parse(&json!({"ok": true, "grants": [
-            {"name": "aa", "summary": "s", "counts": true, "verb": "shell", "until": 1800000000u64,
-             "access": {"device": SAM, "by": "grant", "ends_by": "this device", "extends_to": 1800003600u64, "on": "alice@me00"}},
-            {"name": "bb", "summary": "s", "counts": true, "verb": "connect", "until": null,
-             "access": {"device": SAM, "by": "grant", "ends_by": "this device", "extends_to": null, "on": "me00/web"}}
-        ]}))
-        .unwrap();
-        assert_eq!(extend_args(&of_device(&all, SAM), "sam"), [
-            vec!["grant", "sam", "shell", "--on", "alice@me00", "--until", "1800003600", "--json"].into_iter().map(String::from).collect::<Vec<_>>(),
-            revoke_args("aa"),
-        ]);
-        assert_eq!(regrant_args(&all[1], "sam", None), ["grant", "sam", "connect", "--on", "me00/web", "--until", "never", "--json"]);
-    }
-
-    /// Extend runs only what the CLI said it can extend, to the end it said:
-    /// a code pairing's grant that ends with the pairing is left out.
-    #[test]
-    fn extend_runs_only_what_the_cli_can_extend() {
-        let r = rows();
-        assert_eq!(
-            extend_args(&of_device(&r, SAM), "5a1c00000000000000aa"),
-            [grant_args("5a1c00000000000000aa", "folders", Some(1800003600), None), revoke_args("ee55")]
-        );
-        assert!(extend_args(&[&r[0]], "sam").is_empty(), "the code pairing's grant cannot outlast it");
+    fn the_answer_is_the_clis_words() {
+        let end = r#"{"ok":true,"action":"end","device":"sam","key":"5a","ended":[{"grant":"aa","verb":"files"}],"undo":true,"message":"Ended sam's access here (files)."}"#;
+        assert_eq!(done(&format!("warn: x\n{end}")), Some(Done { message: "Ended sam's access here (files).".into(), until: None, undo: Some(vec!["aa".into()]) }));
+        let no_undo = end.replace("\"undo\":true", "\"undo\":false");
+        assert_eq!(done(&no_undo).unwrap().undo, None);
+        let ext = r#"{"ok":true,"action":"extend","until":1800003600,"message":"Extended sam's access to Fri 1 Jan 16:00 UTC."}"#;
+        assert_eq!(done(ext).unwrap().until, Some(1800003600));
+        assert_eq!(done(r#"{"ok":false,"error":{"message":"no"}}"#), None);
     }
 
     /// A grant's own end, for Undo: a time, no end (null), or not said
@@ -286,20 +254,6 @@ mod tests {
         ]}))
         .unwrap();
         assert_eq!(g.iter().map(|x| x.until).collect::<Vec<_>>(), [Some(Some(1800000000)), Some(None), None]);
-    }
-
-    /// No window or tray command writes the capability store: grants and
-    /// revokes are the engine's object commands, never `grant D CAP --for`
-    /// or `revoke D CAP`.
-    #[test]
-    fn no_old_cap_writing_argv() {
-        let g = grant_args("sam", "transfer", Some(1800000000), None);
-        assert_eq!(g, ["grant", "sam", "files", "--until", "1800000000", "--json"]);
-        assert_eq!(grant_args("sam", "shell", None, None)[4], "never");
-        assert_eq!(revoke_args("aa11"), ["revoke", "aa11", "--json"]);
-        for a in [g, revoke_args("aa11")] {
-            assert!(!a.iter().any(|x| x == "--for" || x == "-y" || x == "transfer"), "{a:?}");
-        }
     }
 
     #[test]

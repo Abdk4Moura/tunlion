@@ -5956,6 +5956,29 @@ impl PersistentAccessStore {
     pub fn insert_many_raw(&mut self, raws: &[Vec<u8>]) -> Result<(Vec<Hash>, Vec<(usize, Refusal)>)> {
         let _lock = AccessLock::acquire(&self.lock_path)?;
         self.refresh_unlocked()?;
+        self.insert_many_locked(raws)
+    }
+
+    /// Insert every one of `signed`, or none: under one lock, each is first
+    /// inserted into a copy of the store, and a refused one writes nothing.
+    /// Ending or extending a device's access here (a new grant and its old
+    /// grant's revoke) is one change, never half of one.
+    pub fn insert_all_or_none(&mut self, signed: &[Signed]) -> Result<Vec<Hash>> {
+        let raws: Vec<Vec<u8>> = signed.iter().map(Signed::encode).collect();
+        let _lock = AccessLock::acquire(&self.lock_path)?;
+        self.refresh_unlocked()?;
+        let mut probe = self.store.clone();
+        for raw in &raws {
+            probe.insert(raw, self.verifier.as_ref()).map_err(|r| anyhow!("object refused: {}", r.as_str()))?;
+        }
+        let (inserted, refused) = self.insert_many_locked(&raws)?;
+        match refused.first() {
+            Some((_, r)) => Err(anyhow!("object refused: {}", r.as_str())),
+            None => Ok(inserted),
+        }
+    }
+
+    fn insert_many_locked(&mut self, raws: &[Vec<u8>]) -> Result<(Vec<Hash>, Vec<(usize, Refusal)>)> {
         let before: BTreeSet<Hash> = self.store.iter().map(|(h, _)| *h).collect();
         let refs: Vec<&[u8]> = raws.iter().map(|b| b.as_slice()).collect();
         let refused = self.store.insert_many(&refs, self.verifier.as_ref());

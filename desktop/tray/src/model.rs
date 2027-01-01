@@ -26,11 +26,10 @@ pub enum Cmd {
     Open(View),
     /// Approve request `id` for `window` (a `--for` value).
     Accept { id: u64, capability: String, window: String },
-    /// Move the end of `device`'s `capability` here to `window` from now (a
-    /// `--for` value): the heads-up's Extend, through `grant --for`.
-    /// `key`: the device's key (hex) from `requests --json`; its grants are
-    /// found by it, never by the name.
-    Extend { device: String, key: String, capability: String, window: String },
+    /// The heads-up's Extend: `grants extend KEY --cap CAP`, the CLI's
+    /// action. `key`: the device's key (hex) from `requests --json`, never
+    /// found by the name; `device` only names it in the notice.
+    Extend { device: String, key: String, capability: String },
     Decline(u64),
     ToggleAutostart,
     AddToPath,
@@ -340,10 +339,11 @@ pub fn heads_up_item(now: u64, e: &tunlion_desktop_common::api_types::EndingSoon
     match &e.cap {
         // Extend only where the CLI can move the end (`extends_to`, the one
         // decision): a code pairing's or an enrolment's end is not offered.
-        Some(cap) if e.extends_to.is_some() => Item::Action {
+        // Only for a row the CLI names by key: a device is never found by
+        // its name.
+        Some(cap) if e.extends_to.is_some() && e.key.is_some() => Item::Action {
             label: format!("{}'s {cap} ends in {mins} min · Extend 1 hour", e.name),
-            // An hour past the current end, as minutes from now.
-            cmd: Cmd::Extend { device: e.name.clone(), key: e.key.clone().unwrap_or_default(), capability: cap.clone(), window: format!("{}m", mins + 60) },
+            cmd: Cmd::Extend { device: e.name.clone(), key: e.key.clone().unwrap_or_default(), capability: cap.clone() },
         },
         Some(cap) => Item::Action {
             label: format!("{}'s {cap} ends in {mins} min", e.name),
@@ -553,7 +553,7 @@ mod tests {
     #[test]
     fn an_end_in_ten_minutes_gets_a_heads_up_with_extend() {
         let now = 1_800_000_000;
-        let soon = EndingSoon { cap: Some("shell".into()), caps: vec!["shell".into()], ends: now + 600, name: "dvps".into(), key: None, extends_to: Some(now + 4200) };
+        let soon = EndingSoon { cap: Some("shell".into()), caps: vec!["shell".into()], ends: now + 600, name: "dvps".into(), key: Some("d5".into()), extends_to: Some(now + 4200) };
         let later = EndingSoon { cap: Some("mount".into()), caps: vec![], ends: now + 3 * 3600, name: "studio".into(), key: None, extends_to: None };
         let snap = Snapshot {
             status: Some(up()),
@@ -579,10 +579,12 @@ mod tests {
             heads_up_item(now, &soon),
             Item::Action {
                 label: "dvps's shell ends in 10 min · Extend 1 hour".into(),
-                cmd: Cmd::Extend { device: "dvps".into(), key: String::new(), capability: "shell".into(), window: "70m".into() }
+                cmd: Cmd::Extend { device: "dvps".into(), key: "d5".into(), capability: "shell".into() }
             }
         );
         let fixed = EndingSoon { extends_to: None, ..soon.clone() };
+        let unkeyed = EndingSoon { key: None, ..soon.clone() };
+        assert!(matches!(heads_up_item(now, &unkeyed), Item::Action { cmd: Cmd::Open(_), .. }), "no key, no Extend by name");
         assert!(matches!(heads_up_item(now, &fixed), Item::Action { cmd: Cmd::Open(_), ref label } if !label.contains("Extend")), "no Extend for an end the CLI cannot move");
         let all = EndingSoon { cap: None, ..soon };
         use tunlion_desktop_common::grants::Outcome;

@@ -468,7 +468,7 @@ pub fn ending_row(i: usize, e: &tunlion_desktop_common::api_types::EndingSoon, d
         done: done.get(&ending_key(e)).cloned().unwrap_or_default().into(),
         // The CLI's one decision (`grant_cmd::access_here`): drawn only where
         // it can move the end; the tray's refusal is the backstop.
-        extend: e.extends_to.is_some(),
+        extend: e.extends_to.is_some() && e.key.is_some(),
     }
 }
 

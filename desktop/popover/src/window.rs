@@ -58,19 +58,19 @@ const SIGNED_KEYS: i32 = 1 << 24;
 /// with the popover's rules, model::SignedRow).
 type SignedRow = model::SignedRow;
 
-/// Undo for a narrowing this device made and can re-grant itself: exactly
-/// the grants it revoked, each with the end it had.
+/// A change tunlion made but whose answer the window could not read.
+const UNREAD_ANSWER: &str = "tunlion made the change but its answer could not be read; `tunlion grants` shows what holds.";
+
+/// Undo for an End now the CLI said it can bring back: `grants restore`
+/// with the grants it named.
 #[derive(Debug, Clone)]
 struct Undo {
-    /// The name commands take.
+    /// The name the window addresses the device by.
     device: String,
-    /// Its key (hex): how its grants are found again.
+    /// Its key (hex): what `grants restore` takes.
     key: String,
-    /// Its name as the window draws it, for the lines that say it.
-    shown: String,
-    /// Each grant ended: its `grant` argv again with the end it had, and its
-    /// verb and `--on`, to find it again.
-    caps: Vec<(Vec<String>, String, Option<String>)>,
+    /// The grants `grants end` ended, as it named them.
+    grants: Vec<String>,
     until: u64,
 }
 
@@ -646,8 +646,9 @@ fn render_asks(ui: &AppWindow, s: &State) {
                     title: format!("{} can use {} for: {what}", e.name, crate::lower_first(&s.here)).into(),
                     sub: format!("{}{}", wm::until_word(e.ends, s.now), if wm::ending_soon(e.ends, s.now) { " · ending soon" } else { "" }).into(),
                     done: s.ending_done.get(&k).cloned().unwrap_or_default().into(),
-                    // Before grants are read the button waits, disabled.
-                    extend: s.grants.as_deref().is_none_or(|all| !common::grants::extend_args(&ending_grants(all, e), &e.name).is_empty()),
+                    // The CLI's decision (`requests --json` `extends_to`), and
+                    // only for a row it names by key.
+                    extend: e.extends_to.is_some() && e.key.is_some(),
                 }
             })
             .collect(),
@@ -855,7 +856,7 @@ fn render_device(ui: &AppWindow, s: &State) {
         // access here is its own to end (`grants --json` `access`, the one
         // decision); before grants are read, the line shows them waiting.
         let own = s.grants.as_deref().map(|all| common::grants::of_device(all, &d.key));
-        extendable = own.as_ref().is_some_and(|g| !common::grants::extend_args(g, &d.name).is_empty());
+        extendable = own.as_ref().is_some_and(|g| g.iter().any(|g| g.access.as_ref().is_some_and(|a| a.extends_to.is_some())));
         if person && !d.caps.is_empty() && own.as_ref().map_or(wm::first_end(&d).is_some(), |g| !g.is_empty()) {
             grant_line = 0;
         }
@@ -1355,10 +1356,10 @@ impl Ctx {
         );
     }
 
-    /// Run grant and revoke steps in order, off the UI thread, stopping at
-    /// the first that did not happen; then read again (with the grants) and
-    /// report. One at a time: a second press while one runs does nothing.
-    fn grant_steps(&self, steps: Vec<Vec<String>>, done: impl Fn(&Ctx, common::grants::Outcome) + 'static) {
+    /// Run one CLI access action (`grants end|extend|restore`), off the UI
+    /// thread; then read again (with the grants) and report what the CLI
+    /// said. One at a time: a second press while one runs does nothing.
+    fn access_action(&self, argv: Vec<String>, done: impl Fn(&Ctx, common::grants::Outcome, Option<common::grants::Done>) + 'static) {
         {
             let mut s = self.st.borrow_mut();
             if s.grant_busy {
@@ -1374,25 +1375,21 @@ impl Ctx {
         let c = self.clone();
         crate::off_thread(
             move || {
-                let mut last = common::grants::Outcome::Signed;
-                for a in &steps {
-                    let argv: Vec<&str> = a.iter().map(String::as_str).collect();
-                    let r = common::run_cli_said(&argv, Duration::from_secs(20));
-                    last = common::grants::outcome(r.as_ref().map(|x| x.0), r.as_ref().map(|x| x.1.as_str()).unwrap_or_default());
-                    if last != common::grants::Outcome::Signed {
-                        break;
-                    }
-                }
-                (last, read(Want { me: false, settings: false, fleet: false, grants: true, view: None, access: false }))
+                let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let r = common::run_cli_said(&a, Duration::from_secs(20));
+                let said = r.as_ref().map(|x| x.1.as_str()).unwrap_or_default();
+                let outcome = common::grants::outcome(r.as_ref().map(|x| x.0), said);
+                let answer = (outcome == common::grants::Outcome::Signed).then(|| common::grants::done(said)).flatten();
+                (outcome, answer, read(Want { me: false, settings: false, fleet: false, grants: true, view: None, access: false }))
             },
             move |out| {
                 c.st.borrow_mut().grant_busy = false;
                 let Some(ui) = c.ui.upgrade() else { return };
                 ui.set_grant_busy(false);
                 match out {
-                    Some((r, fresh)) => {
+                    Some((r, answer, fresh)) => {
                         apply(&ui, &c.st, generation, fresh);
-                        done(&c, r);
+                        done(&c, r, answer);
                         render(&ui, &c.st.borrow());
                     }
                     None => c.say(2, "The change stopped unexpectedly; `tunlion grants` shows what holds."),
@@ -2684,68 +2681,50 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
-        // End now: revoke exactly the grants this page shows for the device
-        // (its own grants on this device, from `grants --json`), with Undo
-        // that re-grants each with the end it had.
+        // End now: the CLI ends the device's own access here (`grants end`,
+        // by its key), one change; the window shows what it said, and offers
+        // Undo only when the CLI said it can bring the grants back.
         ui.on_end_now(move || {
-            let plan = {
+            let (name, key) = {
                 let s = c.st.borrow();
                 let Some(d) = s.device(&s.sel) else { return };
-                let Some(all) = s.grants.as_ref() else { return };
-                let mine = common::grants::of_device(all, &d.key);
-                // Undo re-grants each with its own end, verb and `--on`, as
-                // `grants --json` says them. An end the CLI did not say is
-                // never read as no end: then there is no Undo at all.
-                let caps: Option<Vec<(Vec<String>, String, Option<String>)>> = mine
-                    .iter()
-                    .map(|g| Some((common::grants::regrant_args(g, &d.name, g.until?), g.verb.clone(), g.access.as_ref().and_then(|a| a.on.clone()))))
-                    .collect();
-                let what = common::grants::ended_words(&mine);
-                ((d.name.clone(), d.key.clone(), d.shown(), what), mine.iter().map(|g| common::grants::revoke_args(&g.name)).collect::<Vec<_>>(), caps)
+                (d.name.clone(), d.key.clone())
             };
-            let ((name, key, shown, what), steps, caps) = plan;
-            if steps.is_empty() {
-                c.say(2, format!("Nothing {shown} holds here is its own to end; `tunlion grants` lists the rules."));
-                return;
-            }
-            c.grant_steps(steps, move |c, r| match r {
-                common::grants::Outcome::Signed => {
+            c.access_action(common::grants::end_args(&key), move |c, r, answer| match (r, answer) {
+                (common::grants::Outcome::Signed, Some(a)) => {
                     let now = common::now_secs();
                     c.st.borrow_mut().ended.insert(name.clone(), now);
-                    let here = crate::lower_first(&c.st.borrow().here);
-                    match &caps {
-                        Some(caps) => {
-                            c.st.borrow_mut().undo = Some(Undo { device: name.clone(), key: key.clone(), shown: shown.clone(), caps: caps.clone(), until: now + UNDO_SECS });
-                            c.toast(format!("Ended {shown}'s access to {here} ({what})."), "Undo", false);
+                    match a.undo {
+                        Some(grants) => {
+                            c.st.borrow_mut().undo = Some(Undo { device: name.clone(), key: key.clone(), grants, until: now + UNDO_SECS });
+                            c.toast(a.message, "Undo", false);
                             tick_undo(c);
                         }
-                        None => c.toast(format!("Ended {shown}'s access to {here} ({what}). No Undo: tunlion did not say when it was to end."), "", false),
+                        None => c.toast(a.message, "", false),
                     }
                 }
-                common::grants::Outcome::Queued => c.say(3, common::grants::QUEUED_LINE),
-                common::grants::Outcome::Refused(why) => c.say(2, format!("Couldn't end {shown}'s access: {why}")),
+                (common::grants::Outcome::Signed, None) => c.say(2, UNREAD_ANSWER),
+                (common::grants::Outcome::Queued, _) => c.say(3, common::grants::QUEUED_LINE),
+                (common::grants::Outcome::Refused(why), _) => c.say(2, why),
             });
         });
     }
     {
         let c = c.clone();
-        // Extend 1 hour: a new grant that ends an hour later, then the old
-        // one revoked by name.
+        // Extend 1 hour: the CLI moves the end (`grants extend`, by key), one
+        // change, to what the engine allows, and says where it is now.
         ui.on_extend(move || {
-            let (name, steps) = {
+            let Some(key) = ({
                 let s = c.st.borrow();
-                let Some(d) = s.device(&s.sel) else { return };
-                let Some(all) = s.grants.as_ref() else { return };
-                (d.shown(), common::grants::extend_args(&common::grants::of_device(all, &d.key), &d.name))
-            };
-            if steps.is_empty() {
-                c.say(2, format!("Nothing {name} holds here can be extended: it ends with the code or enrolment it rests on, or has no end. `tunlion grants` lists them."));
+                s.device(&s.sel).map(|d| d.key.clone())
+            }) else {
                 return;
-            }
-            c.grant_steps(steps, move |c, r| match r {
-                common::grants::Outcome::Signed => c.say(1, format!("Extended {name}'s access.")),
-                common::grants::Outcome::Queued => c.say(3, common::grants::QUEUED_LINE),
-                common::grants::Outcome::Refused(why) => c.say(2, format!("Couldn't extend {name}'s access: {why}")),
+            };
+            c.access_action(common::grants::extend_args(&key, None), |c, r, answer| match (r, answer) {
+                (common::grants::Outcome::Signed, Some(a)) => c.say(1, a.message),
+                (common::grants::Outcome::Signed, None) => c.say(2, UNREAD_ANSWER),
+                (common::grants::Outcome::Queued, _) => c.say(3, common::grants::QUEUED_LINE),
+                (common::grants::Outcome::Refused(why), _) => c.say(2, why),
             });
         });
     }
@@ -2783,29 +2762,24 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     {
         let c = c.clone();
         ui.on_extend_ending(move |k| {
-            let plan = {
+            let Some(e) = ({
                 let s = c.st.borrow();
-                let Some(e) = s.report.as_ref().and_then(|r| r.ending_soon.get(k as usize)).cloned() else { return };
-                let Some(all) = s.grants.as_ref() else { return };
-                // Its grants by its key (`requests --json` names it); the
-                // command takes the name the window addresses it by.
-                let dev_key = e.key.clone().unwrap_or_default();
-                let addr = s.devices.iter().find(|d| !dev_key.is_empty() && d.key.eq_ignore_ascii_case(&dev_key)).map_or_else(|| e.name.clone(), |d| d.name.clone());
-                let grants = ending_grants(all, &e);
-                let new_end = grants.iter().filter_map(|g| g.access.as_ref()?.extends_to).min();
-                (format!("{}/{}", e.name, e.cap.clone().unwrap_or_default()), e.name, common::grants::extend_args(&grants, &addr), new_end)
-            };
-            let (key, name, steps, new_end) = plan;
-            let Some(new_end) = new_end.filter(|_| !steps.is_empty()) else {
-                c.say(2, format!("Nothing {name} holds here can be extended: it ends with the code or enrolment it rests on, or has no end. `tunlion grants` lists them."));
+                s.report.as_ref().and_then(|r| r.ending_soon.get(k as usize)).cloned()
+            }) else {
                 return;
             };
-            c.grant_steps(steps, move |c, r| match r {
-                common::grants::Outcome::Signed => {
-                    c.st.borrow_mut().ending_done.insert(key.clone(), format!("Extended to {}", wm::local(new_end, "%H:%M")));
+            // By the key `requests --json` names it by; a row with none
+            // offers no Extend (render_asks), and none is guessed by name.
+            let Some(dev_key) = e.key.clone() else { return };
+            let done_key = format!("{}/{}", e.name, e.cap.clone().unwrap_or_default());
+            c.access_action(common::grants::extend_args(&dev_key, e.cap.as_deref()), move |c, r, answer| match (r, answer) {
+                (common::grants::Outcome::Signed, Some(a)) => {
+                    let line = a.until.map_or(a.message.clone(), |t| format!("Extended to {}", wm::local(t, "%H:%M")));
+                    c.st.borrow_mut().ending_done.insert(done_key.clone(), line);
                 }
-                common::grants::Outcome::Queued => c.say(3, common::grants::QUEUED_LINE),
-                common::grants::Outcome::Refused(why) => c.say(2, format!("Couldn't extend {name}'s access: {why}")),
+                (common::grants::Outcome::Signed, None) => c.say(2, UNREAD_ANSWER),
+                (common::grants::Outcome::Queued, _) => c.say(3, common::grants::QUEUED_LINE),
+                (common::grants::Outcome::Refused(why), _) => c.say(2, why),
             });
         });
     }
@@ -2834,9 +2808,8 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
-        // Undo: the same grants again, each with the end it had; then the
-        // grants are read again, and Undo says so plainly if any did not come
-        // back (a re-grant with identical terms can stay revoked).
+        // Undo: the CLI brings back what End now ended (`grants restore`),
+        // offered only when it said it can.
         ui.on_toast_press(move || {
             if let Some(ui) = c.ui.upgrade().filter(|ui| ui.get_toast_action() == wm::PICK_TERMINAL) {
                 ui.set_toast("".into());
@@ -2855,30 +2828,14 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             if let Some(ui) = c.ui.upgrade() {
                 ui.set_toast("".into());
             }
-            let steps: Vec<Vec<String>> = u.caps.iter().map(|(argv, _, _)| argv.clone()).collect();
-            c.grant_steps(steps, move |c, r| match r {
-                common::grants::Outcome::Signed => {
-                    let s = c.st.borrow();
-                    let missing: Vec<String> = u
-                        .caps
-                        .iter()
-                        .filter(|(_, verb, on)| {
-                            s.grants.as_ref().is_none_or(|all| {
-                                !common::grants::of_device(all, &u.key).iter().any(|g| &g.verb == verb && g.access.as_ref().and_then(|a| a.on.as_ref()) == on.as_ref())
-                            })
-                        })
-                        .map(|(_, verb, _)| verb.clone())
-                        .collect();
-                    drop(s);
-                    if missing.is_empty() {
-                        c.st.borrow_mut().ended.remove(&u.device);
-                        c.say(1, format!("Undone. {}'s access is back as it was.", u.shown));
-                    } else {
-                        c.say(2, format!("Undo didn't bring back {}'s {}: tunlion lists no grant that counts. Grant it again with `tunlion grant`.", u.shown, missing.join(", ")));
-                    }
+            c.access_action(common::grants::restore_args(&u.key, &u.grants), move |c, r, answer| match (r, answer) {
+                (common::grants::Outcome::Signed, Some(a)) => {
+                    c.st.borrow_mut().ended.remove(&u.device);
+                    c.say(1, a.message);
                 }
-                common::grants::Outcome::Queued => c.say(3, common::grants::QUEUED_LINE),
-                common::grants::Outcome::Refused(why) => c.say(2, format!("Couldn't undo: {why}")),
+                (common::grants::Outcome::Signed, None) => c.say(2, UNREAD_ANSWER),
+                (common::grants::Outcome::Queued, _) => c.say(3, common::grants::QUEUED_LINE),
+                (common::grants::Outcome::Refused(why), _) => c.say(2, format!("Couldn't undo: {why}")),
             });
         });
     }
@@ -3037,15 +2994,6 @@ fn pick_folder(cmds: &[(String, Vec<String>)]) -> Option<String> {
         }
     }
     None
-}
-
-/// The grants behind an Ending soon row: its device's own grants here (by
-/// the key `requests --json` names it by) for the capability that ends, or
-/// for every one when all its access ends together.
-fn ending_grants<'a>(all: &'a [common::grants::Grant], e: &tunlion_desktop_common::api_types::EndingSoon) -> Vec<&'a common::grants::Grant> {
-    let key = e.key.as_deref().unwrap_or_default();
-    let caps: Vec<&str> = e.cap.as_deref().map(|c| vec![c]).unwrap_or_else(|| e.caps.iter().map(String::as_str).collect());
-    caps.into_iter().filter_map(|cap| common::grants::for_cap(all, key, cap)).collect()
 }
 
 /// The Undo countdown: one tick a second while it shows, then it goes.
@@ -3879,7 +3827,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             ui.set_page_y(-430.0);
         }
         "samend" => {
-            c.toast("Ended sam's access to this Mac (files).", "Undo", false);
+            c.toast("Ended sam's access here (files).", "Undo", false);
             ui.set_toast_count("10 s".into());
         }
         "closed" => c.toast("tunlion is still running in the menu bar. Quit from there.", "", false),
@@ -3896,7 +3844,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         }
         "joined" => c.toast("kim is in. kim can ask to send files to this Mac until 15:35.", "End now", true),
         "ended" => {
-            c.toast("Ended kim's access to this Mac (files).", "Undo", false);
+            c.toast("Ended kim's access here (files).", "Undo", false);
             ui.set_toast_count("10 s".into());
         }
         _ => {}
