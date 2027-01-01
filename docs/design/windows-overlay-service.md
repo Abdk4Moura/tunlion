@@ -166,11 +166,17 @@ the user's overlay traffic.
   `--allow-exit` was given at install. Such a program could already read
   the daemon's memory and keys, so the service gives it nothing new beyond
   the overlay routes the owner allowed.
-- One session at a time: a second connection waits 2 s for the first to
-  end, then is refused. A connection has one 10 s deadline, from connect, to
-  open; whatever it sends before does not extend it. Control replies queue
-  at most 64 deep (a client that does not read stalls only itself), and
-  the log takes at most 16 refusals per session and 4 MB per run.
+- One session at a time: a second connection queues behind the first,
+  within its own open deadline, and is refused when that passes. A daemon
+  reopening its overlay ends its old session and waits until that pipe is
+  closed before it connects again, so the new session waits only for the
+  old one's teardown (its name rules and adapter, a few seconds). A
+  connection has one 10 s deadline, from connect, to open; whatever it
+  sends before does not extend it. Control replies queue at most 64 deep (a
+  client that does not read stalls only itself; a request the full queue
+  refuses is owed no reply, so later replies keep pairing with their own
+  requests), and the log takes at most 16 refusals per session and 4 MB per
+  run.
 - Pipe squatting: the service creates the first instance with
   `FILE_FLAG_FIRST_PIPE_INSTANCE`, so it fails to start if anything else
   holds the name. Before sending anything the client checks the pipe's
@@ -182,12 +188,17 @@ the user's overlay traffic.
   environment beyond what Windows gives a service: `main.rs` routes
   `overlay-service` before any start-up.
 - DLL planting: the service loads wintun.dll only from beside its own
-  binary in Program Files (or System32), never the CWD or PATH.
+  binary in Program Files (or System32, located by `GetSystemDirectoryW`,
+  never `%SystemRoot%`), never the CWD or PATH, and holds the file shared
+  for reading only from its hash check through the load.
 - Fail open: when the connection ends for any reason (daemon stop, crash,
   logoff) the service removes its NRPT rules and closes the adapter; Wintun
   deletes the adapter with its addresses and routes. A service that dies
   outright loses the adapter with its process; its NRPT rules are removed
   when the SCM restarts it. Nothing of ours is left to capture traffic.
+  Each registrant's NRPT rules carry its adapter in their comment
+  (`tunlion:<adapter>`, `names_svc::nrpt_comment`), so the service removes
+  only its own rules, never an elevated daemon's.
 - The install step: the elevated copy is the tunlion.exe in the user's
   folder, which a same-user program could have replaced before the approval
   (it is held and checked only once the elevated process runs). This is

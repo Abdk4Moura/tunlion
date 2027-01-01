@@ -26,13 +26,14 @@ const RESPONDER: &str = "fdf1:1af7:c30d::53";
 #[cfg_attr(not(windows), allow(dead_code))]
 const NRPT_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";
 
-/// Does `reg query ... /f tunlion /d /e` list a rule whose Comment is ours?
+/// Does `reg query ... /f tunlion /d` list a rule whose Comment is ours
+/// (`l3::nrpt_comment_is_ours`)?
 /// Matches the value line itself, not the localized summary. Pure.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn reg_has_our_rule(out: &str) -> bool {
     out.lines().any(|l| {
         let w: Vec<&str> = l.split_whitespace().collect();
-        w.len() == 3 && w[0].eq_ignore_ascii_case("Comment") && w[1] == "REG_SZ" && w[2] == filament_peerloop::l3::NRPT_COMMENT
+        w.len() == 3 && w[0].eq_ignore_ascii_case("Comment") && w[1] == "REG_SZ" && filament_peerloop::l3::nrpt_comment_is_ours(w[2])
     })
 }
 
@@ -59,7 +60,7 @@ pub(crate) async fn resolver() -> Resolver {
         // The NRPT rules live in the registry: one `reg query` (no
         // PowerShell start-up on every `status`).
         let registered = super::command("reg")
-            .args(["query", NRPT_KEY, "/s", "/f", filament_peerloop::l3::NRPT_COMMENT, "/d", "/e"])
+            .args(["query", NRPT_KEY, "/s", "/f", filament_peerloop::l3::NRPT_COMMENT, "/d"])
             .output()
             .map(|o| reg_has_our_rule(&String::from_utf8_lossy(&o.stdout)))
             .unwrap_or(false);
@@ -89,5 +90,7 @@ mod tests {
         assert!(!reg_has_our_rule("\r\nEnd of search: 0 match(es) found.\r\n"));
         assert!(!reg_has_our_rule("    Comment    REG_SZ    tunlion-other\r\n"));
         assert!(!reg_has_our_rule("    Name    REG_SZ    tunlion\r\n"));
+        // Per-adapter comments (an elevated daemon's, the overlay service's).
+        assert!(reg_has_our_rule("    Comment    REG_SZ    tunlion:tlsvc0\r\n"));
     }
 }

@@ -16,7 +16,7 @@
 ;   standard user (every app reaches devices by name), after ONE
 ;   administrator approval (UAC). The install itself stays per user; only
 ;   `tunlion.exe overlay-service install` elevates, and it copies tunlion.exe
-;   and wintun.dll to %ProgramFiles%\tunlion and runs the service from there,
+;   and wintun.dll to %ProgramFiles%\tunlion-overlay and runs the service from there,
 ;   never from this folder. A fresh interactive install asks first (Yes
 ;   preselected); a silent one skips it. An update (/UPDATE) refreshes an
 ;   installed service only when its binary differs (one approval), and

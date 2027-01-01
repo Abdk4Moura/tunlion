@@ -339,10 +339,11 @@ pub(crate) fn scutil_registration_matches(scutil: &str, want: &[String]) -> bool
 pub(crate) fn windows_registration_script(dev: &str) -> String {
     format!(
         "$ErrorActionPreference = 'SilentlyContinue'; \
-         Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{NRPT_COMMENT}' }} | \
+         Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{}' }} | \
          ForEach-Object {{ 'rule|' + $_.Namespace + '|' + (($_.NameServers | ForEach-Object {{ $_ -replace '%.*$', '' }}) -join ',') }}; \
          $s = (Get-DnsClient -InterfaceAlias '{dev}').ConnectionSpecificSuffix; \
-         if ($s) {{ 'suffix|' + $s }} else {{ 'suffix|' }}"
+         if ($s) {{ 'suffix|' + $s }} else {{ 'suffix|' }}",
+        nrpt_comment(dev)
     )
 }
 
@@ -1016,8 +1017,9 @@ pub fn windows_resolver_script(dev: &str) -> String {
          ForEach-Object {{ $_.ServerAddresses }} | ForEach-Object {{ 'nameserver ' + ($_ -replace '%.*$', '') }}; \
          $d = @((Get-DnsClientGlobalSetting).SuffixSearchList) + \
          @(Get-DnsClient | Where-Object {{ $_.InterfaceAlias -ne '{dev}' -and $_.ConnectionSpecificSuffix }} | ForEach-Object {{ $_.ConnectionSpecificSuffix }}) + \
-         @(Get-DnsClientNrptRule | Where-Object {{ $_.Comment -ne '{NRPT_COMMENT}' }} | ForEach-Object {{ $_.Namespace }} | ForEach-Object {{ $_.TrimStart('.') }}); \
-         if ($d.Count -gt 0) {{ 'search ' + ($d -join ' ') }}"
+         @(Get-DnsClientNrptRule | Where-Object {{ $_.Comment -ne '{}' }} | ForEach-Object {{ $_.Namespace }} | ForEach-Object {{ $_.TrimStart('.') }}); \
+         if ($d.Count -gt 0) {{ 'search ' + ($d -join ' ') }}",
+        nrpt_comment(dev)
     )
 }
 
@@ -1396,15 +1398,35 @@ pub fn withdraw_os_names() -> Result<(), String> {
     Ok(())
 }
 
-/// The NRPT rule's comment: ours are found by it and nothing else is touched.
+/// The prefix of every NRPT rule comment tunlion writes.
 pub const NRPT_COMMENT: &str = "tunlion";
+
+/// The comment on the NRPT rules registered for adapter `dev`:
+/// `tunlion:<dev>`. Each registrant (an elevated daemon, the overlay
+/// service) finds, reads back and removes only its own rules, never another
+/// adapter's. Pure.
+pub fn nrpt_comment(dev: &str) -> String {
+    format!("{NRPT_COMMENT}:{dev}")
+}
+
+/// Did tunlion write an NRPT rule with this comment (for any adapter, or
+/// the bare prefix of builds before per-adapter comments)? Pure.
+pub fn nrpt_comment_is_ours(comment: &str) -> bool {
+    comment == NRPT_COMMENT || comment.strip_prefix(NRPT_COMMENT).is_some_and(|r| r.starts_with(':') && r.len() > 1)
+}
 
 /// The PowerShell that applies `domains` (or withdraws ours, empty): one
 /// NRPT rule per domain, and `b.<first>` as the adapter's suffix. Every value
 /// in it is a validated label or a constant. Pure.
 pub fn nrpt_script(dev: &str, domains: &[String]) -> String {
+    // The adapter name is part of the script (its rules' comment, its
+    // suffix): only a name that is a DNS label reaches it.
+    if !dns::label_ok(dev) {
+        return format!("throw 'not an adapter name tunlion registers names for: {}'", dev.escape_default().to_string().replace('\'', ""));
+    }
+    let comment = nrpt_comment(dev);
     let remove = format!(
-        "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{NRPT_COMMENT}' }} | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force }}"
+        "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{comment}' }} | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force }}"
     );
     let suffix = |s: &str| {
         format!("Set-DnsClient -InterfaceAlias '{dev}' -ConnectionSpecificSuffix '{s}' -RegisterThisConnectionsAddress $false")
@@ -1416,7 +1438,7 @@ pub fn nrpt_script(dev: &str, domains: &[String]) -> String {
             domains
                 .iter()
                 .map(|m| format!(
-                    "Add-DnsClientNrptRule -Namespace '.{m}' -NameServers '{}' -Comment '{NRPT_COMMENT}' | Out-Null; ",
+                    "Add-DnsClientNrptRule -Namespace '.{m}' -NameServers '{}' -Comment '{comment}' | Out-Null; ",
                     dns::RESPONDER_V6
                 ))
                 .collect::<String>(),
@@ -1861,10 +1883,18 @@ mod tests {
     #[test]
     fn the_nrpt_script_names_only_ours() {
         let s = nrpt_script("tunlion0", &["aerukz4jvp".into(), "lion".into()]);
-        assert!(s.contains("-Namespace '.aerukz4jvp' -NameServers 'fdf1:1af7:c30d::53' -Comment 'tunlion'"), "{s}");
-        assert!(s.contains("-Namespace '.lion' -NameServers 'fdf1:1af7:c30d::53' -Comment 'tunlion'"), "{s}");
+        assert!(s.contains("-Namespace '.aerukz4jvp' -NameServers 'fdf1:1af7:c30d::53' -Comment 'tunlion:tunlion0'"), "{s}");
+        assert!(s.contains("-Namespace '.lion' -NameServers 'fdf1:1af7:c30d::53' -Comment 'tunlion:tunlion0'"), "{s}");
         assert!(s.contains("-InterfaceAlias 'tunlion0' -ConnectionSpecificSuffix 'b.aerukz4jvp'"), "{s}");
-        assert!(s.contains("$_.Comment -eq 'tunlion'"), "{s}");
+        // It removes this adapter's rules only, never another registrant's
+        // (the overlay service's adapter, an elevated daemon's).
+        assert!(s.contains("$_.Comment -eq 'tunlion:tunlion0'"), "{s}");
+        assert!(!s.contains("-eq 'tunlion' "), "{s}");
+        let svc = nrpt_script("tlsvc0", &[]);
+        assert!(svc.contains("$_.Comment -eq 'tunlion:tlsvc0'") && !svc.contains("tunlion:tunlion0"), "{svc}");
+        assert!(nrpt_script("x'; Remove-Item C:\\ -Recurse; '", &[]).starts_with("throw"), "a hostile adapter name never reaches a command");
+        assert!(nrpt_comment_is_ours("tunlion") && nrpt_comment_is_ours("tunlion:tlsvc0"));
+        assert!(!nrpt_comment_is_ours("tunlion:") && !nrpt_comment_is_ours("tunlionx") && !nrpt_comment_is_ours("corp"));
         let off = nrpt_script("tunlion0", &[]);
         assert!(off.contains("Remove-DnsClientNrptRule") && !off.contains("Add-DnsClientNrptRule"), "{off}");
         assert!(off.contains("-ConnectionSpecificSuffix ''"), "{off}");
@@ -1968,7 +1998,7 @@ mod durability_tests {
         assert!(windows_registration_matches("suffix|\r\n", &[]));
         assert!(!windows_registration_matches(rb, &[]));
         let script = windows_registration_script("tunlion0");
-        assert!(script.contains("Comment -eq 'tunlion'"), "{script}");
+        assert!(script.contains("Comment -eq 'tunlion:tunlion0'"), "{script}");
         assert!(script.contains("InterfaceAlias 'tunlion0'") && script.contains("ConnectionSpecificSuffix"), "{script}");
     }
 

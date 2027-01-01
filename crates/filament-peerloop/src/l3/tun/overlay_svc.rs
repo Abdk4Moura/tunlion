@@ -4,7 +4,7 @@
 //! rules need Administrator, and the daemon runs as the user. The service is
 //! the Windows counterpart of the macOS network helper (`utun_helper`): it is
 //! installed once, with an administrator's approval, for ONE Windows account
-//! (the one that installed it), from `%ProgramFiles%\tunlion` (its own copy of
+//! (the one that installed it), from `%ProgramFiles%\tunlion-overlay` (its own copy of
 //! tunlion.exe and wintun.dll, never the per-user install). It holds no keys
 //! and reads no tunlion config.
 //!
@@ -49,8 +49,9 @@ pub const SYSTEM_SID: &str = "S-1-5-18";
 
 /// The service's protocol and behaviour version, recorded in its command
 /// line at install. Bump it only when what the service accepts or does
-/// changes. 1: the macOS helper's protocol 5 requests (exit refused), framed
-/// with packets on one pipe.
+/// changes. 1: the shared helper grammar (`helper::parse`, the one the macOS
+/// helper speaks under its own protocol number; every `exit` request
+/// refused), framed with packets on one pipe.
 pub const PROTOCOL: u32 = 1;
 
 /// Why an `exit` request is refused on Windows even when the installer
@@ -118,6 +119,40 @@ pub fn wintun_pinned(dll: &[u8]) -> bool {
 pub const PIPE_OWNER_ACCESS: u32 = 0x0012_019b;
 /// FILE_CREATE_PIPE_INSTANCE (= FILE_APPEND_DATA).
 pub const FILE_CREATE_PIPE_INSTANCE: u32 = 0x4;
+
+/// The replies a client is owed, oldest first: the service answers in
+/// order, so the n-th reply belongs to the n-th request actually sent.
+pub struct Owed<T>(std::sync::Mutex<std::collections::VecDeque<T>>);
+
+impl<T> Owed<T> {
+    pub const fn new() -> Self {
+        Owed(std::sync::Mutex::new(std::collections::VecDeque::new()))
+    }
+
+    fn q(&self) -> std::sync::MutexGuard<'_, std::collections::VecDeque<T>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Send a request with `send`; only when it was sent, owe its reply to
+    /// `slot`. The lock is held across both, so requests and slots keep
+    /// one order.
+    pub fn ask<E>(&self, slot: T, send: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        let mut q = self.q();
+        send()?;
+        q.push_back(slot);
+        Ok(())
+    }
+
+    /// The slot the reply that just arrived belongs to.
+    pub fn answered(&self) -> Option<T> {
+        self.q().pop_front()
+    }
+
+    /// The session ended: every owed reply fails (its slot is dropped).
+    pub fn fail_all(&self) {
+        self.q().clear();
+    }
+}
 
 /// What a session itself refuses after [`helper::validate`] passed:
 /// exit requests (not built on Windows) and removing a route this session
@@ -450,6 +485,32 @@ mod tests {
         assert_eq!(wintun_dll_pin_in(m, "amd64"), Some("aa"));
         assert_eq!(wintun_dll_pin_in(m, "arm64"), None);
         assert_eq!(service_files(), ["tunlion.exe", "wintun.dll"]);
+    }
+
+    /// A request the control queue refuses (full) is owed nothing: every
+    /// later reply still pairs with its own request. Fills the queue.
+    #[tokio::test]
+    async fn a_refused_request_owes_no_reply() {
+        let owed: Owed<&str> = Owed::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<&str>(2);
+        let send = |line: &'static str| {
+            let tx = tx.clone();
+            move || tx.try_send(line).map_err(|_| "full")
+        };
+        assert!(owed.ask("route add A", send("route add A")).is_ok());
+        assert!(owed.ask("route add B", send("route add B")).is_ok());
+        assert_eq!(owed.ask("route add C", send("route add C")), Err("full"), "the queue holds two");
+        // The service answers what it received, in order.
+        for _ in 0..2 {
+            let line = rx.recv().await.unwrap();
+            assert_eq!(owed.answered(), Some(line), "a reply pairs with the request that was sent");
+        }
+        assert_eq!(owed.answered(), None, "nothing is owed for the refused request");
+        assert!(owed.ask("route del A", send("route del A")).is_ok());
+        let line = rx.recv().await.unwrap();
+        assert_eq!(owed.answered(), Some(line));
+        owed.fail_all();
+        assert_eq!(owed.answered(), None);
     }
 
     /// After validation the session refuses exit requests and removing a

@@ -279,10 +279,8 @@ impl Drop for KernelTun {
 pub(crate) fn load_wintun(pinned: bool) -> Result<wintun::Wintun> {
     let exe = std::env::current_exe().context("resolve current exe")?;
     let beside = exe.parent().context("exe directory")?.join("wintun.dll");
-    let system32 = {
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-        std::path::PathBuf::from(root).join("System32\\wintun.dll")
-    };
+    // From the system, never the environment (%SystemRoot% is the caller's).
+    let system32 = system_dir().join("wintun.dll");
     let dll = if beside.exists() {
         beside
     } else if system32.exists() {
@@ -293,13 +291,27 @@ pub(crate) fn load_wintun(pinned: bool) -> Result<wintun::Wintun> {
         );
     };
     // The overlay service runs only the wintun.dll tunlion ships, byte for
-    // byte (`overlay_svc::wintun_pinned`).
-    if pinned {
-        let bytes = std::fs::read(&dll).with_context(|| format!("read {}", dll.display()))?;
+    // byte (`overlay_svc::wintun_pinned`). The file is held, shared for
+    // reading only, from the check through the load: nobody can write,
+    // rename or delete it between the two.
+    let _held = if pinned {
+        use std::io::Read;
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&dll)
+            .with_context(|| format!("hold {}", dll.display()))?;
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes).with_context(|| format!("read {}", dll.display()))?;
         if !super::overlay_svc::wintun_pinned(&bytes) {
             bail!("{} is not the wintun.dll released with tunlion (SHA-256 differs); refusing to load it", dll.display());
         }
-    }
+        Some(f)
+    } else {
+        None
+    };
     unsafe { wintun::load_from_path(&dll) }.map_err(|e| anyhow::anyhow!("load {}: {e}", dll.display()))
 }
 
