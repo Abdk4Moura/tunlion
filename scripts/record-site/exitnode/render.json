@@ -1,0 +1,13 @@
+[
+ {
+  "cast": "CASTS/exit.cast",
+  "name": "exitnode",
+  "title": "laptop: all traffic through exit-box",
+  "what": "A real exit node: laptop's own network does not reach a site (203.0.113.80); with exit-box as the exit node the request goes through exit-box's tunnel and is answered; with the exit node off, no answer again.",
+  "page": "use-cases/exit-node.html; docs/routes-and-exit-nodes.html",
+  "device": "laptop (owner, kernel TUN) and exit-box (one of the owner's devices, route-snat, kernel TUN), each in its own network namespace on build-1 (the owner-approved root helper); the server is on the lab's far side",
+  "command": "curl -sS -m 3 http://<far side>/; tunlion set exit-node exit-box; curl again; tunlion set exit-node none; curl again",
+  "notes": "A lab network on one host, not the public internet: laptop is in a network namespace whose router blocks the site; exit-box (kernel TUN, route-snat) is on the site's side and carries laptop's traffic once it is the exit node. The site replies with the address it sees: laptop's tunlion address (198.18.x.x, the overlay range), because the request came through the tunnel. Addresses are the lab's (203.0.113.80 and 198.51.100.x are RFC 5737 documentation addresses), shown as recorded. The owner granted laptop route:0.0.0.0/0 on exit-box with the recovery phrase (an exit route needs owner rank 2). Private ranges are never sent to an exit node, which is why the site has a public-range address.",
+  "max_gap": 1.5
+ }
+]

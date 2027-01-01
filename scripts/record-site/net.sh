@@ -7,13 +7,11 @@
 #      the unprivileged user nobody, with its own config dir and HOME under
 #      $RS_LOCAL (never the owner's daemon, config or HOME). Its recovery
 #      phrase is written to a file only this run reads, and deleted at the end.
-#   3. vps makes two single-use join keys that expire in an hour (ci and exit)
-#      and grants; the keys become repository secrets for this run only, and
-#      record-net.yml starts two fresh runners that join with them.
+#   3. vps makes a single-use join key that expires in an hour (group ci)
+#      and grants; the key becomes a repository secret for this run only, and
+#      record-net.yml starts a fresh runner that joins with it.
 #   4. vps records its side (reach across networks, the join keys, the ssh
-#      timing run), grants ci-runner the exit route on exit-box (with the
-#      phrase, as the owner would), waits for the runner's exit recording, and
-#      says done (a file sent over tunlion).
+#      timing run) and says done (a file sent over tunlion).
 #   5. The sealed casts come back, are opened here, rendered on build-1
 #      (public IPs rewritten) into B1OUT/publish with manifest-net.json.
 #   Cleanup always: secrets deleted, vps down and wiped, backend stopped.
@@ -32,8 +30,6 @@ b1() { ssh -o ServerAliveInterval=30 "$RS_B1" "$@" </dev/null; }
 cleanup() {
   set +e
   gh secret delete RS_NET_KEY_CI -R "$RS_REPO" >/dev/null 2>&1
-  gh secret delete RS_NET_KEY_EXIT -R "$RS_REPO" >/dev/null 2>&1
-  gh secret delete RS_NET_KEY_LAPTOP -R "$RS_REPO" >/dev/null 2>&1
   [ -x "$L/tunlion" ] && as_vps "$L/tunlion" down --yes >/dev/null 2>&1
   b1 "bash $RS_WORK/scripts/backend.sh stop $SHA $B1OUT/raw/net/backend" >/dev/null 2>&1
   [ -n "${RB:-}" ] && git -C "$SELF/../.." push -q origin --delete "$RB" 2>/dev/null
@@ -67,20 +63,10 @@ as_vps ssh-keygen -q -t ed25519 -N "" -C vps -f "$V/home/.ssh/id_ed25519"
 phrase() { cat "$V/home/phrase.txt"; }
 vj() { as_vps "$L/tunlion" "$@" --json 2>/dev/null; }
 
-# ---- 3. keys (ci-runner: group ci, ephemeral; exit-box and laptop: the
-#      owner's own devices), grants, secrets, the runners
+# ---- 3. the key (ci-runner: group ci, ephemeral), grants, secrets, the runners
 key() { phrase | as_vps "$L/tunlion" join-key create --group "$1" --expires 1h --uses 1 ${2:-} --phrase-file - --json \
   | python3 -c 'import json,sys; print(json.loads(sys.stdin.read().strip().splitlines()[-1])["token"])'; }
 key ci --ephemeral | gh secret set RS_NET_KEY_CI -R "$RS_REPO" >/dev/null
-# exit-box is one of the owner's own devices too: a router serves an exit
-# route only when the owner's signed grant reaches it, and a temporary
-# key-joined device does not get the owner's rules.
-own_key() { phrase | as_vps "$L/tunlion" join-key create --own-devices --name "$1" --expires 1h --phrase-file - --json \
-  | python3 -c 'import json,sys; print(json.loads(sys.stdin.read().strip().splitlines()[-1])["token"])'; }
-own_key exit-box | gh secret set RS_NET_KEY_EXIT -R "$RS_REPO" >/dev/null
-# laptop: one of the owner's own devices (a route grant reaches the owner's
-# devices; a temporary key-joined runner does not get one).
-own_key laptop | gh secret set RS_NET_KEY_LAPTOP -R "$RS_REPO" >/dev/null
 vj grant group:ci shell >/dev/null                      # ci-runner may exec here (as nobody)
 r=0; vj grant vps shell --on group:ci >/dev/null || r=$?  # vps may ssh into ci-runner: owner proof
 [ $r = 0 ] || [ $r = 17 ] || { say "grant vps shell on group:ci failed ($r)"; exit 1; }
@@ -134,27 +120,13 @@ recv vps-reach
 recv vps-joinkeys
 recv vps-ssh-timing
 
-wait_online exit-box 600
-wait_online laptop 600
-EXIT=$(online exit-box)
-r=0; vj grant laptop route:0.0.0.0/0 --on "$EXIT" >/dev/null || r=$?
-if [ $r != 0 ] && [ $r != 17 ]; then
-  LK=$(online laptop); r=0; vj grant "$LK" route:0.0.0.0/0 --on "$EXIT" >/dev/null || r=$?
-fi
-[ $r = 17 ] && phrase | as_vps "$L/tunlion" pending confirm --phrase-file - --yes >/dev/null
-[ $r = 0 ] || [ $r = 17 ] || say "the exit route grant failed ($r)"
-end=$(( $(date +%s) + 600 ))
-until ls "$V/drop" | grep -q exit-done; do
-  [ "$(date +%s)" -lt "$end" ] || { say "laptop never reported its exit recording"; break; }
-  sleep 5
-done
 echo done > "$V/work/done"; chown $NOBODY "$V/work/done"
-for d in ci-runner exit-box laptop; do as_vps "$L/tunlion" send "$V/work/done" --to "$d" >/dev/null 2>&1 || say "could not tell $d"; done
+for d in ci-runner; do as_vps "$L/tunlion" send "$V/work/done" --to "$d" >/dev/null 2>&1 || say "could not tell $d"; done
 
 # ---- 5. the casts
 gh run watch "$RUN" -R "$RS_REPO" --interval 30 >/dev/null 2>&1 || say "record-net run $RUN did not succeed"
 rm -rf "$L/dl"; mkdir -p "$L/dl/casts"
-for role in ci-runner laptop exit-box; do
+for role in ci-runner; do
   d=$L/dl/$role
   gh run download "$RUN" -R "$RS_REPO" -n "record-net-$role-$SHA" -D "$d" >/dev/null 2>&1 || { say "no casts from $role"; continue; }
   openssl pkeyutl -decrypt -inkey "$L/seal/k.pem" -pkeyopt rsa_padding_mode:oaep -in "$d/k.bin.enc" -out "$d/k.bin"

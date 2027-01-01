@@ -16,6 +16,9 @@
 #                      join key, tunlion doctor, the ssh 50-of-50 timing run,
 #                      and a real exit node (curl before and after)
 #   desktop   build-1  the Linux desktop app window (Xvfb, window only)
+#   exitnode  build-1  a real exit node in network namespaces made by the
+#                      owner-approved root helper (REHEARSAL_ROOT_HELPER): a
+#                      site laptop's network blocks, reached through exit-box
 #   desktop-ci runners record-desktop.yml: the Windows and macOS desktop app
 #                      windows on fresh runners
 #   android   build-1  the Android app on an emulator (own AVD and port)
@@ -101,6 +104,7 @@ if want desktop-ci; then
 fi
 run_here net
 run_b1 desktop
+run_b1 exitnode
 run_b1 android
 run_b1 browser
 if [ -n "$DCI_PID" ]; then

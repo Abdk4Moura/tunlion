@@ -67,17 +67,6 @@
   ]
  },
  {
-  "cast": "CASTS/exit.cast",
-  "name": "net-exit-node",
-  "title": "laptop: all traffic through exit-box",
-  "what": "A real exit node: laptop's public address before, then through exit-box (route-snat, kernel TUN), then off.",
-  "page": "use-cases/exit-node.html; docs/routes-and-exit-nodes.html",
-  "device": "laptop via exit-box: two GitHub Actions runners, both joined as the owner's own devices with --own-devices join keys (laptop stands in for a laptop away from home)",
-  "command": "curl -s ifconfig.me; tunlion set exit-node exit-box; curl -s ifconfig.me; tunlion set exit-node none",
-  "notes": "The owner (vps) granted laptop route:0.0.0.0/0 on exit-box with the recovery phrase (an exit route needs owner rank 2). exit-box runs route-snat with the kernel TUN. Both public addresses are rewritten to documentation ranges.",
-  "max_gap": 2.0
- },
- {
   "cast": "CASTS/vps-joinkeys.cast",
   "name": "net-join-keys",
   "title": "vps: tunlion join-keys",

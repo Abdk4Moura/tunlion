@@ -1,0 +1,7 @@
+{"cols":96,"rows":14,"device":"laptop","ps1":"laptop $ ","title":"laptop: all traffic through exit-box","steps":[
+ {"type":"cmd","text":"curl -sS -m 3 http://FAR/","timeout":20,"after":1.2},
+ {"type":"cmd","text":"tunlion set exit-node exit-box","timeout":40,"after":2.0},
+ {"type":"cmd","text":"curl -sS -m 3 http://FAR/","timeout":20,"after":1.5},
+ {"type":"cmd","text":"tunlion set exit-node none","timeout":40,"after":1.2},
+ {"type":"cmd","text":"curl -sS -m 3 http://FAR/","timeout":20,"after":2.0}
+]}
