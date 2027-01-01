@@ -19,6 +19,7 @@
 
 use serde_json::Value;
 use tunlion_desktop_common::answer::cap_word;
+use tunlion_desktop_common::device_section::{Section, SECTIONS};
 use tunlion_desktop_common::request_ux as ux;
 
 /// One device from `devices --json`.
@@ -89,6 +90,8 @@ pub struct Device {
     /// `devices forget` then drops this device's record of it and nothing
     /// else. Rendered, never decided here.
     pub can_forget: bool,
+    /// `details`: its Details rows as the CLI says them (`device_section::detail_rows`).
+    pub details: Vec<(String, String)>,
 }
 
 /// Why a device is offline, as the CLI says it (`offlineWhy.kind`).
@@ -363,6 +366,12 @@ pub fn devices(v: &Value) -> Vec<Device> {
                 key: d["key"].as_str().filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_default().to_ascii_lowercase(),
                 offline_why: OfflineWhy::of(&d["offlineWhy"]),
                 can_forget: d["canForget"].as_bool().unwrap_or(false),
+                details: d["details"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| Some((safe_text(r["label"].as_str()?), safe_text(r["value"].as_str()?))))
+                    .collect(),
             })
         })
         .collect();
@@ -383,7 +392,13 @@ pub fn devices(v: &Value) -> Vec<Device> {
 /// while, or through a join key), rather than a person: people are listed
 /// apart, with a person mark.
 pub fn is_mine(d: &Device) -> bool {
-    matches!(d.tier.as_str(), "FLEET" | "MESH" | "EPHEMERAL" | "KEY")
+    is_key_member(d) || section(d).is_some_and(|s| s.is_own())
+}
+
+/// The section the CLI filed `d` under (its `tier` word), by the one shared
+/// reading of that word (`device_section::Section::from_word`).
+pub fn section(d: &Device) -> Option<Section> {
+    Section::from_word(&d.tier)
 }
 
 /// One of your devices the owner froze: the CLI lists it under FLEET with
@@ -391,13 +406,6 @@ pub fn is_mine(d: &Device) -> bool {
 /// row says so in place of its route.
 pub fn is_frozen(d: &Device) -> bool {
     d.state == "frozen"
-}
-
-/// A device the owner removed for good, as the CLI files it (`tier`
-/// REMOVED, `device_view::row_tier`): neither yours nor a person's. It is
-/// listed apart, reaches nothing, and only Forget is offered for it.
-pub fn is_removed(d: &Device) -> bool {
-    d.tier == "REMOVED"
 }
 
 /// A device that joined through a join key and has no record here: known
@@ -474,7 +482,7 @@ pub struct SideRow {
     pub name: String,
     /// 1 online, 0 offline, -1 not known here.
     pub online: i32,
-    /// 0 a device of yours, 1 a person's, 2 a group, 3 a removed device.
+    /// 0 a device of yours, 1 a person's, 2 a group.
     pub kind: i32,
     pub right: String,
     /// What it can do here ("files here"), for its spoken label and the
@@ -494,11 +502,9 @@ pub struct Sidebar {
     pub own: Vec<SideRow>,
     pub own_off: Vec<SideRow>,
     pub temp: Vec<SideRow>,
-    pub people: Vec<SideRow>,
-    pub paired: Vec<SideRow>,
-    pub review: Vec<SideRow>,
-    /// Devices the owner removed whose record is still here.
-    pub removed: Vec<SideRow>,
+    /// Every other section the CLI files devices under (people, paired,
+    /// needs review), in the shared order, each under its heading.
+    pub others: Vec<(String, Vec<SideRow>)>,
 }
 
 impl Sidebar {
@@ -511,7 +517,7 @@ impl Sidebar {
         if temp_open {
             o.extend(&self.temp);
         }
-        o.extend(self.people.iter().chain(&self.paired).chain(&self.review).chain(&self.removed));
+        o.extend(self.others.iter().flat_map(|(_, rows)| rows));
         o.into_iter().map(|r| r.key.clone()).collect()
     }
 }
@@ -616,23 +622,6 @@ pub fn key_groups(devs: &[Device]) -> Vec<KeyGroup> {
     out
 }
 
-/// A row's kind, from the CLI's tier: 0 yours, 1 a person's or a paired
-/// device, 3 removed. Pure.
-pub fn side_kind(d: &Device) -> i32 {
-    if is_mine(d) {
-        0
-    } else if is_removed(d) {
-        3
-    } else {
-        1
-    }
-}
-
-/// The one line a removed device's page says of it.
-pub fn removed_line(name: &str) -> String {
-    format!("{name} was removed from your mesh for good. It can no longer reach anything.")
-}
-
 /// What Forget does, said before it runs: the one-line confirmation.
 pub fn forget_confirm_line(name: &str) -> String {
     format!("Forget {name}? This device drops its record of it and refuses its key here. Nothing is revoked or removed anywhere else.")
@@ -655,7 +644,7 @@ pub fn side_row(d: &Device, now: u64) -> SideRow {
             Some(false) => 0,
             None => -1,
         },
-        kind: side_kind(d),
+        kind: if is_mine(d) { 0 } else { 1 },
         spoken: format!("{}, {status}, {line}", d.shown()),
         line: d.mark.clone().unwrap_or(line),
         right: short_status(d, now),
@@ -672,16 +661,32 @@ pub fn sidebar(devs: &[Device], filter: &str, now: u64) -> Sidebar {
     let mut sb = Sidebar::default();
     for d in devs.iter().filter(|d| !is_key_member(d) && hit(&d.shown())) {
         let r = side_row(d, now);
-        match d.tier.as_str() {
-            "FLEET" | "MESH" if d.online == Some(false) => sb.own_off.push(r),
-            "FLEET" | "MESH" => sb.own.push(r),
-            "EPHEMERAL" => sb.temp.push(r),
-            "EXTERNAL" => sb.people.push(r),
-            "NEEDS REVIEW" => sb.review.push(r),
-            "REMOVED" => sb.removed.push(r),
-            _ => sb.paired.push(r),
+        // The CLI's section, rendered: yours (offline ones folded), the
+        // temporary ones folded, then each other section under the heading
+        // the CLI gives it. A word no section has is shown under that word.
+        let heading = match section(d) {
+            Some(Section::Fleet) if d.online == Some(false) => {
+                sb.own_off.push(r);
+                continue;
+            }
+            Some(Section::Fleet) => {
+                sb.own.push(r);
+                continue;
+            }
+            Some(Section::Ephemeral) => {
+                sb.temp.push(r);
+                continue;
+            }
+            Some(s) => s.heading().to_string(),
+            None => d.tier.clone(),
+        };
+        match sb.others.iter_mut().find(|(h, _)| *h == heading) {
+            Some((_, rows)) => rows.push(r),
+            None => sb.others.push((heading, vec![r])),
         }
     }
+    // In the shared section order (`device_section::SECTIONS`).
+    sb.others.sort_by_key(|(h, _)| SECTIONS.iter().position(|s| s.heading() == h).unwrap_or(SECTIONS.len()));
     for g in key_groups(devs) {
         if !(hit(&g.label()) || g.groups.iter().any(|x| hit(x)) || g.members.iter().any(|m| hit(&m.shown()))) {
             continue;
@@ -1063,26 +1068,11 @@ pub fn reach_rtt(v: Option<&Value>) -> Option<u64> {
     v["data"]["rtt_ms"].as_u64().or_else(|| v["data"]["connect_ms"].as_u64())
 }
 
-/// A device's facts, folded under Details: how it joined, its groups, its
-/// address, its version. No raw keys (design section 2).
-pub fn facts(d: &Device, groups: &str, now: u64) -> Vec<(String, String)> {
-    let mut f = vec![];
-    let joined = match d.tier.as_str() {
-        "FLEET" | "MESH" => "Your device",
-        "EPHEMERAL" => "Your device, for a while (ends when it leaves)",
-        "KEY" => "Your device, through a join key",
-        "NEEDS REVIEW" => "Paired, not yet one of your devices",
-        _ => "Connected with a code",
-    };
-    f.push(("Joined".into(), joined.into()));
-    if !groups.is_empty() {
-        f.push(("Groups".into(), groups.into()));
-    }
-    if d.state != "active" && !d.state.is_empty() {
-        f.push(("State".into(), d.state.clone()));
-    }
-    let _ = now;
-    f
+/// A device's facts, folded under Details: the rows the CLI says
+/// (`details`, from `device_section::detail_rows`), shown as they come. This
+/// window decides none. Pure.
+pub fn facts(d: &Device) -> Vec<(String, String)> {
+    d.details.clone()
 }
 
 pub(crate) fn local(t: u64, fmt: &str) -> String {
@@ -2589,8 +2579,7 @@ mod tests {
     #[test]
     fn facts_carry_no_raw_keys_and_say_how_it_joined() {
         let d = devs();
-        let f = facts(d.iter().find(|x| x.name == "studio").unwrap(), "home", 10_000);
-        assert_eq!(f[0], ("Joined".to_string(), "Your device".to_string()));
+        let f = facts(d.iter().find(|x| x.name == "studio").unwrap());
         assert!(f.iter().all(|(l, _)| l != "Address"), "addresses are on the page, copyable");
         assert_eq!(addresses(d.iter().find(|x| x.name == "studio").unwrap()), [("Name on your mesh".to_string(), "studio.lion".to_string()), ("Address".to_string(), "fd00::1".to_string())]);
         assert!(f.iter().all(|(l, _)| l != "Kind" && l != "Route"), "no tier words, no route (the status says it)");
@@ -2617,7 +2606,7 @@ mod tests {
         devices(&json!({"data": {"devices": [
             {"name": "studio", "tier": "FLEET", "online": true, "route": "direct", "routeShown": "direct", "lockdown": true},
             {"name": "laptop", "tier": "FLEET", "online": false, "lastSeen": 1000},
-            {"name": "mini", "tier": "MESH", "online": null},
+            {"name": "mini", "tier": "FLEET", "online": null},
             {"name": "guest-box", "tier": "EPHEMERAL", "online": true, "ephemeral": true},
             {"name": "jane-laptop", "tier": "EXTERNAL", "online": true, "route": "relay", "routeShown": "relayed"},
             {"name": "phone", "tier": "PAIRED", "online": false},
@@ -2635,9 +2624,8 @@ mod tests {
         assert_eq!(names(&sb.own), ["mini", "studio", "1 device"]);
         assert_eq!(names(&sb.own_off), ["laptop"]);
         assert_eq!(names(&sb.temp), ["guest-box", "2 runners"]);
-        assert_eq!(names(&sb.people), ["jane-laptop"]);
-        assert_eq!(names(&sb.paired), ["phone"]);
-        assert_eq!(names(&sb.review), ["devbox"]);
+        let others: Vec<(&str, Vec<String>)> = sb.others.iter().map(|(h, rows)| (h.as_str(), names(rows))).collect();
+        assert_eq!(others, [("People", vec!["jane-laptop".to_string()]), ("Paired", vec!["phone".to_string()]), ("Needs review", vec!["devbox".to_string()])]);
         let studio = &sb.own[1];
         assert_eq!((studio.right.as_str(), studio.warn), ("locked down", true));
         assert_eq!(sb.own[0].right, "not reached yet");
@@ -2646,7 +2634,7 @@ mod tests {
         assert_eq!((runners.kind, runners.right.as_str(), runners.key.as_str()), (2, "1 of 2 online", "group:t:ci"));
         assert!(runners.spoken.contains("group ci · through a join key"));
         // No key name is a row: they are only in their group (P6).
-        let all: Vec<String> = [&sb.own, &sb.own_off, &sb.temp, &sb.people, &sb.paired, &sb.review].iter().flat_map(|r| names(r)).collect();
+        let all: Vec<String> = [&sb.own, &sb.own_off, &sb.temp].into_iter().chain(sb.others.iter().map(|(_, r)| r)).flat_map(|r| names(r)).collect();
         assert!(all.iter().all(|n| n.len() < 20), "{all:?}");
         assert_eq!(sb.order(false, false), ["mini", "studio", "group:l:servers", "jane-laptop", "phone", "devbox"]);
         assert_eq!(sb.order(true, true).len(), 9);
@@ -2654,34 +2642,41 @@ mod tests {
         assert_eq!(names(&sidebar(&fleet_json(), "ci", 4600).temp), ["2 runners"]);
     }
 
-    /// A device the owner removed is listed apart, under Removed, whatever
-    /// it was before (the CLI files it: `tier` REMOVED): never under People,
-    /// never as paired, never as yours, and with no person mark. Forget is
-    /// offered where the CLI says so, and nowhere else.
+    /// The sidebar renders the CLI's sections: no REMOVED section (a removed
+    /// device is not listed), a frozen device of yours stays among yours and
+    /// says frozen, and a word no section has is shown under that word rather
+    /// than filed as paired. Forget is offered where the CLI says so, and
+    /// nowhere else.
     #[test]
-    fn a_removed_device_is_never_listed_as_a_person_or_paired() {
+    fn the_sidebar_renders_the_clis_sections_and_decides_none() {
         let devs = devices(&serde_json::json!({"data": {"devices": [
-            {"name": "win-test", "tier": "REMOVED", "online": false, "state": "removed", "canForget": true, "membership": {"by": "removed"}},
             {"name": "jane-laptop", "tier": "EXTERNAL", "online": true, "canForget": true},
             {"name": "studio", "tier": "FLEET", "online": true},
-            {"name": "pi", "tier": "FLEET", "online": false, "state": "frozen", "lastSeen": 4000}
+            {"name": "pi", "tier": "FLEET", "online": false, "state": "frozen", "lastSeen": 4000},
+            {"name": "odd", "tier": "SOMETHING NEW", "online": false}
         ]}}));
         let sb = sidebar(&devs, "", 4600);
         let names = |r: &[SideRow]| r.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&sb.removed), ["win-test"]);
-        assert_eq!(names(&sb.people), ["jane-laptop"]);
-        assert!(sb.paired.is_empty() && sb.own_off.is_empty() && sb.review.is_empty());
-        assert_eq!(sb.removed[0].kind, 3, "a removed row carries no person mark (kind 1)");
-        let by = |n: &str| devs.iter().find(|d| d.name == n).unwrap();
-        assert!(is_removed(by("win-test")) && !is_mine(by("win-test")));
-        assert!(by("win-test").can_forget && !by("studio").can_forget);
-        assert_eq!(sb.order(false, false), ["studio", "jane-laptop", "win-test"]);
-        // A frozen device of yours stays among yours, its row saying frozen.
+        let heads: Vec<&str> = sb.others.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(heads, ["People", "SOMETHING NEW"], "an unknown word is never filed as paired");
         assert_eq!(names(&sb.own_off), ["pi"]);
         assert_eq!((sb.own_off[0].kind, sb.own_off[0].right.as_str(), sb.own_off[0].warn), (0, "frozen", true));
-        assert_eq!(forget_argv("win-test"), ["devices", "forget", "-y", "--", "win-test"]);
-        let line = forget_confirm_line("win-test");
+        let by = |n: &str| devs.iter().find(|d| d.name == n).unwrap();
+        assert!(by("jane-laptop").can_forget && !by("studio").can_forget);
+        assert_eq!(forget_argv("jane-laptop"), ["devices", "forget", "-y", "--", "jane-laptop"]);
+        let line = forget_confirm_line("jane-laptop");
         assert!(line.contains("drops its record") && line.contains("Nothing is revoked or removed anywhere else"), "{line}");
+    }
+
+    /// Details are the CLI's rows, in its order; the window adds none.
+    #[test]
+    fn details_are_the_clis_rows() {
+        let d = devices(&serde_json::json!({"data": {"devices": [
+            {"name": "pi", "tier": "FLEET", "details": [{"label": "Joined", "value": "Your device"}, {"label": "State", "value": "Frozen by your owner"}]},
+            {"name": "x", "tier": "PAIRED", "state": "revoked"}
+        ]}}));
+        assert_eq!(facts(&d[0]), [("Joined".to_string(), "Your device".to_string()), ("State".to_string(), "Frozen by your owner".to_string())]);
+        assert!(facts(&d[1]).is_empty(), "no rows said, none made up");
     }
 
     #[test]
@@ -2924,7 +2919,7 @@ mod tests {
             plain_of("a device name", &d.shown());
             plain_of("a status line", &status_line(d, now));
             plain_of("a short status", &short_status(d, now));
-            for (k, v) in facts(d, "ci", now).iter().chain(&glance(d, None, now)).chain(&addresses(d)) {
+            for (k, v) in facts(d).iter().chain(&glance(d, None, now)).chain(&addresses(d)) {
                 if !["Address", "Mesh", "Name on your mesh"].contains(&k.as_str()) {
                     plain_of(&format!("the fact {k}"), v);
                 }

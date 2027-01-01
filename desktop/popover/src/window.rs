@@ -481,7 +481,7 @@ fn side_items(s: &State) -> Vec<SideItem> {
             out.extend(sb.temp.iter().map(row));
         }
     }
-    for (t, rows) in [("People", &sb.people), ("Paired", &sb.paired), ("Needs review", &sb.review), ("Removed", &sb.removed)] {
+    for (t, rows) in &sb.others {
         if !rows.is_empty() {
             out.push(head(t));
             out.extend(rows.iter().map(row));
@@ -744,12 +744,10 @@ fn render_this(ui: &AppWindow, s: &State) {
 
 fn render_device(ui: &AppWindow, s: &State) {
     let Some(d) = s.device(&s.sel).cloned() else { return };
-    let removed = wm::is_removed(&d);
-    let person = !wm::is_mine(&d) && !removed;
+    let person = !wm::is_mine(&d);
     // Forget, where the CLI offers it (`canForget`), and what it does.
     ui.set_device_can_forget(d.can_forget);
     ui.set_forget_line(wm::forget_confirm_line(&d.shown()).into());
-    ui.set_device_removed_line(if removed { wm::removed_line(&d.shown()) } else { String::new() }.into());
     let off = d.online != Some(true);
     let view = s.view.as_ref().filter(|(n, _)| *n == d.name).map(|(_, v)| v);
     let theirs = view.and_then(|v| wm::their_caps(v, &s.me));
@@ -771,9 +769,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     ui.set_cut_busy(s.proof.as_ref().is_some_and(|p| matches!(&p.what, ProofFor::Cut { name, .. } if name == &d.name)));
     let their_device = s.preview_str(&format!("/people/{}", d.name));
     ui.set_device_sub(
-        if removed {
-            "removed from your mesh".to_string()
-        } else if person {
+        if person {
             [their_device.clone().unwrap_or_default(), "connected with a code".to_string()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ")
         } else {
             ["your device".to_string(), groups.clone()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ")
@@ -912,7 +908,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     ui.set_check(ck);
     ui.set_check_text(text.into());
     sync(ui.get_device_recent(), wm::recent(&s.status, &s.here, Some(&d.name), 3).iter().map(fact).collect(), |m| ui.set_device_recent(m));
-    sync(ui.get_device_facts(), wm::facts(&d, &groups, s.now).iter().map(fact).collect(), |m| ui.set_device_facts(m));
+    sync(ui.get_device_facts(), wm::facts(&d).iter().map(fact).collect(), |m| ui.set_device_facts(m));
     // No command to copy for a name with hidden characters.
     let cmds = if d.mark.is_some() { vec![] } else { wm::device_commands(d.command_name(), person) };
     ui.set_menu_cmds(list(cmds.into_iter().map(SharedString::from).collect()));
@@ -3544,7 +3540,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         "stopped" => status["running"] = Value::Bool(false),
         // Every device of mine may send files here ("your devices").
         "thiswhy" => {
-            for d in devices.pointer_mut("/data/devices").and_then(Value::as_array_mut).into_iter().flatten().filter(|d| d["tier"] == "FLEET") {
+            for d in devices.pointer_mut("/data/devices").and_then(Value::as_array_mut).into_iter().flatten().filter(|d| d["tier"] == tunlion_desktop_common::device_section::Section::Fleet.word()) {
                 d["caps"] = serde_json::json!(["transfer"]);
             }
         }
@@ -3639,7 +3635,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
                 st["lockdown"] = Value::Bool(key == "lock" || key == "lockwait" || (scr == "F" && !key.starts_with("key") && key != "thisask"));
             }
             let ago = |h: u64| serde_json::json!(now - h * 3600);
-            d.push(serde_json::json!({"name": "mini", "tier": "MESH", "online": null, "mesh": "mini.lion", "caps": []}));
+            d.push(serde_json::json!({"name": "mini", "tier": "FLEET", "online": null, "mesh": "mini.lion", "caps": []}));
             d.push(serde_json::json!({"name": "pi", "tier": "FLEET", "online": false, "lastSeen": ago(30), "mesh": "pi.lion", "address": "fd7a:115c:a1e0::7", "caps": []}));
             d.push(serde_json::json!({"name": "guest-box", "tier": "EPHEMERAL", "online": true, "route": "direct", "routeShown": "direct", "ephemeral": true, "caps": ["transfer"]}));
             d.push(serde_json::json!({"name": "devbox", "tier": "NEEDS REVIEW", "online": false, "lastSeen": ago(290), "caps": []}));
@@ -4033,7 +4029,7 @@ mod tests {
     #[test]
     fn a_page_for_a_device_that_is_gone_goes_to_this_device() {
         let mut s = State::new("laptop".into(), 1000);
-        s.devices = wm::devices(&serde_json::json!({"data": {"devices": [{"name": "studio", "tier": "MESH", "online": true, "mesh": "studio.lion", "caps": []}]}}));
+        s.devices = wm::devices(&serde_json::json!({"data": {"devices": [{"name": "studio", "tier": "FLEET", "online": true, "mesh": "studio.lion", "caps": []}]}}));
         s.sel = "studio".into();
         s.leave_gone_page();
         assert_eq!(s.sel, "studio");

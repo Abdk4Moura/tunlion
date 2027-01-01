@@ -43,8 +43,6 @@ internal fun mapRelationship(relationship: NativeDeviceRelationship): CoreRelati
     NativeDeviceRelationship.PAIRED -> CoreRelationship.PAIRED
     NativeDeviceRelationship.FLEET -> CoreRelationship.FLEET
     NativeDeviceRelationship.TEMPORARY -> CoreRelationship.TEMPORARY
-    NativeDeviceRelationship.UNKNOWN -> CoreRelationship.UNKNOWN
-    NativeDeviceRelationship.REMOVED -> CoreRelationship.REMOVED
 }
 
 /** Presence is projected only from the core enum; the client never probes. */
@@ -125,6 +123,7 @@ internal fun mapDevicePolicy(policy: NativeDevicePolicy) = CoreDevicePolicy(
     enrollment = mapEnrollment(policy.enrollment),
     delivery = mapDelivery(policy.delivery),
     actions = policy.actions.map(::mapActionPolicy),
+    details = policy.details.map { it.label to it.value },
 )
 
 private fun mapLiftedBlock(block: NativeLiftedKeyBlock) = CoreLiftedKeyBlock(

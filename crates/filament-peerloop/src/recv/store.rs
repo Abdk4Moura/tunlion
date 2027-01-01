@@ -1402,6 +1402,55 @@ impl DeviceStore {
         me.is_some_and(|k| standing_in(ps, Some(&k), &k, now) == crate::access_store::Standing::InMesh)
     }
 
+    /// Removal forgets: each of `keys` the owner removed (its standing in
+    /// `ps` is Removed) is dropped from this device's records, every record
+    /// bound to it (a pairing, a fleet index entry, a revoked record), and
+    /// from local discovery's remembered addresses. The signed `Remove` stays
+    /// in the access store: it is what makes every gate refuse the old key
+    /// and stops it rejoining; it is never listed as a device. This device's
+    /// own key is not forgotten here. Reads only `ps`, never the access store
+    /// from disk, so it is safe under the access lock. Returns how many
+    /// records went.
+    pub fn forget_removed_keys(&self, ps: &crate::access_store::PersistentAccessStore, keys: &[[u8; 32]], now: u64) -> Result<usize> {
+        let me = self.local_device_pub().or_else(|| self.overlay_key().existing_public_key_bytes());
+        let removed: Vec<[u8; 32]> = keys
+            .iter()
+            .copied()
+            .filter(|k| Some(*k) != me && standing_in(ps, me.as_ref(), k, now) == crate::access_store::Standing::Removed)
+            .collect();
+        if removed.is_empty() {
+            return Ok(0);
+        }
+        let bound = |d: &Value| record_key(d).or_else(|| record_cert(d).map(|c| c.device_pub)).is_some_and(|k| removed.contains(&k));
+        // Read without the access store: this runs while that store's lock is held.
+        let labels: Vec<String> = self
+            .devices_records_in(None, now_secs())
+            .iter()
+            .filter(|d| bound(d))
+            .filter_map(|d| record_label(d).map(str::to_string))
+            .collect();
+        if labels.is_empty() {
+            return Ok(0);
+        }
+        let gone = self.with_devices_mut(|arr| {
+            let before = arr.len();
+            arr.retain(|d| !bound(d));
+            Ok(before - arr.len())
+        })?;
+        let lan = filament_transport::lan::LanStore::new(&self.root);
+        for label in &labels {
+            lan.forget(label);
+        }
+        Ok(gone)
+    }
+
+    /// [`Self::forget_removed_keys`] for every device the store in `ps` holds
+    /// a `Remove` of: records left from before removal forgot (a daemon
+    /// start runs it once).
+    pub fn forget_all_removed(&self, ps: &crate::access_store::PersistentAccessStore, now: u64) -> Result<usize> {
+        self.forget_removed_keys(ps, &crate::access_store::removed_devices_named(ps.store()), now)
+    }
+
     /// [`Self::this_device_is_member_of`] over the access store on disk;
     /// false when this device holds no active one.
     fn this_device_is_member(&self, now: u64) -> bool {

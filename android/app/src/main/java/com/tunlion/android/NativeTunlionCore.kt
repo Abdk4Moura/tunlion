@@ -883,6 +883,8 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             revoked = access.revoked,
             deviceKey = access.deviceKey,
             actions = actions,
+            sectionHeading = access.sectionHeading,
+            canForget = access.mayForget,
         )
     }
 

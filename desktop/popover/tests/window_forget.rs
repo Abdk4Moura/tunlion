@@ -1,12 +1,11 @@
-//! A device the owner removed, as the CLI lists it (`tier` REMOVED, with
-//! `canForget`), and Forget on the desktop:
+//! Forget on the desktop, and the sections as the CLI files them:
 //!
-//! - The sidebar lists it under Removed, never under People or Paired, and
-//!   with no person mark.
-//! - Its page says it was removed and reaches nothing, offers no verb, and
-//!   offers Forget; Forget asks first in one line saying what it does.
+//! - A person's device (`tier` EXTERNAL, `canForget`) is under People; its
+//!   page offers Forget, which asks first in one line saying what it does.
 //! - Forget runs the CLI's own `devices forget -y -- NAME`, once, and the row
 //!   goes on the read after it, without a restart.
+//! - A frozen device of yours stays under Your devices, its row saying
+//!   frozen; there is no Removed section (a removed device is not listed).
 //! - A device of yours is not offered Forget (the CLI says `canForget` false).
 //!
 //! One test in its own process: the testing platform is installed once.
@@ -26,7 +25,7 @@ echo "$*" >> "$d/argv.log"
 case "$1 $2" in
   "devices --json") cat "$d/devices.json" ;;
   "devices forget")
-    echo "forgot win-test: removed, key refused for good"
+    echo "forgot jane-laptop"
     cp "$d/devices-after.json" "$d/devices.json" ;;
   "grants --json") echo '{"ok":true,"grants":[]}' ;;
   "requests --json") echo '{"api_version":1,"ok":true,"verb":"requests","asks":[],"ending_soon":[],"devices":{"online":1,"total":1}}' ;;
@@ -37,18 +36,18 @@ esac
 
 fn row(name: &str, tier: &str, online: bool, can_forget: bool, state: &str) -> serde_json::Value {
     serde_json::json!({
-        "name": name, "commandName": name, "tier": tier, "membership": {"by": if tier == "FLEET" { "owner" } else { "removed" }},
+        "name": name, "commandName": name, "tier": tier, "membership": {"by": if tier == "FLEET" { "owner" } else { "pair" }},
         "online": online, "lastSeen": null, "route": null, "routeShown": null, "caps": [], "capEnds": {},
         "accessUntil": null, "state": state, "address": "", "mesh": "", "lockdown": null,
         "status": if online { "online" } else { "offline" }, "canForget": can_forget,
     })
 }
 
-fn devices(with_removed: bool) -> serde_json::Value {
+fn devices(with_person: bool) -> serde_json::Value {
     // pi: one of yours the owner froze; the CLI keeps it under FLEET.
     let mut list = vec![row("studio", "FLEET", true, false, "active"), row("pi", "FLEET", false, false, "frozen")];
-    if with_removed {
-        list.push(row("win-test", "REMOVED", false, true, "removed"));
+    if with_person {
+        list.push(row("jane-laptop", "EXTERNAL", false, true, "active"));
     }
     serde_json::json!({"ok": true, "verb": "devices", "schema": 2, "data": {"devices": list}})
 }
@@ -110,7 +109,7 @@ fn side(ui: &pop::AppWindow) -> Vec<(i32, String)> {
 }
 
 #[test]
-fn a_removed_device_is_listed_apart_and_forget_drops_it() {
+fn forget_drops_a_persons_device_and_a_frozen_one_of_yours_stays_yours() {
     i_slint_backend_testing::init_no_event_loop();
     let (tx, rx) = std::sync::mpsc::channel();
     pop::watch_workers(tx);
@@ -118,19 +117,18 @@ fn a_removed_device_is_listed_apart_and_forget_drops_it() {
     let dir = fake();
     let ui = pop::AppWindow::new().unwrap();
     // "off": the offline ones of yours unfolded, so pi is a row.
-    pop::window::live(&ui, "device=win-test", "off").unwrap();
+    pop::window::live(&ui, "device=jane-laptop", "off").unwrap();
     ui.window().set_size(slint::LogicalSize::new(pop::window::WIDTH, 1400.0));
     ui.show().unwrap();
-    until("the devices read", || ui.get_side().iter().any(|i| i.device.key.as_str() == "win-test"));
+    until("the devices read", || ui.get_side().iter().any(|i| i.device.key.as_str() == "jane-laptop"));
 
-    // The sidebar: under Removed, never under People or Paired, no person mark.
+    // The sidebar: People holds the person; no Removed section exists.
     let items = side(&ui);
     let heads: Vec<&str> = items.iter().filter(|(k, _)| *k == 0).map(|(_, t)| t.as_str()).collect();
-    assert!(heads.contains(&"Removed"), "{items:?}");
-    assert!(!heads.contains(&"People") && !heads.contains(&"Paired"), "a removed device made a People or Paired section: {items:?}");
-    let at = items.iter().position(|(k, t)| *k == 2 && t == "win-test").unwrap();
+    assert!(!heads.contains(&"Removed"), "{items:?}");
+    let at = items.iter().position(|(k, t)| *k == 2 && t == "jane-laptop").unwrap();
     let head = items[..at].iter().rev().find(|(k, _)| *k == 0).map(|(_, t)| t.clone());
-    assert_eq!(head.as_deref(), Some("Removed"), "{items:?}");
+    assert_eq!(head.as_deref(), Some("People"), "{items:?}");
     // A frozen device of yours stays among yours, marked frozen.
     let pi = ui.get_side().iter().map(|i| i.device).find(|d| d.key.as_str() == "pi").expect("pi in the sidebar");
     assert!(!pi.person && pi.kind == 0, "a frozen device of yours left your devices");
@@ -138,16 +136,10 @@ fn a_removed_device_is_listed_apart_and_forget_drops_it() {
     let at_pi = items.iter().position(|(k, t)| *k == 2 && t == "pi").unwrap();
     let head = items[..at_pi].iter().rev().find(|(k, _)| *k == 0).map(|(_, t)| t.clone());
     assert_eq!(head.as_deref(), Some("Your devices"), "{items:?}");
-    let win = ui.get_side().iter().map(|i| i.device).find(|d| d.key.as_str() == "win-test").unwrap();
-    assert!(!win.person, "a removed device carries the person mark");
-    assert_eq!(win.kind, 3);
 
-    // Its page: what it is now, no verb, and Forget.
-    assert_eq!(ui.get_device().name.as_str(), "win-test");
-    assert!(ui.get_device_removed_line().contains("can no longer reach anything"), "{}", ui.get_device_removed_line());
-    assert!(buttons(&ui, "Send files…").is_empty(), "a removed device is offered Send files");
-    assert!(buttons(&ui, "Remove win-test from your mesh for good").is_empty(), "a removed device is offered Remove again");
-    let ask = buttons(&ui, "Forget win-test on this device: asks first");
+    // Its page offers Forget.
+    assert_eq!(ui.get_device().name.as_str(), "jane-laptop");
+    let ask = buttons(&ui, "Forget jane-laptop on this device: asks first");
     assert_eq!(ask.len(), 1);
 
     // Forget asks first, in one line; nothing runs before the answer.
@@ -158,12 +150,12 @@ fn a_removed_device_is_listed_apart_and_forget_drops_it() {
     assert!(forgets(&dir).is_empty(), "forget ran before the confirmation");
 
     // Forget: the CLI's own verb, once; the row goes on the next read.
-    buttons(&ui, "Forget win-test now")[0].invoke_accessible_default_action();
+    buttons(&ui, "Forget jane-laptop now")[0].invoke_accessible_default_action();
     until("the forget's answer", || ui.get_status_text().contains("forgotten"));
-    assert_eq!(ui.get_status_text().as_str(), "win-test is forgotten on this device.");
-    assert_eq!(forgets(&dir), ["devices forget -y -- win-test"]);
-    until("the row to go", || !ui.get_side().iter().any(|i| i.device.key.as_str() == "win-test"));
-    assert!(!side(&ui).iter().any(|(k, t)| *k == 0 && t == "Removed"), "the Removed section outlived its last row");
+    assert_eq!(ui.get_status_text().as_str(), "jane-laptop is forgotten on this device.");
+    assert_eq!(forgets(&dir), ["devices forget -y -- jane-laptop"]);
+    until("the row to go", || !ui.get_side().iter().any(|i| i.device.key.as_str() == "jane-laptop"));
+    assert!(!side(&ui).iter().any(|(k, t)| *k == 0 && t == "People"), "the People section outlived its last row");
 
     // A device of yours: the CLI does not offer Forget, so neither does the page.
     ui.invoke_select("studio".into());

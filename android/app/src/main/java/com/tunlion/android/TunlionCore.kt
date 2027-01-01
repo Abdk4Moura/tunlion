@@ -374,17 +374,21 @@ data class CoreDevice(
     val plainLine: String,
     val canSendFiles: Boolean,
     val canOpenShell: Boolean,
-    val relationship: CoreRelationship = CoreRelationship.UNKNOWN,
+    val relationship: CoreRelationship = CoreRelationship.PAIRED,
     val expiry: String? = null,
     val revoked: Boolean = false,
     val actions: List<CoreAction> = emptyList(),
     val link: LinkState = linkFromPresence(online, route, null),
     /** The core's 64-hex device key; null when the core holds none. */
     val deviceKey: String? = null,
+    /** The heading of the section the core lists it under. */
+    val sectionHeading: String = "",
+    /** The core offers Forget for it (a person's or a paired device). */
+    val canForget: Boolean = false,
 ) : java.io.Serializable {
 }
 
-enum class CoreRelationship { PAIRED, FLEET, TEMPORARY, UNKNOWN, REMOVED }
+enum class CoreRelationship { PAIRED, FLEET, TEMPORARY }
 enum class CoreAccessState { AVAILABLE, PENDING, BLOCKED, UNSUPPORTED, UNKNOWN }
 enum class CoreActionKind { SEND, RECEIVE_INBOX, TERMINAL, FOLDER }
 /** One direction-named core action fact, preserved for rendering. */
@@ -405,6 +409,8 @@ data class CoreDevicePolicy(
     val enrollment: CoreEnrollment,
     val delivery: CoreDelivery,
     val actions: List<CoreActionPolicy>,
+    /** The Details rows (label, value) as the core says them; rendered, never made here. */
+    val details: List<Pair<String, String>> = emptyList(),
 ) : java.io.Serializable
 
 /** Which stored fact says how this device was admitted. */

@@ -11,6 +11,7 @@
     {
      "name": "dvps",
      "tier": "FLEET",
+     "details": [{"label": "Joined", "value": "Your device"}],
      "online": true,
      "route": "direct",
      "caps": [],
@@ -30,6 +31,7 @@
     {
      "name": "media-pc",
      "tier": "FLEET",
+     "details": [{"label": "Joined", "value": "Your device"}],
      "online": true,
      "route": "lan",
      "caps": [
@@ -51,6 +53,7 @@
     {
      "name": "nas",
      "tier": "FLEET",
+     "details": [{"label": "Joined", "value": "Your device"}],
      "online": true,
      "route": "relay",
      "caps": [
@@ -72,6 +75,7 @@
     {
      "name": "old-laptop",
      "tier": "FLEET",
+     "details": [{"label": "Joined", "value": "Your device"}],
      "online": false,
      "route": null,
      "caps": [],
@@ -91,6 +95,7 @@
     {
      "name": "studio",
      "tier": "FLEET",
+     "details": [{"label": "Joined", "value": "Your device"}],
      "online": true,
      "route": "direct",
      "caps": [
@@ -113,6 +118,7 @@
     {
      "name": "jane",
      "tier": "PAIRED",
+     "details": [{"label": "Joined", "value": "Paired with a code"}],
      "online": true,
      "route": "direct",
      "caps": [],
@@ -133,6 +139,7 @@
      "name": "sam",
      "key": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
      "tier": "PAIRED",
+     "details": [{"label": "Joined", "value": "Paired with a code"}],
      "online": true,
      "route": "relay",
      "caps": [

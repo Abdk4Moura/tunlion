@@ -224,20 +224,21 @@ internal fun DeviceGroup(label: String, devices: List<CoreDevice>, start: Int = 
 internal fun DevicesPanel(devices: List<CoreDevice>, onOpen: (CoreDevice) -> Unit) {
     val tl = LocalTl.current
     // The 2 s poll hands a new list each time; split it only when it changed.
-    // A device the owner removed is listed apart (the core's relationship):
-    // never under Paired, and never folded in with the offline ones.
-    val removed = remember(devices) { devices.filter { it.relationship == CoreRelationship.REMOVED } }
-    val listed = remember(devices, removed) { devices - removed.toSet() }
-    val quiet = remember(listed) { listed.filter { it.relationship == CoreRelationship.TEMPORARY || it.link is LinkState.Offline } }
-    val shown = remember(listed, quiet) { listed - quiet.toSet() }
+    val quiet = remember(devices) { devices.filter { it.relationship == CoreRelationship.TEMPORARY || it.link is LinkState.Offline } }
+    val shown = remember(devices, quiet) { devices - quiet.toSet() }
     val yours = remember(shown) { shown.filter { it.relationship == CoreRelationship.FLEET } }
     LaunchedEffect(devices.size) { if (devices.isNotEmpty()) android.util.Log.i("TunlionEnrol", "HOME_DEVICES count=${devices.size}") }
-    val shared = remember(shown) { shown.filter { it.relationship == CoreRelationship.PAIRED || it.relationship == CoreRelationship.UNKNOWN } }
+    // Everyone else, each under the heading of the section the core lists it
+    // under (People, Paired, Needs review): the phone files nothing itself.
+    val others = remember(shown) { shown.filter { it.relationship == CoreRelationship.PAIRED }.groupBy { it.sectionHeading } }
     var open by rememberSaveable { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(Sp.s20)) {
-        if (yours.isNotEmpty()) DeviceGroup("Your devices", yours, 0, onOpen)
-        if (shared.isNotEmpty()) DeviceGroup("Paired", shared, yours.size, onOpen)
-        if (removed.isNotEmpty()) DeviceGroup("Removed, reach nothing", removed, yours.size + shared.size, onOpen)
+        if (yours.isNotEmpty()) DeviceGroup(yours.first().sectionHeading, yours, 0, onOpen)
+        var start = yours.size
+        others.forEach { (heading, group) ->
+            DeviceGroup(heading, group, start, onOpen)
+            start += group.size
+        }
         if (quiet.isNotEmpty()) {
             val temporary = quiet.count { it.relationship == CoreRelationship.TEMPORARY }
             val offline = quiet.count { it.link is LinkState.Offline && it.relationship != CoreRelationship.TEMPORARY }
@@ -320,14 +321,6 @@ internal fun NoDevices(onConnect: () -> Unit = {}) {
 
 internal val SendIcon: ImageVector get() = Icons.Outlined.Send
 
-/** What this device is to this phone, in one word, or null when the core does not say. */
-internal fun relationshipWord(relationship: CoreRelationship): String? = when (relationship) {
-    CoreRelationship.FLEET -> "your device"
-    CoreRelationship.PAIRED -> "paired"
-    CoreRelationship.TEMPORARY -> "temporary"
-    CoreRelationship.UNKNOWN -> null
-    CoreRelationship.REMOVED -> "removed"
-}
 
 /** The device page's header: the Home row grown into the page title. */
 @Composable
@@ -345,7 +338,6 @@ internal fun DeviceHeader(device: CoreDevice, onRename: (() -> Unit)? = null) {
             }
             Text(listOfNotNull(
                 linkText(device.link),
-                relationshipWord(device.relationship),
                 deviceNote(device)).joinToString(" · "), style = TlType.body, color = tl.sub)
         }
     }

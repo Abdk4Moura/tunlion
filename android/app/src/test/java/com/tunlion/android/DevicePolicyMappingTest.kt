@@ -11,18 +11,6 @@ import uniffi.tunlion_core.AccessState
  */
 class DevicePolicyMappingTest {
 
-    @Test fun pendingIsItsOwnStateAndIsNeverEffective() {
-        assertEquals("Pending", accessStateChip(CoreAccessState.PENDING))
-        assertEquals("pending", accessStateLabel(CoreAccessState.PENDING))
-        assertNotEquals("Available", accessStateChip(CoreAccessState.PENDING))
-        // Every state has its own chip word: a pending row cannot borrow
-        // "Available" by falling through a default branch.
-        assertEquals(
-            CoreAccessState.values().size,
-            CoreAccessState.values().map { accessStateChip(it) }.toSet().size,
-        )
-    }
-
     @Test fun everyNativeAccessStateMapsOneToOne() {
         assertEquals(CoreAccessState.AVAILABLE, mapAccessState(AccessState.AVAILABLE))
         assertEquals(CoreAccessState.PENDING, mapAccessState(AccessState.PENDING))
@@ -33,7 +21,7 @@ class DevicePolicyMappingTest {
             AccessState.values().map { mapAccessState(it) }.toSet().size)
     }
 
-    @Test fun actionRowsKeepOrderSourceAndTheCoreReasonVerbatim() {
+    @Test fun actionRowsKeepOrderAndTheCoreReasonVerbatim() {
         val policy = CoreDevicePolicy(
             name = "guest",
             deviceKey = "ab".repeat(32),
@@ -45,44 +33,16 @@ class DevicePolicyMappingTest {
             actions = listOf(
                 CoreActionPolicy(CoreActionKind.SEND, CoreAccessState.UNKNOWN, CorePolicySource.LINK_FACTS,
                     "Remote receiver authorization and reachability are not observed"),
-                CoreActionPolicy(CoreActionKind.RECEIVE_INBOX, CoreAccessState.BLOCKED, CorePolicySource.ENROLLMENT_CEILING,
-                    "The enrollment ceiling for this device does not include transfer"),
                 CoreActionPolicy(CoreActionKind.TERMINAL, CoreAccessState.PENDING, CorePolicySource.GRANT_STORE,
                     "Granted on this phone; the peer has not acknowledged delivery"),
-                CoreActionPolicy(CoreActionKind.FOLDER, CoreAccessState.UNSUPPORTED, CorePolicySource.PROFILE,
-                    "This core profile does not serve folder mounts"),
             ),
+            details = listOf("Joined" to "With an invitation", "Invitation allows" to "shell, transfer"),
         )
-        assertEquals(
-            "Send: unknown · Receive inbox: blocked · Terminal: pending · Folders: unsupported",
-            actionPolicySummary(policy.actions),
-        )
-        // The stable order the core documents: Send, ReceiveInbox, Terminal, Folder.
-        assertEquals(
-            listOf(CoreActionKind.SEND, CoreActionKind.RECEIVE_INBOX, CoreActionKind.TERMINAL, CoreActionKind.FOLDER),
-            policy.actions.map { it.kind },
-        )
-        assertEquals("Needs authenticated link facts", policySourceLabel(policy.actions[0].source))
-        assertEquals("From the invitation ceiling", policySourceLabel(policy.actions[1].source))
-        assertEquals("From a capability recorded on this phone", policySourceLabel(policy.actions[2].source))
-        assertEquals("From this core profile", policySourceLabel(policy.actions[3].source))
         // Reasons are the core's own sentences, unchanged.
-        assertEquals("Granted on this phone; the peer has not acknowledged delivery", policy.actions[2].reason)
-        assertEquals("This core profile does not serve folder mounts", policy.actions[3].reason)
-        assertEquals("Admitted by an invitation · ceiling: shell, transfer", enrollmentSummary(policy.enrollment))
-        assertEquals("Waiting for delivery to the device", deliverySummary(policy.delivery))
-        assertEquals("Paired device", relationshipLabel(policy.relationship))
-        assertTrue(policy.revoked)
-        assertEquals(1_900_000_000L, policy.expires)
+        assertEquals("Granted on this phone; the peer has not acknowledged delivery", policy.actions[1].reason)
+        // The Details rows are the core's, in its order: the phone adds none.
+        assertEquals(listOf("Joined" to "With an invitation", "Invitation allows" to "shell, transfer"), policy.details)
         assertEquals("2030-03-17T17:46:40Z", instantText(policy.expires!!))
-    }
-
-    @Test fun anUnsupportedAdmissionShapeShowsTheCoreReasonInstead() {
-        val enrollment = CoreEnrollment(CoreEnrollmentKind.UNSUPPORTED, emptyList(),
-            "principalKind 'guest-link' is not understood by this core version")
-        assertEquals("principalKind 'guest-link' is not understood by this core version", enrollmentSummary(enrollment))
-        assertEquals("Not tracked by this build; no delivery acknowledgment is recorded",
-            deliverySummary(CoreDelivery(CoreDeliveryKind.NOT_TRACKED, null)))
     }
 
     @Test fun forgetReceiptNamesExactlyWhatTheLocalStoresDid() {
@@ -177,15 +137,5 @@ class DevicePolicyMappingTest {
         ))
         assertTrue(revoked.applied)
         assertEquals("Revoked.", revoked.title)
-    }
-
-    @Test fun theDeviceListSummaryKeepsEveryActionState() {
-        val summary = actionSummary(listOf(
-            CoreAction(CoreActionKind.SEND, CoreAccessState.UNKNOWN, ""),
-            CoreAction(CoreActionKind.RECEIVE_INBOX, CoreAccessState.PENDING, ""),
-            CoreAction(CoreActionKind.TERMINAL, CoreAccessState.BLOCKED, ""),
-            CoreAction(CoreActionKind.FOLDER, CoreAccessState.UNSUPPORTED, ""),
-        ))
-        assertEquals("Send: unknown · Receive inbox: pending · Terminal: blocked · Folders: unsupported", summary)
     }
 }
