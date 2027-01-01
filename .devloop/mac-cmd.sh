@@ -1,7 +1,7 @@
 # Probe 8: while split routes stand, does an IP_BOUND_IF socket reach the internet?
 T set exit-node "$PEER_NAME"
-for i in $(seq 1 24); do sleep 5; h=$(netstat -rn -f inet | grep -cE '^(0/1|128\.0/1) '); [ "$h" = 2 ] && break; done
-echo "halves=$h"
+for i in $(seq 1 100); do sleep 2; h=$(netstat -rn -f inet | grep -cE '^(0/1|128\.0/1) '); [ "$h" = 2 ] && break; done
+echo "halves=$h at ${i}x2s"; date -u
 route -n get -ifscope en0 1.1.1.1 2>&1 | grep -E "interface|gateway|route to"
 route -n get 1.1.1.1 2>&1 | grep -E "interface|gateway"
 /usr/bin/python3 - <<'PY'
@@ -23,3 +23,4 @@ for b in (False, True):
 PY
 T set exit-node none; sleep 10
 netstat -rn -f inet | grep -cE '^(0/1|128\.0/1) '
+grep -aE "exit route|transport dead|exit: [0-9]+ of" "$CFG/daemon.log" | tail -8 | cut -c1-200
