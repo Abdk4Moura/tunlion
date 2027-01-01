@@ -821,10 +821,53 @@ pub const START_REQUEST: &str = "start.request";
 /// one line: `login on|off`. The tray applies it.
 pub const TRAY_SET_REQUEST: &str = "tray-set.request";
 
-/// The tray asks its running window to come to the front, on the deep link
-/// this file holds (one line: `device=studio`, `requests`, `code`, or
-/// empty), instead of closing it and starting another.
+/// A running window is asked to come to the front, on the deep link this
+/// file holds (one line: `device=studio`, `requests`, `code`, or empty),
+/// instead of another window starting ([`hand_route`]).
 pub const WINDOW_ROUTE_REQUEST: &str = "window-route.request";
+
+/// Held by the native window process while it runs: there is one window.
+pub const WINDOW_LOCK: &str = "window.lock";
+
+/// Ask the running window to come to the front on `route`. The one place a
+/// deep link is handed to a window that already runs: the tray's (its live
+/// child) and a second window start's ([`claim_window`]).
+pub fn hand_route(route: &str) -> std::io::Result<()> {
+    hand_route_in(&state_dir(), route)
+}
+
+fn hand_route_in(dir: &Path, route: &str) -> std::io::Result<()> {
+    write_atomic(&dir.join(WINDOW_ROUTE_REQUEST), route.trim().as_bytes())
+}
+
+/// This process is the window while it holds this; it is let go when the
+/// process ends.
+pub struct WindowLock(#[allow(dead_code)] Option<std::fs::File>);
+
+/// The native window process's first step: hold the window, or, when a
+/// window already runs, hand it `route` ([`hand_route`]) and get None: this
+/// process then exits, so a deep link reaches the open window however it
+/// was started.
+pub fn claim_window(route: &str) -> Option<WindowLock> {
+    claim_window_in(&state_dir(), route)
+}
+
+fn claim_window_in(dir: &Path, route: &str) -> Option<WindowLock> {
+    let _ = std::fs::create_dir_all(dir);
+    match std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(WINDOW_LOCK)) {
+        Ok(f) if f.try_lock().is_ok() => {
+            // A link left for a window that has gone is not this one's.
+            let _ = std::fs::remove_file(dir.join(WINDOW_ROUTE_REQUEST));
+            Some(WindowLock(Some(f)))
+        }
+        Ok(_) => {
+            let _ = hand_route_in(dir, route);
+            None
+        }
+        // Nowhere to hold it: this is the window, as it would be alone.
+        Err(_) => Some(WindowLock(None)),
+    }
+}
 
 /// The installer and the test scripts ask the tray to quit the whole app by
 /// creating this.
@@ -1018,6 +1061,30 @@ mod tests {
         assert_eq!(Exited { code: 4, out: String::new() }.to_string(), "tunlion said no (exit 4)");
     }
 
+
+    /// One window: a second start (a deep link from the tray, the launcher,
+    /// a script) while one runs hands its link to the running window and
+    /// starts nothing; the running one takes it (WINDOW_ROUTE_REQUEST). A
+    /// start with no window running holds the window and drops a link left
+    /// for one that has gone.
+    #[test]
+    fn a_second_window_hands_its_link_to_the_running_one() {
+        let d = std::env::temp_dir().join(format!("tl-one-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let req = d.join(WINDOW_ROUTE_REQUEST);
+        write_atomic(&req, b"requests").unwrap();
+        let first = claim_window_in(&d, "").expect("none running: this one is the window");
+        assert!(!req.exists(), "a link left for a window that has gone is not this one's");
+        assert!(claim_window_in(&d, "device=studio").is_none(), "one running: no second window");
+        assert_eq!(std::fs::read_to_string(&req).unwrap(), "device=studio", "the running window is asked to show the link");
+        assert!(claim_window_in(&d, "").is_none());
+        assert_eq!(std::fs::read_to_string(&req).unwrap(), "", "a plain start brings it to the front as it is");
+        drop(first);
+        let again = claim_window_in(&d, "device=nas").expect("the window closed: the next start is the window");
+        assert!(!req.exists());
+        drop(again);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[cfg(unix)]
     #[test]

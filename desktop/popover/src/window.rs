@@ -3390,8 +3390,9 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
         }
     };
     start_poll(true);
-    // Opened again (the menu, the Dock, a link): the tray asks this window
-    // to come to the front on the route, and never closes it.
+    // Opened again (the menu, the Dock, a link, a second start): the link is
+    // handed to this window (common::hand_route), which comes to the front
+    // on it and is never closed.
     {
         let c = c.clone();
         let t = Rc::new(slint::Timer::default());
