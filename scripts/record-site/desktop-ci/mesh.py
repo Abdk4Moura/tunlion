@@ -12,8 +12,9 @@ three devices, each with its own TUNLION_CONFIG_DIR and HOME under DIR:
     studio  one of the owner's devices, joined with an own-devices join key
     nas     the same
 
-and two rules, so the Rules page is not empty: laptop may open a shell on
-studio (a timed grant), and nas may send files to laptop.
+and three rules, so the Rules page is not empty: laptop may open a shell on
+studio and studio may open folders on nas (timed grants), and nas may send
+files to laptop.
 
 It is the portable twin of build-1's sitemedia rig (rig.sh): the same
 devices and backend, but no `script` or fifos, so it runs the same on
@@ -162,6 +163,7 @@ def up(a):
 
     # Rules: a timed shell grant and a files grant, both signed by the owner.
     for args in (["grant", "laptop", "shell", "--on", "studio", "--until", "8h"],
+                 ["grant", "studio", "folders", "--on", "nas", "--until", "1d"],
                  ["grant", "nas", "files", "--on", "laptop"]):
         # On laptop itself the device signs at once; on another device the
         # change is queued and confirmed below with the recovery phrase.

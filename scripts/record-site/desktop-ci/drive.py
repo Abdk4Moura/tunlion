@@ -489,12 +489,12 @@ class Run:
         env = dict(self.env)
         env["TUNLION_DESKTOP_CLI"] = os.path.join(self.a.bin, "tunlion.exe" if WIN else "tunlion")
         if slint_scale != 1:
-            env["SLINT_SCALE_FACTOR"] = str(slint_scale)
+            env["SLINT_SCALE_FACTOR"] = f"{slint_scale:g}"
         argv = [self.popover(), "--window", "--me", "laptop"]
         if MAC:
             # The argument domain, in case the global default is read late.
             argv += ["-AppleInterfaceStyle", "Dark"] if theme == "dark" else []
-        log("start: " + " ".join(argv) + f" (SLINT_SCALE_FACTOR={slint_scale})")
+        log("start: " + " ".join(argv) + f" (SLINT_SCALE_FACTOR={slint_scale:g})")
         self.proc = subprocess.Popen(argv, env=env, stdout=open(os.path.join(self.out, f"window-{theme}.log"), "w"),
                                      stderr=subprocess.STDOUT)
         end = time.time() + 90
@@ -572,7 +572,7 @@ class Run:
         self.start(theme, slint_scale)
         try:
             self.p.resize(self.proc.pid, self.win, round(WIDTH * self.px_per_pt), round(HEIGHT * self.px_per_pt)) \
-                if WIN else self.p.resize(self.proc.pid, self.win, WIDTH * slint_scale, HEIGHT * slint_scale)
+                if WIN else self.p.resize(self.proc.pid, self.win, round(WIDTH * slint_scale), round(HEIGHT * slint_scale))
             time.sleep(1.5)
             # The first read of devices, rules and status.
             if not self.has(r"studio", 30):
@@ -620,13 +620,17 @@ def main():
     # Aim for 2 device pixels per logical pixel, like the Linux captures. On
     # a 2x screen the window is 2x already; on a 1x screen Slint draws at 2x
     # itself (SLINT_SCALE_FACTOR), so the content is as sharp, and only the
-    # native title bar (which is not published) stays at 1x. That needs a
-    # screen 1400 pixels tall and more; where the runner has none, the
-    # window is captured at 1x (920x700) and the manifest says so.
+    # native title bar (which is not published) stays at 1x. The window
+    # must fit the screen (a part off screen is never drawn), so on a
+    # runner display too short for 2x (GitHub's are 1200 pixels at most,
+    # and 1x) the largest scale that fits is used, 1.5x there
+    # (1380x1050), and the manifest says so.
     display = plat.prepare_display(2 * HEIGHT + 80)
     screen = plat.scale()
     sw, sh = plat.screen_pts()
-    slint_scale = 1 if screen >= 2 or sh < 2 * HEIGHT + 80 else 2
+    slint_scale = 1
+    if screen < 2:
+        slint_scale = next((f for f in (2, 1.75, 1.5, 1.25) if HEIGHT * f + 80 <= sh), 1)
     r.px_per_pt = screen * slint_scale
     info = {"os": "macos" if MAC else "windows", "display": display, "screen_scale": screen, "slint_scale": slint_scale}
     if MAC:
