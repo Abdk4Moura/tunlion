@@ -29,6 +29,14 @@ pub fn min_route_rank(p: &Prefix) -> u8 {
     }
 }
 
+/// Does a route grant through `grant` let the receiver install `prefix`: the
+/// whole of `prefix` inside it, and an exit grant installs the exit alone (it
+/// carries the internet and nothing behind the router, so a subnet inside it
+/// needs a grant that names that subnet). `prefix.addr` is its network address.
+pub fn grant_installs(grant: &Prefix, prefix: &Prefix) -> bool {
+    grant.len <= prefix.len && grant.contains(prefix.addr) && (!grant.is_exit() || prefix.is_exit())
+}
+
 /// The private IPv4 ranges an exit route never carries, on every platform:
 /// the client keeps them off its exit routes (`exit_route::carve_outs`) and
 /// the router refuses them under an exit grant (`Engine::verb_matches`). An
