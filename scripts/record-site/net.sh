@@ -35,6 +35,7 @@ cleanup() {
   gh secret delete RS_NET_KEY_EXIT -R "$RS_REPO" >/dev/null 2>&1
   [ -x "$L/tunlion" ] && as_vps "$L/tunlion" down --yes >/dev/null 2>&1
   b1 "bash $RS_WORK/scripts/backend.sh stop $SHA $B1OUT/raw/net/backend" >/dev/null 2>&1
+  [ -n "${RB:-}" ] && git -C "$SELF/../.." push -q origin --delete "$RB" 2>/dev/null
   rm -rf "$V" "$L/seal" "$L/dl"
 }
 trap cleanup EXIT
@@ -78,14 +79,25 @@ r=0; vj grant vps shell --on group:ci >/dev/null || r=$?  # vps may ssh into ci-
 mkdir -p "$L/seal"; chmod 700 "$L/seal"
 openssl genpkey -quiet -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$L/seal/k.pem"
 openssl pkey -in "$L/seal/k.pem" -pubout -out "$L/seal/k.pub"
-before=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-gh workflow run record-net.yml -R "$RS_REPO" --ref "$RS_REF" -f sha="$SHA" -f server="$SERVER" \
-  -f ssh_pub="$(cat "$V/home/.ssh/id_ed25519.pub")" -f seal="$(base64 -w0 "$L/seal/k.pub")" -f hold=30
+# A dispatch needs the workflow on the default branch; a push to a throwaway
+# branch carrying the inputs starts it from any ref.
+RB=ci/record-net-run-$(date -u +%Y%m%d%H%M%S)
+rm -rf "$L/rb"; git -C "$SELF/../.." worktree add -q -f --detach "$L/rb" "origin/$RS_REF" 2>/dev/null \
+  || { git -C "$SELF/../.." fetch -q origin "$RS_REF"; git -C "$SELF/../.." worktree add -q -f --detach "$L/rb" "origin/$RS_REF"; }
+python3 - "$L/rb/record-net-inputs.json" "$SHA" "$SERVER" "$(cat "$V/home/.ssh/id_ed25519.pub")" "$(base64 -w0 "$L/seal/k.pub")" <<'PY'
+import json, sys
+json.dump(dict(zip(["sha", "server", "ssh_pub", "seal"], sys.argv[2:6]), hold="30"), open(sys.argv[1], "w"))
+PY
+git -C "$L/rb" add record-net-inputs.json
+git -C "$L/rb" commit -qm "record-net: inputs for one recording run"
+HEAD_SHA=$(git -C "$L/rb" rev-parse HEAD)
+git -C "$L/rb" push -q origin "HEAD:refs/heads/$RB"
+git -C "$SELF/../.." worktree remove -f "$L/rb"
 RUN=""
-for _ in $(seq 30); do
-  sleep 5
-  RUN=$(gh run list -R "$RS_REPO" --workflow record-net.yml --branch "$RS_REF" --event workflow_dispatch \
-    --json databaseId,createdAt --jq "[.[] | select(.createdAt >= \"$before\")] | last | .databaseId // empty")
+for _ in $(seq 40); do
+  sleep 6
+  RUN=$(gh run list -R "$RS_REPO" --workflow record-net.yml --branch "$RB" --json databaseId,headSha \
+    --jq "[.[] | select(.headSha == \"$HEAD_SHA\")] | first | .databaseId // empty")
   [ -n "$RUN" ] && break
 done
 [ -n "$RUN" ] || { say "the record-net run did not start"; exit 1; }

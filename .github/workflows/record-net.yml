@@ -9,7 +9,12 @@
 # (scripts/record-site/net.sh). Nothing here touches the owner's own mesh.
 name: record-net
 
+# A workflow_dispatch needs the file on the default branch, so the recorder
+# (net.sh) instead pushes a throwaway branch ci/record-net-run-* whose
+# record-net-inputs.json holds the same inputs; it deletes it afterwards.
 on:
+  push:
+    branches: ["ci/record-net-run-*"]
   workflow_dispatch:
     inputs:
       sha:
@@ -43,10 +48,20 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Inputs
+        id: in
+        env:
+          IN_JSON: ${{ toJSON(inputs) }}
+        run: |
+          if [ -f record-net-inputs.json ]; then src=record-net-inputs.json; else echo "$IN_JSON" > "$RUNNER_TEMP/in.json"; src=$RUNNER_TEMP/in.json; fi
+          for k in sha server ssh_pub seal hold; do
+            v=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2]) or '')" "$src" "$k")
+            { echo "$k<<EOF_IN"; echo "$v"; echo "EOF_IN"; } >> "$GITHUB_OUTPUT"
+          done
       - name: The commit's tunlion (the Linux desktop build's own CLI)
         env:
           GH_TOKEN: ${{ github.token }}
-          SHA: ${{ inputs.sha }}
+          SHA: ${{ steps.in.outputs.sha }}
         run: |
           set -euo pipefail
           name="tunlion-desktop-Linux-$SHA"
@@ -63,9 +78,9 @@ jobs:
       - name: Join and record (${{ matrix.role }})
         env:
           TL: ${{ runner.temp }}/tunlion
-          RS_SERVER: ${{ inputs.server }}
-          RS_SSH_PUB: ${{ inputs.ssh_pub }}
-          RS_HOLD: ${{ inputs.hold }}
+          RS_SERVER: ${{ steps.in.outputs.server }}
+          RS_SSH_PUB: ${{ steps.in.outputs.ssh_pub }}
+          RS_HOLD: ${{ steps.in.outputs.hold }}
           RS_OUT: ${{ runner.temp }}/out
           CI_JOIN_KEY: ${{ matrix.role == 'ci-runner' && secrets.RS_NET_KEY_CI || secrets.RS_NET_KEY_EXIT }}
         run: |
@@ -78,7 +93,7 @@ jobs:
       - name: Seal the casts
         if: always()
         env:
-          SEAL: ${{ inputs.seal }}
+          SEAL: ${{ steps.in.outputs.seal }}
           OUT: ${{ runner.temp }}/out
         run: |
           set -euo pipefail
@@ -94,6 +109,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: record-net-${{ matrix.role }}-${{ inputs.sha }}
+          name: record-net-${{ matrix.role }}-${{ steps.in.outputs.sha }}
           path: ${{ runner.temp }}/sealed
           retention-days: 3
