@@ -5,6 +5,11 @@
 # docs/owner-rehearsal.md.
 #
 #   scripts/owner-rehearsal.sh <commit> [--out DIR] [--cli P] [--appimage P] [--apk P] [-v]
+#   scripts/owner-rehearsal.sh <commit> --lanes [...]   the same steps in three
+#       lanes at once (A: pair-phone rename group remove; B: pair-cli send exec
+#       ssh grant; C: exit-node), each its own backend, X display, emulator
+#       (AVD clone owner-rehearsal-a/-c, made here) and namespace; the
+#       artifacts are fetched once first. One lane alone: --lane A|B|C.
 #
 # Exit 0: every step passed. 1: a step failed (its FAIL line names it).
 # 3: refused, a precondition is unmet (nothing was measured).
@@ -53,9 +58,11 @@ fi
 
 OUT="$REHEARSAL_WORK/runs/$(date -u +%Y%m%dT%H%M%SZ)-${SHA:0:9}"
 ARGS=()
+LANES=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) OUT=$2; shift 2;;
+    --lanes) LANES=1; shift;;
     *) ARGS+=("$1"); shift;;
   esac
 done
@@ -67,4 +74,38 @@ ln -sfn "$XROOT/usr/bin" /tmp/fcx   # Xvfb-fc runs xkbcomp from /tmp/fcx (setup-
 : "${REHEARSAL_APP_ENV:=LD_LIBRARY_PATH=$XROOT/usr/lib/x86_64-linux-gnu FONTCONFIG_FILE=$XROOT/fc/fonts.conf XKB_CONFIG_ROOT=$XROOT/usr/share/X11/xkb}"
 export REHEARSAL_APP_ENV
 
-exec python3 -u "$SELF/owner-rehearsal/rehearsal.py" "$SHA" --work "$REHEARSAL_WORK" --out "$OUT" "${ARGS[@]}"
+PY="$SELF/owner-rehearsal/rehearsal.py"
+[ -n "$LANES" ] || exec python3 -u "$PY" "$SHA" --work "$REHEARSAL_WORK" --out "$OUT" "${ARGS[@]}"
+
+# --lanes: the lanes' AVDs are clones of owner-rehearsal (config only: every
+# boot wipes the data), so no lane shares an AVD with another run.
+avd_home=${ANDROID_AVD_HOME:-$HOME/.android/avd}
+for l in a b c; do
+  n=owner-rehearsal-$l
+  [ -f "$avd_home/$n.ini" ] && continue
+  [ -f "$avd_home/owner-rehearsal.avd/config.ini" ] || refuse "no AVD owner-rehearsal under $avd_home to clone"
+  mkdir -p "$avd_home/$n.avd"
+  sed "s/^AvdId=.*/AvdId=$n/; s/^avd.ini.displayname=.*/avd.ini.displayname=$n/" \
+    "$avd_home/owner-rehearsal.avd/config.ini" > "$avd_home/$n.avd/config.ini"
+  sed "s#owner-rehearsal.avd#$n.avd#g" "$avd_home/owner-rehearsal.ini" > "$avd_home/$n.ini"
+done
+t0=$(date +%s)
+mkdir -p "$OUT"
+rc=0
+python3 -u "$PY" "$SHA" --work "$REHEARSAL_WORK" --out "$OUT/prep" --lane prep "${ARGS[@]}" > "$OUT/prep.txt" 2>&1 || rc=$?
+sed 's/^/[prep] /' "$OUT/prep.txt"
+[ "$rc" = 0 ] || { echo "REFUSED: the artifacts step did not pass (rc $rc); evidence in $OUT/prep"; exit 3; }
+for l in A B C; do
+  python3 -u "$PY" "$SHA" --work "$REHEARSAL_WORK" --out "$OUT/lane-$l" --lane "$l" "${ARGS[@]}" \
+    > "$OUT/lane-$l.txt" 2>&1 &
+  eval "pid_$l=$!"
+done
+worst=0
+for l in A B C; do
+  r=0; eval "wait \$pid_$l" || r=$?
+  sed "s/^/[$l] /" "$OUT/lane-$l.txt"
+  if [ "$r" = 1 ] || [ "$worst" = 1 ]; then worst=1; elif [ "$r" != 0 ]; then worst=$r; fi
+done
+word=PASS; [ "$worst" = 1 ] && word=FAIL; [ "$worst" = 3 ] && word=INCOMPLETE
+echo "$word: owner rehearsal of ${SHA:0:9} in three lanes, $(( $(date +%s) - t0 )) s; evidence in $OUT"
+exit "$worst"

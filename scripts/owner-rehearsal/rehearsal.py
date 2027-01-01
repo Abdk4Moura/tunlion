@@ -428,7 +428,10 @@ def start_x(run):
     if not xroot or not Path(xroot, "wrap").is_dir():
         raise Refused("XROOT is not set to the unpacked X tools (see docs/owner-rehearsal.md)")
     disp = None
-    for n in range(120, 200):
+    # Each lane has its own range of display numbers, so lanes started
+    # together never race for the same one.
+    base = run.args.display_base
+    for n in range(base, base + 20):
         if not Path(f"/tmp/.X11-unix/X{n}").exists() and not Path(f"/tmp/.X{n}-lock").exists():
             disp = f":{n}"
             break
@@ -1256,6 +1259,24 @@ STEPS = [
 ]
 PHONE_STEPS = {"phone-install", "pair-phone"}
 
+# Lanes: independent groups of steps, each run as its own instance (its own
+# backend port, X display, emulator and AVD, namespace), so the three run at
+# once (scripts/owner-rehearsal.sh --lanes). A lane runs its steps and the
+# steps they need, with the same checks as the single run; a step outside the
+# lane is not run and not reported. `prep` fetches or builds the artifacts
+# once, before the lanes start.
+BASE_STEPS = {"artifacts", "backend", "owner-setup", "desktop-launch"}
+LANES = {
+    "prep": {"artifacts"},
+    "A": BASE_STEPS | {"phone-install", "pair-phone", "pair-cli", "rename", "group", "remove"},
+    "B": BASE_STEPS | {"pair-cli", "send", "exec", "ssh", "grant"},
+    "C": BASE_STEPS | {"phone-install", "pair-phone", "pair-cli", "exit-node"},
+}
+# Per lane: X display range start, emulator port, AVD (a clone of
+# owner-rehearsal; owner-rehearsal.sh makes it).
+LANE_DEFAULTS = {"A": (140, 5630, "owner-rehearsal-a"), "B": (160, 5650, "owner-rehearsal-b"),
+                 "C": (180, 5670, "owner-rehearsal-c")}
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1265,13 +1286,19 @@ def main():
     ap.add_argument("--cli")
     ap.add_argument("--appimage")
     ap.add_argument("--apk")
-    ap.add_argument("--avd", default="owner-rehearsal")
-    ap.add_argument("--emulator-port", type=int, default=5610)
+    ap.add_argument("--avd")
+    ap.add_argument("--emulator-port", type=int)
+    ap.add_argument("--display-base", type=int)
+    ap.add_argument("--lane", choices=sorted(LANES), help="run one lane's steps (see LANES)")
     ap.add_argument("--pair-timeout", type=int, default=120)
     ap.add_argument("--only", default="", help="stop after this step")
     ap.add_argument("--no-phone", action="store_true", help="development: skip the emulator and its steps")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
+    dbase, dport, davd = LANE_DEFAULTS.get(args.lane, (120, 5610, "owner-rehearsal"))
+    args.avd = args.avd or davd
+    args.emulator_port = args.emulator_port or dport
+    args.display_base = args.display_base or dbase
 
     run = Run(args)
     (run.out / "report.txt").write_text("")
@@ -1282,6 +1309,9 @@ def main():
     try:
         for name, func, limit, needs in STEPS:
             run.step = name
+            if args.lane and name not in LANES[args.lane]:
+                run.log(f"not in lane {args.lane}")
+                continue
             missing = [n for n in needs if run.results.get(n) != "PASS"]
             if args.no_phone and name in PHONE_STEPS:
                 missing = ["the phone (--no-phone)"]
@@ -1325,7 +1355,8 @@ def main():
         signal.alarm(0)
         run.cleanup()
     word = {0: "PASS", 1: "FAIL", 3: "INCOMPLETE" if skips and not fails else "REFUSED"}[rc]
-    print(f"{word}: owner rehearsal of {args.sha[:9]} in "
+    lane = f" lane {args.lane}" if args.lane else ""
+    print(f"{word}: owner rehearsal{lane} of {args.sha[:9]} in "
           f"{time.time() - t0:.0f} s; evidence in {run.out}", flush=True)
     return rc
 
