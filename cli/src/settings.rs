@@ -78,7 +78,7 @@ pub struct Setting {
 /// What the `name` setting is, in the words `set` and its help show. It says
 /// what happens: on one of the owner's devices the name others list is the
 /// owner-signed one, so a change signs a rename ([`set_own_name`]).
-pub(crate) const NAME_HELP: &str = "This device's name, the one other devices list it by. On one of your devices the owner signs it, so a change is a signed rename that asks for owner proof, as `tunlion devices rename <device> <new-name>` does (default: this host's name). TUNLION_NAME sets it only until the owner names this device";
+pub(crate) const NAME_HELP: &str = "This device's name, the one other devices list it by. On one of your devices the owner signs it, so a change is a signed rename that asks for owner proof, as `tunlion devices rename laptop studio` does for another device (default: this host's name). TUNLION_NAME sets it only until the owner names this device";
 
 const RELAY_VALS: &[&str] = &["auto", "always", "never"];
 const L3_MODE_VALS: &[&str] = &["auto", "kernel", "userspace"];
