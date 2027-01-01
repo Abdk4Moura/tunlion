@@ -318,7 +318,8 @@ pub fn pinnable(ip: IpAddr) -> bool {
 /// - macOS: [`split_halves`] of each family the exit serves, and for those
 ///   families every [`pinnable`] underlay address as a host route plus, with
 ///   IPv4, the [`PRIVATE_V4`] ranges; a family the exit does not serve keeps its
-///   own path untouched;
+///   own path untouched; an exit whose own address in a captured family is
+///   neither pinnable nor in a [`PRIVATE_V4`] range is refused;
 /// - Android: the default routes themselves on the VPN interface, which needs
 ///   no bypass (the app's sockets are disallowed from the VPN);
 /// - an exit over a relay link, or with no underlay address at all, is refused
@@ -357,6 +358,19 @@ pub fn exit_plan(capture: Capture, i: &ExitInputs) -> ExitPlan {
             ExitPlan::Install(ExitRoutes { capture, bypass: carve_outs(&all) })
         }
         _ => {
+            // The exit's own address must leave by the ordinary path: a pin,
+            // or a private range kept local. One that is neither (shared
+            // 100.64/10, another overlay, ULA) would be captured by the halves
+            // and carry the tunnel through itself: no internet, oscillating.
+            let kept = |a: &IpAddr| {
+                pinnable(*a)
+                    || PRIVATE_V4.iter().any(|p| p.parse::<tunlion_access::Prefix>().expect("built-in prefix").contains(*a))
+            };
+            if let Some(a) = exit_underlay.iter().find(|a| (if a.is_ipv4() { v4 } else { v6 }) && !kept(a)) {
+                return ExitPlan::Refused(format!(
+                    "not using the exit node: its address {a} cannot be kept off the route it offers"
+                ));
+            }
             let mut bypass: Vec<String> = all
                 .iter()
                 .filter(|ip| pinnable(**ip) && if ip.is_ipv4() { v4 } else { v6 })
@@ -783,5 +797,32 @@ mod tests {
         assert_eq!(ice_host("turn:198.51.100.7"), Some(("198.51.100.7".into(), 3478)));
         assert_eq!(ice_host("https://example.net"), None);
         assert_eq!(ice_host("stun:"), None);
+    }
+
+    /// An exit reached at an address the split routes would capture and no
+    /// pin can keep out (shared space, another overlay, ULA) is refused,
+    /// never installed to oscillate; one on the LAN is kept local by the
+    /// private ranges; an address of a family the exit does not carry is
+    /// not in the way.
+    #[test]
+    fn a_split_exit_refuses_an_exit_address_it_cannot_keep_out() {
+        let v4 = [(ip("0.0.0.0"), 0)];
+        let both = [(ip("0.0.0.0"), 0), (ip("::"), 0)];
+        let plan = |defaults: &[(IpAddr, u8)], exit: &[IpAddr]| {
+            exit_plan(Capture::SplitDefault, &ExitInputs { defaults, exit_underlay: Some(exit), underlay: &[] })
+        };
+        for bad in ["100.100.7.1", "198.18.0.9", "127.0.0.1", "169.254.3.3"] {
+            assert!(matches!(plan(&v4, &[ip(bad)]), ExitPlan::Refused(w) if w.contains(bad)), "{bad}");
+            assert!(matches!(plan(&v4, &[ip("162.35.114.254"), ip(bad)]), ExitPlan::Refused(_)), "{bad} beside a public one");
+        }
+        assert!(matches!(plan(&both, &[ip("fd00::5")]), ExitPlan::Refused(_)), "ULA under ::/1");
+        assert!(matches!(plan(&v4, &[ip("fd00::5"), ip("162.35.114.254")]), ExitPlan::Install(_)), "v6 is not captured");
+        let ExitPlan::Install(r) = plan(&v4, &[ip("192.168.0.5")]) else { panic!("a LAN exit") };
+        assert!(r.bypass.contains(&"192.168.0.0/16".to_string()));
+        // Linux throws every v4 address as a /32, so its plan is not refused.
+        assert!(matches!(
+            exit_plan(Capture::PolicyTable, &ExitInputs { defaults: &v4, exit_underlay: Some(&[ip("100.100.7.1")]), underlay: &[] }),
+            ExitPlan::Install(_)
+        ));
     }
 }

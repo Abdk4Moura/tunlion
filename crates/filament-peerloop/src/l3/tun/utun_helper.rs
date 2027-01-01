@@ -275,7 +275,12 @@ pub struct Pin {
 
 /// The default route `route -n get [-inet6] default` prints: its gateway
 /// (with any `%scope`), or its interface when the gateway is a link. `None`
-/// when there is no default route. Pure.
+/// when there is no default route, or the answer is not the default route
+/// itself. `default` is `-net 0.0.0.0` with a zero mask, and a lookup with a
+/// mask returns only a route of that mask or a shorter one (checked on macOS
+/// 2026-12: `route -n get -net 198.18.0.0/16` passes over the /15 holding it
+/// and answers the default), so the split halves (/1) never answer it; the
+/// `destination` check keeps that true if it ever changed. Pure.
 pub fn parse_route_get(text: &str) -> Option<Gateway> {
     let field = |k: &str| {
         text.lines()
@@ -284,6 +289,9 @@ pub fn parse_route_get(text: &str) -> Option<Gateway> {
             .map(|v| v.trim().to_string())
             .find(|v| !v.is_empty())
     };
+    if field("destination").is_some_and(|d| d != "default") {
+        return None;
+    }
     let iface = field("interface");
     match field("gateway") {
         Some(g) if g.split('%').next().is_some_and(|a| a.parse::<IpAddr>().is_ok()) => Some(Gateway::Via(g)),
@@ -464,6 +472,9 @@ pub struct Host<'a> {
     pub own_if: Option<&'a str>,
     /// Public prefixes the installer allowed (root-owned, from the plist).
     pub allow: &'a [Prefix],
+    /// The installer allowed exit nodes (`--allow-exit` in the plist): only
+    /// then may a session capture all traffic (`exit on`) or pin around it.
+    pub allow_exit: bool,
     /// For `dns set`: the domains other resolvers already handle
     /// ([`parse_resolver_domains`]), and what the upstream DNS says about
     /// each requested domain, in request order.
@@ -610,6 +621,9 @@ pub fn validate(req: &Request, opened: bool, host: &Host) -> Result<(), String> 
             if let Some(other) = host.foreign_overlap(net) {
                 return Err(format!("{net} overlaps {other}"));
             }
+        }
+        Request::Exit(ExitRequest::Pin(_) | ExitRequest::On { .. }) if !host.allow_exit => {
+            return Err("exit nodes were not allowed when the network helper was installed; refresh it: tunlion up --install".into());
         }
         Request::Exit(ExitRequest::Pin(net) | ExitRequest::Unpin(net)) => {
             if !exit_pin_allowed(net) {
@@ -912,13 +926,44 @@ fn kernel_managed_addr(addr: IpAddr) -> bool {
 /// state or live lease makes that unsafe. A held descriptor can keep the
 /// interface alive and make `destroy` fail; that is best effort once its state
 /// is gone, while real removal or verification failures are returned.
+/// Is any split exit half (`exit_route::split_halves`) in this routing table?
+/// Pure.
+pub fn split_routes_present(table: &[(Prefix, String)]) -> bool {
+    let halves: Vec<Prefix> = crate::l3::exit_route::split_halves(true, true).iter().map(|h| h.parse().expect("built-in half")).collect();
+    table.iter().any(|(r, _)| halves.contains(r))
+}
+
 fn cleanup_lease(host: &mut impl LeaseHost, lease: &Lease, live: Option<&Lease>) -> Result<(), String> {
+    // The split exit halves first and unconditionally: left on a utun no one
+    // reads they are a Mac with no internet, whatever else the cleanup finds.
+    // A half that will not go takes the interface with it.
+    let live_here = live.is_some_and(|l| l.name == lease.name);
+    let halves: Vec<Prefix> = crate::l3::exit_route::split_halves(true, true)
+        .iter()
+        .map(|h| h.parse().expect("built-in half"))
+        .filter(|h| lease.routes.contains(h))
+        .collect();
+    let mut half_stuck = false;
+    if !live_here {
+        for h in &halves {
+            if let Err(e) = host.remove_route(&lease.name, *h) {
+                eprintln!("could not remove the exit route {h} from {}: {e}", lease.name);
+                half_stuck = true;
+            }
+        }
+    }
     let utun = cleanup_utun(host, lease, live);
+    if half_stuck {
+        if let Err(e) = host.destroy(&lease.name) {
+            eprintln!("could not destroy {} to take its exit routes with it: {e}", lease.name);
+        }
+    }
     // The exit pins after the utun's routes: with the split routes gone first,
     // nothing is captured while the pins go. A pin left behind routes one
     // address the ordinary way, so it is logged, never a reason to keep the
     // lease (which would block the next `open`).
-    for pin in &lease.pins {
+    // A pin the live session also holds is its own now, not this lease's.
+    for pin in lease.pins.iter().filter(|p| !live.is_some_and(|l| l.pins.iter().any(|q| q.net == p.net))) {
         if let Err(e) = host.remove_pin(pin) {
             eprintln!("could not remove the exit pin {}: {e}", pin.net);
         }
@@ -1306,7 +1351,7 @@ mod shell {
 
     /// Listen on [`SOCKET`] and serve `owner` until killed. Run by launchd.
     /// `allow`: public prefixes the installer permitted (from the plist).
-    pub fn serve(owner: u32, allow: Vec<Prefix>) -> Result<()> {
+    pub fn serve(owner: u32, allow: Vec<Prefix>, allow_exit: bool) -> Result<()> {
         if unsafe { libc::geteuid() } != 0 {
             bail!("the network helper must run as root");
         }
@@ -1315,8 +1360,14 @@ mod shell {
         }
         // A key left by a helper that did not get to clean up (a crash).
         let _ = scutil(&dns_script(None));
-        // And the exit pins such a helper recorded.
-        clear_recorded_pins();
+        // And the exit pins such a helper recorded, unless a utun still carries
+        // split exit routes (only this helper restarted, the daemon's utun
+        // lives on): then its pins are still needed, and go at the next open.
+        match routing_table() {
+            Ok(t) if !split_routes_present(&t) => clear_recorded_pins(),
+            Ok(_) => eprintln!("a utun still carries exit routes: the recorded exit pins stay until the next open"),
+            Err(e) => eprintln!("recorded exit pins kept, routing table unreadable: {e:#}"),
+        }
         // `launchctl bootout` (uninstall) sends SIGTERM: remove both keys
         // then, from a thread of its own (no work in a signal handler).
         // SIGTERM is blocked here, before any other thread exists, so every
@@ -1345,12 +1396,12 @@ mod shell {
         if unsafe { notify_post(note.as_ptr()) } != 0 {
             eprintln!("could not post {SERVING_NOTE}");
         }
-        eprintln!("network helper: serving uid {owner} on {SOCKET}, allowlist {allow:?}");
+        eprintln!("network helper: serving uid {owner} on {SOCKET}, allowlist {allow:?}, exit nodes {}", if allow_exit { "allowed" } else { "not allowed" });
         let allow: &'static [Prefix] = Box::leak(allow.into_boxed_slice());
         for conn in listener.incoming() {
             match conn {
                 Ok(s) => {
-                    std::thread::spawn(move || session(s, owner, allow));
+                    std::thread::spawn(move || session(s, owner, allow, allow_exit));
                 }
                 Err(e) => eprintln!("accept: {e}"),
             }
@@ -1398,6 +1449,7 @@ mod shell {
         conn: u64,
         fd: Option<OwnedFd>,
         allow: &'static [Prefix],
+        allow_exit: bool,
     }
 
     impl Drop for Session {
@@ -1637,7 +1689,7 @@ mod shell {
         Ok(())
     }
 
-    fn session(mut s: UnixStream, owner: u32, allow: &'static [Prefix]) {
+    fn session(mut s: UnixStream, owner: u32, allow: &'static [Prefix], allow_exit: bool) {
         let uid = peer_uid(&s);
         if !peer_allowed(uid, owner) {
             eprintln!("refused a connection from uid {uid:?}");
@@ -1650,7 +1702,7 @@ mod shell {
             return;
         };
         let _ = s.set_read_timeout(Some(OPEN_WITHIN));
-        let mut st = Session { conn: ownership().connect(), fd: None, allow };
+        let mut st = Session { conn: ownership().connect(), fd: None, allow, allow_exit };
         while let Some(line) = read_line(&mut s) {
             let reply = match line.clone().and_then(|l| handle(&mut st, &l)) {
                 Ok(Some((fd, name))) => {
@@ -1718,6 +1770,12 @@ mod shell {
             // A utun whose connection ended is removed before a new one is
             // considered: its addresses are not "another interface".
             remove_retired()?;
+            // With none live, every recorded pin is stale (a helper and daemon
+            // that both died): left, it would send signaling or a relay to an
+            // old gateway after a network change.
+            if ownership().live().is_none() {
+                clear_recorded_pins();
+            }
         }
         let (addrs, subnets) = crate::l3::gate::interface_addrs();
         let routes = match req {
@@ -1760,6 +1818,7 @@ mod shell {
             own_pins: &own_pins,
             own_if: own_if.as_deref(),
             allow: st.allow,
+            allow_exit: st.allow_exit,
             resolver_domains: &resolver_domains,
             upstream,
         };
@@ -2134,6 +2193,7 @@ ff00::/8                                ::1                                     
             own_pins: &[],
             own_if: Some("utun4"),
             allow: &[],
+            allow_exit: true,
             resolver_domains: &[],
             upstream: [crate::l3::dns::Upstream::Unknown; 2],
         }
@@ -2819,6 +2879,14 @@ ff00::/8                                ::1                                     
             let req = parse(refused).unwrap();
             assert!(validate(&req, true, &h).is_err(), "{refused}");
         }
+        let closed = Host { allow_exit: false, ..host(&own, &addrs, &subnets) };
+        for refused in ["exit on 4", "exit on 46", "exit pin 162.35.114.254/32"] {
+            let err = validate(&parse(refused).unwrap(), true, &closed).unwrap_err();
+            assert!(err.contains("not allowed") && err.contains("tunlion up --install"), "{refused}: {err}");
+        }
+        for still in ["exit off", "exit check", "exit unpin 162.35.114.254/32"] {
+            assert_eq!(validate(&parse(still).unwrap(), true, &closed), Ok(()), "{still}: taking down is always allowed");
+        }
         for bad in ["exit on", "exit on 5", "exit pin 1.2.3.4/24", "exit pin 1.2.3.4", "exit", "exit off now", "exit via 1.2.3.4/32 192.168.0.1"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
@@ -2910,5 +2978,37 @@ ff00::/8                                ::1                                     
         assert!(validate(&req, true, &foreign).is_err(), "someone else's 172.16/12");
         let mine = Host { routes: &routes, own_pins: &pinned, ..base };
         assert_eq!(validate(&req, true, &mine), Ok(()));
+    }
+
+    /// A `route get` that answered something other than the default route
+    /// (a split half) gives no gateway to pin to.
+    #[test]
+    fn only_the_default_route_answers_for_the_gateway() {
+        let half = "   route to: default\ndestination: 0.0.0.0\n       mask: 128.0.0.0\n  interface: utun6\n";
+        assert_eq!(parse_route_get(half), None);
+    }
+
+    /// A lease ending removes its split exit halves whatever else fails, and
+    /// a half that will not go takes its utun with it, so no Mac is left
+    /// with all traffic sent to an interface no one reads.
+    #[test]
+    fn a_stuck_exit_half_destroys_its_utun() {
+        let mut lease = owned_lease("utun4");
+        lease.routes.extend([p("0.0.0.0/1"), p("128.0.0.0/1")]);
+        let mut host = MockHost {
+            ifaces: [("utun4".to_string(), vec![a(ME6), a(ME4)])].into(),
+            routes: vec![(p("0.0.0.0/1"), "utun4".into()), (p("128.0.0.0/1"), "utun4".into())],
+            fail_remove_route: Some("route: writing to routing socket: busy".into()),
+            ..MockHost::default()
+        };
+        assert!(cleanup_lease(&mut host, &lease, None).is_err());
+        assert!(host.ops.iter().any(|o| o == "destroy utun4"), "{:?}", host.ops);
+        assert!(host.ops.first().is_some_and(|o| o.ends_with("0.0.0.0/1")), "the halves go first: {:?}", host.ops);
+        // A live lease on the same utun name is never touched.
+        let mut live = MockHost { routes: vec![(p("0.0.0.0/1"), "utun4".into())], ..MockHost::default() };
+        let _ = cleanup_lease(&mut live, &lease, Some(&Lease { conn: 9, ..lease.clone() }));
+        assert!(!live.ops.iter().any(|o| o.contains("0.0.0.0/1") || o.starts_with("destroy")), "{:?}", live.ops);
+        assert!(split_routes_present(&live.routes));
+        assert!(!split_routes_present(&parse_routes(NETSTAT).unwrap()));
     }
 }
