@@ -120,7 +120,7 @@ pub fn section_of(f: &SectionFacts) -> Option<Section> {
         // No identity here: whatever the peer holds, nobody here to call it
         // "other people".
         Section::Paired
-    }
+    })
 }
 
 /// What a device's detail rows say. Pure data.

@@ -1424,11 +1424,14 @@ mod sibling_mesh_standing {
         let _ = std::fs::remove_dir_all(&j.root);
     }
 
+    /// Removal forgets: the Remove itself dropped the sibling's record, so
+    /// the sweep finds nothing left, and the store keeps the key out.
     #[test]
     fn a_removed_sibling_stays_revoked_after_its_record_is_swept() {
         let j = joined("removed-swept");
         remove_sibling(&j);
-        assert_eq!(j.store.devices_sweep_lapsed(now_secs()), 1);
+        assert!(!j.store.devices_records().iter().any(|r| crate::recv::store::record_label(r) == Some("sib")), "the Remove forgot the record");
+        assert_eq!(j.store.devices_sweep_lapsed(now_secs()), 0, "nothing left to sweep");
         assert!(names(&j.store).is_empty(), "a removed sibling must not stay listed");
         assert!(j.store.device_cert_revoked(&j.sib, now_secs()), "the store, not the record, keeps it out");
         assert!(!j.store.sibling_admissible(&j.sib, now_secs()));
