@@ -116,6 +116,9 @@ release build failed and nothing was published under it.
   device acts at once and offers Undo.
 - Make a join key says before the click what this device will ask (the
   owner's phone, then Touch ID), and a key that is not made says why.
+- A device link opened while the window is already open shows that device
+  in the open window, however the link started the app; before, a second
+  start could not hand its link over.
 - Every change on the Rules and Groups pages, and End now, reaches the
   person at the window: it asks for owner proof there (your phone, then
   Touch ID, Windows Hello or the OS password), and on a device that holds an
@@ -150,6 +153,9 @@ release build failed and nothing was published under it.
   join. Before, a code join from a phone with no recorded name joined as a
   key-derived name such as `device-557a`; such a phone now proposes its
   device name instead.
+- Sheets (the exit node picker and the rest) reach the bottom of the screen
+  instead of stopping above the navigation bar with the page showing under
+  it.
 - The phone no longer tries to read the kernel's route and neighbour tables
   every 5 s (Android denies them; each try only logged a denial).
 - The VPN offers and routes only an exit node whose default routes the
@@ -292,6 +298,11 @@ release build failed and nothing was published under it.
   with a key and four lines of remedies. Rules, history, requests and the
   desktop's ask card name devices the same way, and requests stay filed
   under the asking device's address.
+- Temporary access made with `--expires` (`tunlion add --allow shell
+  --expires 30m`) ends at the time asked, counted from when the code is
+  made. Before, the 10-minute claim window was added, so a 30m code read
+  "for 40 min more" in the browser. The browser's card states the time
+  from the signed end.
 - `tunlion ssh` dials on its own only when the daemon holds no link to the
   device (or no daemon runs); a refusal or the daemon's own answer is
   reported instead of being tried around.
