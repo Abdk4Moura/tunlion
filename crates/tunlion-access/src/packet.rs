@@ -303,6 +303,69 @@ fn icmp(l4: &[u8], outer: bool, v6: bool) -> Result<Body, Malformed> {
     Ok(Body::Error { embedded })
 }
 
+/// The answer a closed port gives a SYN (RFC 9293 3.10.7.1): RST|ACK, SEQ 0,
+/// ACK = the SYN's sequence plus its length, from the address and port it was
+/// sent to, with the IP and TCP checksums. `None` for anything that is not a
+/// well-formed plain SYN (no ACK, no RST) whose TCP header follows the IP
+/// header. Pure.
+pub fn reset_for_syn(pkt: &[u8]) -> Option<Vec<u8>> {
+    let p = parse(pkt).ok()?;
+    let Body::Ports { proto: TCP, sport, dport } = p.body else { return None };
+    let (l4, ip_payload) = match pkt[0] >> 4 {
+        4 => {
+            let ihl = usize::from(pkt[0] & 0x0f) * 4;
+            (ihl, usize::from(be16(pkt, 2)).checked_sub(ihl)?)
+        }
+        6 if pkt[6] == TCP => (40, usize::from(be16(pkt, 4))),
+        _ => return None,
+    };
+    let t = pkt.get(l4..l4 + 20)?;
+    let flags = t[13];
+    if flags & 0x02 == 0 || flags & 0x14 != 0 {
+        return None;
+    }
+    let data = ip_payload.checked_sub(usize::from(t[12] >> 4) * 4)?;
+    let seq = u32::from_be_bytes([t[4], t[5], t[6], t[7]]);
+    let mut r = vec![0u8; 20];
+    r[0..2].copy_from_slice(&dport.to_be_bytes());
+    r[2..4].copy_from_slice(&sport.to_be_bytes());
+    r[8..12].copy_from_slice(&seq.wrapping_add(data as u32).wrapping_add(1).to_be_bytes());
+    r[12] = 5 << 4;
+    r[13] = 0x14; // RST, ACK
+    let sum = tcp_checksum(p.dst, p.src, &r);
+    r[16..18].copy_from_slice(&sum.to_be_bytes());
+    Some(build::ip(p.dst, p.src, TCP, &r))
+}
+
+/// The TCP checksum of `seg` (its checksum field zero) from `src` to `dst`.
+fn tcp_checksum(src: IpAddr, dst: IpAddr, seg: &[u8]) -> u16 {
+    let mut pseudo: Vec<u8> = Vec::with_capacity(40 + seg.len());
+    match (src, dst) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => {
+            pseudo.extend_from_slice(&s.octets());
+            pseudo.extend_from_slice(&d.octets());
+            pseudo.extend_from_slice(&[0, TCP]);
+            pseudo.extend_from_slice(&(seg.len() as u16).to_be_bytes());
+        }
+        (s, d) => {
+            let (IpAddr::V6(s), IpAddr::V6(d)) = (s, d) else { return 0 };
+            pseudo.extend_from_slice(&s.octets());
+            pseudo.extend_from_slice(&d.octets());
+            pseudo.extend_from_slice(&(seg.len() as u32).to_be_bytes());
+            pseudo.extend_from_slice(&[0, 0, 0, TCP]);
+        }
+    }
+    pseudo.extend_from_slice(seg);
+    let mut sum: u32 = 0;
+    for c in pseudo.chunks(2) {
+        sum += u32::from(u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]));
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
 /// Builders for tests and demos: well-formed packets with correct lengths and
 /// IPv4 header checksums.
 pub mod build {
@@ -391,6 +454,37 @@ pub mod build {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_syn_gets_the_reset_a_closed_port_sends_and_nothing_else_does() {
+        let a = |s: &str| -> IpAddr { s.parse().unwrap() };
+        for (peer, me) in [("198.18.0.7", "198.18.0.2"), ("fdf1:1af7:c30d::7", "fdf1:1af7:c30d::2")] {
+            let mut syn = build::tcp(a(peer), 40000, a(me), 22);
+            let l4 = if a(peer).is_ipv4() { 20 } else { 40 };
+            syn[l4 + 4..l4 + 8].copy_from_slice(&1000u32.to_be_bytes());
+            let rst = reset_for_syn(&syn).expect("a SYN is answered");
+            let p = parse(&rst).expect("well formed");
+            assert_eq!((p.src, p.dst), (a(me), a(peer)), "from the port it was sent to");
+            assert_eq!(p.body, Body::Ports { proto: TCP, sport: 22, dport: 40000 });
+            let t = &rst[l4..];
+            assert_eq!(t[13], 0x14, "RST|ACK");
+            assert_eq!(u32::from_be_bytes([t[8], t[9], t[10], t[11]]), 1001, "acks the SYN");
+            assert_eq!(u32::from_be_bytes([t[4], t[5], t[6], t[7]]), 0, "SEQ 0");
+            // the checksum verifies: recomputed over the segment with it in place
+            let mut zeroed = t.to_vec();
+            zeroed[16] = 0;
+            zeroed[17] = 0;
+            assert_eq!(tcp_checksum(a(me), a(peer), &zeroed).to_be_bytes(), [t[16], t[17]]);
+            // not a SYN: no answer (an ACK, a RST, a SYN-ACK, UDP)
+            for flags in [0x10u8, 0x04, 0x12, 0x14] {
+                let mut other = syn.clone();
+                other[l4 + 13] = flags;
+                assert!(reset_for_syn(&other).is_none(), "flags {flags:#x}");
+            }
+            assert!(reset_for_syn(&build::udp(a(peer), 1, a(me), 22, b"x")).is_none());
+        }
+    }
+
     use super::build::*;
     use super::*;
 
