@@ -2298,6 +2298,10 @@ pub fn account_exists(name: &str) -> bool {
     {
         passwd_ids(name).is_some()
     }
+    // Windows: LookupAccountNameW also resolves groups, well-known names and
+    // the computer or domain name, and may wait on a domain controller. Each
+    // of those answers ends in a refusal (Windows never switches accounts),
+    // so it fails closed.
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER};

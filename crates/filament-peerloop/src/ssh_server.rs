@@ -80,6 +80,12 @@ pub const LOGIN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 /// its overlay addresses together). VS Code holds two or three.
 pub const CONNECTIONS_PER_KEY: usize = 8;
 
+/// How long a connection whose use was withdrawn (revoked, locked down, its
+/// account changed) keeps its session after the refusal is sent, so the
+/// DISCONNECT can reach the client; then the session is dropped, whatever the
+/// client does, and every channel's process tree has already been ended.
+pub const DISCONNECT_FLUSH: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Channels one connection may open: a shell, commands, sftp and forwards.
 pub const CHANNELS_PER_CONNECTION: usize = 10;
 
@@ -284,37 +290,48 @@ pub async fn serve(tunnel: Arc<dyn MeshTunnel>, served: Arc<Served>) -> Result<(
             .accept()
             .await
             .map_err(|e| format!("the overlay's served stack ended ({e})"))?;
-        let peer = tunnel.device_at(unmapped(src)).map(|(key, name)| Peer { key, name });
+        // A source no peer device holds can never log in: closed at accept.
+        let Some(peer) = tunnel.device_at(unmapped(src)).map(|(key, name)| Peer { key, name }) else {
+            continue;
+        };
         // A peer holds at most CONNECTIONS_PER_KEY connections; one more is
         // closed before any protocol runs.
-        let slot = match &peer {
-            Some(p) => match Slot::take(&slots, p.key) {
-                Some(s) => Some(s),
-                None => {
-                    served.log.say(&format!("ssh: {} holds {CONNECTIONS_PER_KEY} connections already; closed one more", p.name));
-                    continue;
-                }
-            },
-            None => None,
+        let Some(slot) = Slot::take(&slots, peer.key) else {
+            served.log.say(&format!("ssh: {} holds {CONNECTIONS_PER_KEY} connections already; closed one more", peer.name));
+            continue;
         };
-        let handler = Connection::new(served.clone(), peer);
+        let handler = Connection::new(served.clone(), Some(peer));
         let authed = handler.authed.clone();
+        let ended = handler.ended.clone();
         let config = config.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            // The banner, the key exchange and the login, within LOGIN_GRACE.
+            let mut use_ended = ended.subscribe();
+            // The session is this task's to drive, so it can be dropped.
             let deadline = tokio::time::Instant::now() + LOGIN_GRACE;
-            let Ok(Ok(session)) = tokio::time::timeout_at(deadline, russh::server::run_stream(config, stream, handler)).await else {
-                return;
-            };
-            let handle = session.handle();
-            tokio::select! {
-                _ = authed.notified() => {}
-                _ = tokio::time::sleep_until(deadline) => {
-                    let _ = handle.disconnect(Disconnect::ByApplication, "tunlion: no login in time".into(), String::new()).await;
+            if let Ok(Ok((_, session))) = tokio::time::timeout_at(deadline, russh::server::start_stream(config, stream, handler)).await {
+                tokio::pin!(session);
+                // Banner, key exchange and login within LOGIN_GRACE, whatever
+                // the client sends meanwhile; at the deadline the session is
+                // dropped and the connection closes.
+                let logged_in = tokio::select! {
+                    _ = &mut session => false,
+                    _ = authed.notified() => true,
+                    _ = tokio::time::sleep_until(deadline) => false,
+                };
+                if logged_in {
+                    tokio::select! {
+                        _ = &mut session => {}
+                        // Withdrawn: the refusal was sent; it gets
+                        // DISCONNECT_FLUSH to leave, then the session goes.
+                        _ = withdrawn(&mut use_ended) => {
+                            let _ = tokio::time::timeout(DISCONNECT_FLUSH, &mut session).await;
+                        }
+                    }
                 }
             }
-            let _ = session.await;
+            // Every channel task of this connection ends its work now.
+            ended.send_replace(true);
         });
     }
 }
@@ -368,6 +385,9 @@ struct Connection {
     account: Arc<std::sync::OnceLock<String>>,
     /// The login name mapped to the default account has been said.
     mapped_said: Arc<AtomicBool>,
+    /// True once this connection's use is withdrawn or its session ended:
+    /// every channel task ends its process tree or forward on it.
+    ended: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 impl Drop for Connection {
@@ -394,6 +414,7 @@ struct Who {
     remote_forward: Arc<AtomicBool>,
     account: Arc<std::sync::OnceLock<String>>,
     mapped_said: Arc<AtomicBool>,
+    ended: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 impl Who {
@@ -446,7 +467,12 @@ impl Who {
         let (me, owned) = (self.clone(), r.clone());
         crate::sim_rt::run_blocking(move || {
             let ssh = me.served.ssh.clone();
-            let (account, named) = crate::shell::admit::ssh_account_asked(&me.served.host.daemon_account(), &me.user, |u| ssh.account_exists_blocking(u), &lend());
+            // Whether an account exists is asked only of a caller the gate
+            // let through: a refusal before it must not tell anyone which
+            // accounts this machine has.
+            let past_gate = matches!(owned.code, Code::Account | Code::UserDropUnavailable);
+            let exists = |u: &str| past_gate && ssh.account_exists_blocking(u);
+            let (account, named) = crate::shell::admit::ssh_account_asked(&me.served.host.daemon_account(), &me.user, exists, &lend());
             me.served.ssh.refusal_sentence(&owned, &me.peer.key, &me.peer.name, &account, named)
         })
         .await
@@ -479,6 +505,7 @@ impl Connection {
             authed: Arc::new(tokio::sync::Notify::new()),
             account: Arc::new(std::sync::OnceLock::new()),
             mapped_said: Arc::new(AtomicBool::new(false)),
+            ended: Arc::new(tokio::sync::watch::channel(false).0),
         }
     }
 
@@ -490,6 +517,7 @@ impl Connection {
             remote_forward: self.remote_forward.clone(),
             account: self.account.clone(),
             mapped_said: self.mapped_said.clone(),
+            ended: self.ended.clone(),
         })
     }
 
@@ -678,11 +706,17 @@ async fn watch(who: Who, handle: russh::server::Handle) {
             Err(r) if r.code != Code::Busy => {
                 who.log_refused("session", &r);
                 let _ = handle.disconnect(Disconnect::ByApplication, who.sentence(&r).await, String::new()).await;
+                who.ended.send_replace(true);
                 return;
             }
             _ => {}
         }
     }
+}
+
+/// Resolves once the connection's use is withdrawn or its session ended.
+async fn withdrawn(ended: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = ended.wait_for(|e| *e).await;
 }
 
 /// A channel's end, with a sentence on stderr: written, the exit status, EOF
@@ -706,8 +740,13 @@ async fn session_channel(channel: Channel<Msg>, who: Who) {
     let mut pty: Option<(String, u16, u16)> = None;
     let mut early: Vec<u8> = Vec::new();
     let mut early_eof = false;
+    let mut ended = who.ended.subscribe();
     let start = loop {
-        match rx.wait().await {
+        let msg = tokio::select! {
+            m = rx.wait() => m,
+            _ = withdrawn(&mut ended) => return,
+        };
+        match msg {
             Some(ChannelMsg::RequestPty { term, col_width, row_height, .. }) => {
                 pty = Some((term, clamp_size(col_width), clamp_size(row_height)));
             }
@@ -864,9 +903,17 @@ async fn run_exec(
     }
     let out = pump(child.take_stdout(), tx.make_writer());
     let err = pump(child.take_stderr(), tx.make_writer_ext(Some(1)));
+    let mut ended = who.ended.subscribe();
     let status = loop {
         tokio::select! {
             exit = child.wait() => break exit.ok().and_then(|e| e.wire_code()),
+            // Withdrawn: the whole tree ends now, whatever the client does.
+            _ = withdrawn(&mut ended) => {
+                out.abort();
+                err.abort();
+                crate::shell::exec_server::stop_session_tree(child.as_mut(), TreeSignal::Kill, false, "its ssh use was withdrawn", who.served.log.as_ref()).await;
+                return;
+            }
             msg = rx.wait() => match msg {
                 Some(ChannelMsg::Data { data }) => {
                     if let Some(w) = stdin.as_mut() {
@@ -896,9 +943,11 @@ async fn run_exec(
             },
         }
     };
-    // Everything the command wrote, then its status.
-    let _ = out.await;
-    let _ = err.await;
+    // Everything the command wrote, then its status (unless withdrawn).
+    tokio::select! {
+        _ = async { let _ = out.await; let _ = err.await; } => {}
+        _ = withdrawn(&mut ended) => return,
+    }
     finish(&tx, status.map(|c| c as u32).unwrap_or(255)).await;
 }
 
@@ -968,11 +1017,18 @@ async fn run_terminal(
     if !early.is_empty() {
         let _ = in_tx.send(early);
     }
+    let mut ended = who.ended.subscribe();
     loop {
         tokio::select! {
+            _ = withdrawn(&mut ended) => break,
             chunk = out_rx.recv() => match chunk {
                 Some(b) => {
-                    if tx.data_bytes(b).await.is_err() {
+                    // A client that stopped reading must not hold this loop.
+                    let sent = tokio::select! {
+                        r = tx.data_bytes(b) => r.is_ok(),
+                        _ = withdrawn(&mut ended) => false,
+                    };
+                    if !sent {
                         break;
                     }
                 }
@@ -1036,7 +1092,11 @@ async fn forward_local(channel: Channel<Msg>, reply: ChannelOpenHandle, who: Who
     };
     reply.accept().await;
     let mut ch = channel.into_stream();
-    let _ = tokio::io::copy_bidirectional(&mut ch, &mut tcp).await;
+    let mut ended = who.ended.subscribe();
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut ch, &mut tcp) => {}
+        _ = withdrawn(&mut ended) => {}
+    }
 }
 
 /// The loopback addresses a forward to `host:port` may dial, or `None` when
@@ -1815,6 +1875,102 @@ mod e2e {
             }
         }
         assert!(ok, "a slot comes back");
+    }
+
+    /// A session whose use is withdrawn ends its commands even when the
+    /// client never closes its side (a stopped client keeps the socket
+    /// open): the process tree ends, then the session is dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_withdrawn_session_ends_its_commands_even_if_the_client_never_closes() {
+        let r = rig(true).await;
+        let mut c = r.ssh();
+        c.args(["127.0.0.1", "echo $$; exec sleep 60"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut child = c.spawn().unwrap();
+        let mut out = tokio::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        tokio::time::timeout(BOUND, tokio::io::AsyncBufReadExt::read_line(&mut out, &mut line)).await.unwrap().unwrap();
+        let remote: i32 = line.trim().parse().expect("the command's pid");
+        let client = child.id().unwrap() as i32;
+        unsafe { libc::kill(client, libc::SIGSTOP) };
+        r.mesh.owner(tunlion_objects::Object::Revoke { grant: r.grant.unwrap() });
+        let gone = async {
+            while unsafe { libc::kill(remote, 0) } == 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        // The recheck (300 ms here), DISCONNECT_FLUSH and the kill: seconds,
+        // not whenever the client's keepalives finally lapse.
+        let ended = tokio::time::timeout(DISCONNECT_FLUSH + Duration::from_secs(8), gone).await;
+        // This test's own processes, whatever the outcome.
+        unsafe {
+            libc::kill(remote, libc::SIGKILL);
+            libc::kill(client, libc::SIGKILL);
+        }
+        assert!(ended.is_ok(), "the revoked session's command still runs while its client holds the socket");
+    }
+
+    /// LOGIN_GRACE bounds the key exchange too: a client that sends its
+    /// identification and then only keeps the connection busy (an ignored
+    /// message now and then) is closed at the deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_client_that_never_finishes_the_key_exchange_is_closed_at_the_grace() {
+        let r = rig(true).await;
+        let started = tokio::time::Instant::now();
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", r.port)).await.unwrap();
+        let (mut rd, mut wr) = tcp.into_split();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            if wr.write_all(b"SSH-2.0-probe\r\n").await.is_err() {
+                return;
+            }
+            // A cleartext SSH_MSG_IGNORE: length 12, padding 6, [2, empty string].
+            let ignore = [0u8, 0, 0, 12, 6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            loop {
+                if wr.write_all(&ignore).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        let mut sink = Vec::new();
+        let closed = tokio::time::timeout(LOGIN_GRACE + Duration::from_secs(10), rd.read_to_end(&mut sink)).await;
+        assert!(closed.is_ok(), "still open after the grace");
+        assert!(started.elapsed() >= LOGIN_GRACE - Duration::from_secs(1));
+    }
+
+    /// A connection from an overlay address no peer device holds is closed
+    /// at accept: it could never log in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_source_no_device_holds_is_closed_at_accept() {
+        let r = rig(true).await;
+        let (_, c_id) = keypair();
+        let c_addr = c_id.addr();
+        let c = L3::start(&format!("{c_addr}/128"), 1280, Some(c_id), L3Mode::Userspace).await.unwrap();
+        let (cb, bc) = crate::l3::test_link::TestLink::pair();
+        let b_addr = r._b.my_addr().unwrap();
+        c.add_peer("pid-b", "bee", IpAddr::V6(b_addr), None, None, cb).await;
+        // The link is known, its device is not.
+        r._b.add_peer("pid-c", "cat", IpAddr::V6(c_addr), None, None, bc).await;
+        let up = filament_proto::link_liveness::Liveness::Up { rtt_ms: 1 };
+        c.note_link_verdicts(vec![("pid-b".into(), up)]);
+        r._b.note_link_verdicts(vec![("pid-c".into(), up)]);
+        let mut s = tokio::time::timeout(BOUND, c.dial(b_addr, SSH_PORT)).await.unwrap().expect("the stack accepts");
+        let mut got = Vec::new();
+        tokio::time::timeout(BOUND, s.read_to_end(&mut got)).await.expect("closed").ok();
+        assert!(got.is_empty(), "no protocol ran: {:?}", String::from_utf8_lossy(&got));
+    }
+
+    /// A peer the gate refuses learns nothing about which accounts exist:
+    /// its refusal names the default account whatever name it sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_peer_cannot_tell_which_accounts_exist() {
+        let r = rig(false).await;
+        for user in ["root", "no-such-account-here"] {
+            let mut c = r.ssh();
+            c.args([format!("{user}@127.0.0.1").as_str(), "true"]);
+            let (_, _, err) = r.run(c, b"").await;
+            assert!(err.contains(&format!("refused ant as {} (named false)", me_account())), "{user}: {err}");
+        }
     }
 
     /// A connection that never logs in is closed by LOGIN_GRACE.
