@@ -645,6 +645,8 @@ fn render_asks(ui: &AppWindow, s: &State) {
                     title: format!("{} can use {} for: {what}", e.name, crate::lower_first(&s.here)).into(),
                     sub: format!("{}{}", wm::until_word(e.ends, s.now), if wm::ending_soon(e.ends, s.now) { " · ending soon" } else { "" }).into(),
                     done: s.ending_done.get(&k).cloned().unwrap_or_default().into(),
+                    // Before grants are read the button waits, disabled.
+                    extend: s.grants.as_deref().is_none_or(|all| !common::grants::extend_args(&ending_grants(all, e), &e.name).is_empty()),
                 }
             })
             .collect(),
@@ -2783,12 +2785,11 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 let s = c.st.borrow();
                 let Some(e) = s.report.as_ref().and_then(|r| r.ending_soon.get(k as usize)).cloned() else { return };
                 let Some(all) = s.grants.as_ref() else { return };
-                let caps: Vec<String> = e.cap.clone().map(|c| vec![c]).unwrap_or_else(|| e.caps.clone());
                 // Its grants by its key (`requests --json` names it); the
                 // command takes the name the window addresses it by.
                 let dev_key = e.key.clone().unwrap_or_default();
                 let addr = s.devices.iter().find(|d| !dev_key.is_empty() && d.key.eq_ignore_ascii_case(&dev_key)).map_or_else(|| e.name.clone(), |d| d.name.clone());
-                let grants: Vec<&common::grants::Grant> = caps.iter().filter_map(|cap| common::grants::for_cap(all, &dev_key, cap)).collect();
+                let grants = ending_grants(all, &e);
                 let new_end = grants.iter().filter_map(|g| g.access.as_ref()?.extends_to).min();
                 (format!("{}/{}", e.name, e.cap.clone().unwrap_or_default()), e.name, common::grants::extend_args(&grants, &addr), new_end)
             };
@@ -3030,6 +3031,15 @@ fn pick_folder(cmds: &[(String, Vec<String>)]) -> Option<String> {
         }
     }
     None
+}
+
+/// The grants behind an Ending soon row: its device's own grants here (by
+/// the key `requests --json` names it by) for the capability that ends, or
+/// for every one when all its access ends together.
+fn ending_grants<'a>(all: &'a [common::grants::Grant], e: &tunlion_desktop_common::api_types::EndingSoon) -> Vec<&'a common::grants::Grant> {
+    let key = e.key.as_deref().unwrap_or_default();
+    let caps: Vec<&str> = e.cap.as_deref().map(|c| vec![c]).unwrap_or_else(|| e.caps.iter().map(String::as_str).collect());
+    caps.into_iter().filter_map(|cap| common::grants::for_cap(all, key, cap)).collect()
 }
 
 /// The Undo countdown: one tick a second while it shows, then it goes.
