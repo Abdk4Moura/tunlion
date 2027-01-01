@@ -1728,7 +1728,6 @@ mod tests {
             assert!(l.contains("const ") || l.contains("read_link_table("), "ungated read: {}", l.trim());
         }
     }
-    }
 
     #[test]
     fn the_proc_net_tables_parse_on_link_routes_and_complete_neighbors() {
