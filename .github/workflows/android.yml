@@ -1,6 +1,6 @@
 # Android: the reduced Android CLI, the shared core library the app loads, its
 # Kotlin bindings, the native app, and the emulator acceptance runs for each
-# (docs/android-app-spec.md). Not a required check, so a trigger path filter is
+# (android/README.md). Not a required check, so a trigger path filter is
 # fine: a browser-only change never starts this workflow, and on pull requests
 # a CLI-only change does not either (see the pull_request paths).
 #

@@ -32,4 +32,4 @@ These remain proposals. Their design documents state scope and status; they must
 - Same-owner fleet auto-mesh and sibling-send reliability (#291, 2026-09-01)
 - Deterministic-core CI ratchet (#288, 2026-08-25)
 
-For present implementation status, use [`docs/status/CURRENT.md`](docs/status/CURRENT.md). For release history, use [`CHANGELOG.md`](CHANGELOG.md).
+For release history, use [`CHANGELOG.md`](CHANGELOG.md).

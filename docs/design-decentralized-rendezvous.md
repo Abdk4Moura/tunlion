@@ -1,6 +1,6 @@
 # Decentralized rendezvous: any node can be a meeting point
 
-> Status: design. Formalizes one line from `docs/design-mesh-network.md`
+> Status: design. Formalizes one line from the earlier mesh-network analysis
 > ("make the signaling server self-hostable; let a stable peer double as the
 > rendezvous"). The claim: **any tunlion node can be a rendezvous; the global
 > server is demoted to a cold-start default**, not a dependency. This is a UX /
@@ -13,7 +13,7 @@
 
 - **Blind signaling.** Socket.IO exchange of SDP / ICE candidates so two peers
   can holepunch. It never sees content and never decides who may talk to whom
-  (`docs/design-mesh-network.md:186`, "signaling never decides who may talk to
+  ("signaling never decides who may talk to
   whom").
 - **Presence / discovery.** Per-channel "who is here" for a channel id that is
   itself `sha256("filament-pair:" + secret)` (`cli/src/main.rs:1765`,
@@ -55,7 +55,7 @@ Three of the four hard parts already exist:
 - **The always-on box already exists.** `tunlion up --install` (systemd) is the
   standing public-address daemon a rendezvous needs.
 - **The `--server` swap point already exists** (above), and rendezvous vs relay
-  are deliberately distinct commands (`docs/design-mesh-network.md:207`, "keep
+  are deliberately distinct commands ("keep
   rendezvous and relay distinct in the protocol").
 
 The **two genuinely-new pieces are both UX / plumbing, not crypto:**
@@ -128,8 +128,7 @@ So the design is deliberately two-tier:
   list-divergence corner.
 
 This decentralizes the ~90% of connects that already share context, without
-reintroducing the central coordinator the project rejects
-(`docs/design-mesh-network.md:142`).
+reintroducing the central coordinator the project rejects.
 
 ## Open / to build
 
@@ -149,6 +148,4 @@ Global, Sybil-resistant stranger discovery (open DHT rendezvous). That is the
 unsolved frontier; the hosted floor covers the no-shared-context case until it
 is solved elsewhere.
 
-See also: `docs/design-mesh-network.md` (why tunlion stays pairwise; the
-signaling-is-not-the-coordinator section this note builds on),
-`docs/design-edge-signaling.md` (per-channel sharding and cache-and-dial).
+See also: `docs/design-edge-signaling.md` (per-channel sharding and cache-and-dial).

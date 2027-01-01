@@ -209,7 +209,7 @@ server behave as a star around whichever device did the pairing.
 
 ## What changes, and what does not
 
-`design-mesh-network.md` guardrail 1 read "pairwise authorization is absolute: A
+The earlier pairwise design's guardrail 1 read "pairwise authorization is absolute: A
 talks securely to B only if A made an explicit A-to-B trust decision." That
 guardrail is narrowed to **cross-user** authorization. Within a single owner
 key, the owner's signature on a `DeviceCert` IS the explicit trust decision. It
@@ -454,9 +454,8 @@ See `proofs/README.md`. The implementation carries the same property one level
 down: an unverified fleet link is refused an L3 route AND its `l3-announce` is
 not cached for replay, so presence alone never buys reachability either.
 
-See also: `docs/design-mesh-network.md` (the decision this amends),
-`/root/filament-l3-plan.md` (steps 1 to 3), `docs/design-scoped-mesh.md`
-(projecting capabilities onto the L3 dataplane).
+See also: `docs/design-l3-over-relay.md` (the overlay on by default, and over
+the relay).
 
 ## Fleet peers are indexed, not addressable
 

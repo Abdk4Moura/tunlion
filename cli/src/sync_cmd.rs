@@ -161,7 +161,7 @@ pub(crate) struct SyncOpts {
     pub json_lines: bool,
 }
 
-/// Exit codes per docs/agent-output-audit.md: 3 unknown device, 4 denied,
+/// Exit codes: 3 unknown device, 4 denied,
 /// 6 unreachable, 8 partial, 1 anything else (the taxonomy in exit_codes.rs;
 /// 5 belongs to `reach --until-direct`, so unreachable and partial moved).
 struct Fail(i32, &'static str, String);

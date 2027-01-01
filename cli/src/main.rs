@@ -1245,7 +1245,7 @@ fn command_arg(value: &str) -> String {
 
 
 // ----------------------------------------------------------- consent queue --
-// Pending-request queue for live-approval consent (docs/design-identity-access-ux.md §2).
+// Pending-request queue for live-approval consent.
 // Requests arrive via the daemon from peers requesting shell/mount/transfer.
 // The daemon holds them until the owner explicitly approves or denies via CLI.
 // Deny-by-default: a pending request carries NO access.

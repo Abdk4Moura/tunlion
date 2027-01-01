@@ -760,10 +760,9 @@ them). What a client must honour on the link and on the network:
 
 ## Relationship frames
 
-Wire-visible pieces of the relationship model designed in
-`docs/design-relationship-ux.md`. Only what crosses a link or a signaling
-socket is here; the state model, the verbs and their prompts are not wire and
-live in that document.
+Wire-visible pieces of the relationship model. Only what crosses a link or a
+signaling socket is here; the state model, the verbs and their prompts are not
+wire.
 
 ### One-shot verb codes (`serve <verb>` / `<verb> <code>`)
 

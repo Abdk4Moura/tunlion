@@ -161,7 +161,7 @@ network `lan` stays off unless the user turns it on (cafe Wi-Fi is not home).
 Prefer the system mDNS (DNS Client service, `DnsServiceRegister` /
 `DnsServiceBrowse`) and add raw multicast beside it.
 
-**Android app** (wraps the binary, `docs/android-app-spec.md`). Android 17
+**Android app** (wraps the binary, `android/README.md`). Android 17
 enforces local network protection for apps targeting SDK 37: raw mDNS/SSDP
 sockets and `NsdManager` need the `ACCESS_LOCAL_NETWORK` runtime permission,
 except through the system NSD picker (`FLAG_SHOW_PICKER`), which needs none

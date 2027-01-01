@@ -2,8 +2,7 @@
 
 > Status: design (2026-07-26). Formalizes the existing control socket (`ctl.rs`)
 > into the stable interface that PRODUCTS build on. Stress-tested adversarially.
-> Not yet built. See [`docs/status/CURRENT.md`](status/CURRENT.md) for the current
-> core/product boundary this serves.
+> Not yet built.
 
 ## Why
 
@@ -93,8 +92,7 @@ product is connected the daemon must not hang: the critical-lane timeout DENIES
 in-band (`tunlion requests`, plus a line in `tunlion devices`) alongside any
 configured notify hook. The other mode, **deliberate grant (pull)**, needs none of
 this: the owner issues `grant` ahead of time and the inbound `open` authorizes with
-no prompt at all. See `docs/design-identity-access-ux.md`, "the one recurring
-pattern", for the split. Rule of thumb: `consent: prompt` is only meaningful with a
+no prompt at all. Rule of thumb: `consent: prompt` is only meaningful with a
 display product connected; without one, design the flow around deliberate,
 time-bounded grants.
 
@@ -140,7 +138,7 @@ Surface sketch:
 3. Registration (service discovery + consent routing) and wire `open` to grants:
    outbound-request / remote-authorize, inbound grant-check + consent-route.
 4. The grant ops (`grant`/`revoke`/`check`) as first-class API, tied to the
-   capability model (`docs/design-identity-access-ux.md`).
+   access model (`docs/design-access.md`).
 5. The Python SDK; port the lend-gpu MVP from CLI-shell-out to the SDK as the first
    real consumer and the proof the boundary works.
 

@@ -30,8 +30,7 @@ produced bugs in one copy and not the other:
   describing "the peer", stored as a single value, on a channel that carries
   every sibling. The daemon's copy had it right. The sender's did not.
 - The close-reason hole was found and FIXED for `mount`, and survived in `pty`,
-  because nobody walked the other copy. The contemporary record is preserved in
-  [`archived work-state record`](archive/handoffs/WORK-STATE-2026-09-03.md).
+  because nobody walked the other copy.
 - The peer event loop is hand-written EIGHT times. The eight `Ev::ChannelReady`
   arms live across six files, not in one: `enrollment.rs` (two, lines 368 and
   650), `membership.rs` (two, 174 and 409), `recv_cmd.rs` (4690), `pair_cmd.rs`

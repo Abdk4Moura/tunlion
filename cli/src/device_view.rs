@@ -140,7 +140,7 @@ pub(crate) fn seen_ago(last_seen: u64, now: u64) -> String {
 /// same condition. Nothing renews. `DeviceCert::certify` is reached only from
 /// init, recover, enrollment/join and pairing cert storage: no timer, no
 /// opportunistic-on-connect path, no verb. The wording came from
-/// docs/design-pairing-ux.md rule 2, "auto-renewed by a primary while the device
+/// an earlier pairing design (its rule 2), "auto-renewed by a primary while the device
 /// is in good standing", which was designed and never built, so the string was
 /// describing a security model the product does not have. Meanwhile the gate
 /// fails the cert at exactly the moment the screen said it would renew.

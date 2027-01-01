@@ -758,7 +758,7 @@ pub(crate) async fn send_cmd(
                 // feature should not be the default: without the opt-in,
                 // `send --to <sibling>` keeps the clear "not yet a send target"
                 // message rather than an error that reads like a security alarm.
-                // Set TUNLION_FLEET_SEND=1 to work on it. The former implementation audit is archived in docs/archive/handoffs/WORK-STATE-2026-09-03.md.
+                // Set TUNLION_FLEET_SEND=1 to work on it.
                 if std::env::var("TUNLION_FLEET_SEND").as_deref() != Ok("1") {
                     return None;
                 }

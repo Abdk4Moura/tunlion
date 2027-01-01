@@ -1700,7 +1700,7 @@ fn the_countdown_does_not_promise_a_renewal() {
     // There is no renewal. `DeviceCert::certify` is reached only from init,
     // recover, enrollment/join and pairing cert storage: no timer, no
     // opportunistic-on-connect path, no verb. The copy was written to
-    // docs/design-pairing-ux.md rule 2, which was never built, so the string
+    // an earlier pairing design (its rule 2), which was never built, so the string
     // was the last surviving trace of a security model the product does not
     // have, reassuring users about the mechanism that model promised would
     // protect them.

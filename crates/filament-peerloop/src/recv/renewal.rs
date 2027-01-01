@@ -1,6 +1,6 @@
 //! Certificate renewal: the mechanism that makes expiry a real bound.
 //!
-//! WHY THIS EXISTS. `docs/design-pairing-ux.md` rule 2 is the security model:
+//! WHY THIS EXISTS. The pairing design's rule 2 is the security model:
 //! there is no global revocation, so expiry is the only bound, fleet certs are
 //! short, and removing a device is "stop renewing". Renewal IS
 //! revocation-without-propagation: a pull model that works offline and needs

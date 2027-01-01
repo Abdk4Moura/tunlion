@@ -1,7 +1,7 @@
 //! The PTY the shell server spawns into. Everywhere but Android this is
 //! portable-pty. Android goes without: the crate pulls in `serial`/`termios`,
-//! which do not build there, and a phone never serves shells
-//! (docs/android-app-spec.md). The Android stand-in has the same surface and
+//! which do not build there, and a phone never serves shells.
+//! The Android stand-in has the same surface and
 //! refuses at `openpty`, so the caller's existing failure path sends the reason.
 
 #[cfg(not(target_os = "android"))]

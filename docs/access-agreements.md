@@ -4,14 +4,10 @@ Implementation entry points: `filament_peerloop::access` and
 `filament_peerloop::send::ceremony`. This is a bounded library slice, not a claim
 that all CLI invitations, platform endpoints, or background operation are ready.
 
-**Validated library checkpoint:** exact-tree remote core08 at `8f8d66e5` passed
-Linux `serve_folder` / per-request mount admission and raw transport control-limit
-tests plus reduced/default/Core checks. The Windows folder-serving and
-owned-download slice is exact `e121b2ff`; it passed Windows `mount_proto`,
-`access` and `download_output` suites plus Linux host checks. Neither checkpoint
-proves FUSE/WinFsp mount activation, and only the folder/End side is claimed for
-Windows. The validated boundary and exact jobs are in
-[access-agreement-validation.md](access-agreement-validation.md).
+Validated on Linux (folder serving, per-request mount admission, transport
+control limits) and on Windows (folder serving and owned downloads). Neither
+run proves FUSE/WinFsp mount activation, and only the folder/End side is
+claimed for Windows.
 
 ## One engine, existing transport
 
@@ -176,8 +172,8 @@ engine. Its host composition is
 `ShellRuntime::new(CliExecProcess, log).with_pty(CliPty)`; `CliPty` uses the
 existing platform PTY implementation and never enters standing shell admission.
 The host basket, recipient terminal flow and folder browse/read/download actions,
-plus the real remote PTY, resize, End, removal and expiry checks, are recorded in
-[access-agreement-validation.md](access-agreement-validation.md). That adapter is
+plus the real remote PTY, resize, End, removal and expiry checks, were validated
+on real hosts. That adapter is
 foreground-only: no daemon/background handoff is claimed, and Windows shell/PTY
 support is not claimed. Windows folder protocol serving and caller-destination
 download come from the validated `e121b2ff` slice.

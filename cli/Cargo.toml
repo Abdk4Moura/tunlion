@@ -237,7 +237,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 # The PTY crate pulls in `serial`/`termios`, which do not build for Android. A
-# phone never serves shells (docs/android-app-spec.md), so Android goes without.
+# phone never serves shells, so Android goes without.
 [target.'cfg(not(target_os = "android"))'.dependencies]
 portable-pty = "0.8"
 

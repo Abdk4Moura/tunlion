@@ -13,7 +13,7 @@
 //! move-the-static-with-all-its-accessors rule they must move together — so the
 //! whole group stays in the CLI.
 //!
-//! Design: docs/design-ephemeral-auth-keys.md
+//! Design: docs/design-access.md section 9 (join keys, ephemeral enrolment)
 
 pub use filament_cap::ephemeral::*;
 
