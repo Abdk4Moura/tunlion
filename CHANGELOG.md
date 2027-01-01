@@ -308,6 +308,8 @@ release build failed and nothing was published under it.
   reported instead of being tried around.
 - Shell requests for another account are checked the same way on every
   platform.
+- Each IPv4 overlay address is used for one device. `status` and `doctor`
+  say when a device's IPv4 overlay address is kept by another device.
 - A history report shorter than the chain a device already holds for a peer
   is no longer called tampering; only a contradiction in the chain itself
   is. A real cut still shows as a fork as soon as the device writes again.
