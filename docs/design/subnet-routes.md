@@ -46,14 +46,24 @@ not known here, and lists its networks. None of it changes what installs.
 
 **The grant admits the pair, whoever joined how.** A device that joined
 with a group join key is a member with no overlay route to the owner's
-devices (F54), except where the owner's route grant pairs it with one: the
+devices (F54), except where the owner's route grant pairs it with one BY
+NAME (the device, or a group it is in; `everyone`, `@default` and patterns
+name nobody) at the rank its route installs at (`net::min_route_rank`): the
 router and the device that routes through it admit each other's announce,
 both ways (`access_gate::overlay_admission`, over `Engine::route_relates`),
 so a server joined into `servers` with a join key can be an exit node or a
 subnet router once it is granted. Every other member still gets no route.
-A revoke withdraws the routes at once (the route decision above) and admits
-no later announce; a peer already attached stays so until its link ends,
-and what it sends this device is still asked per packet.
+Admission is judged again both ways (`l3_rejudge`): a revoke or an end
+withdraws the routes and detaches the peer from the overlay at once.
+
+**An exit is the internet, not the router's LAN.** At the router an exit
+grant (`0.0.0.0/0`, `::/0`) does not carry the private ranges
+(`tunlion_access::net::private_prefixes`: RFC 1918, ULA, link-local) or the
+router's own networks (`Engine::verb_matches`); a network behind the router
+is reached only through a subnet grant that names it. The client keeps the
+same private list off its exit routes (`exit_route::carve_outs` reads
+`net::PRIVATE_V4`), but the router decides, because the client's carve-out
+is only its own choice.
 
 **Without owner proof, the device asks.** On a device that cannot give
 owner proof (no owner key held there, no phone to ask), `tunlion grant

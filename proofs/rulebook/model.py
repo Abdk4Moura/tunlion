@@ -73,6 +73,10 @@ class Dev:
 class State:
     devs: tuple                      # ((label, Dev), ...) sorted by label
     grants: frozenset = frozenset()  # (a, b): a may open a shell on b
+    # (a, b): the owner granted a a route through b, naming both (a device or
+    # its group) at the rank the route installs at. No rule makes one yet (no
+    # driver grants a route); `overlay_route` reads it.
+    route_grants: frozenset = frozenset()
     partition: frozenset = frozenset()  # labels cut off from the rest
     set_up: bool = False
     # What each device's store has learned, (viewer, fact): a fact is a
@@ -378,6 +382,17 @@ def linked(s: State, a, b) -> bool:
     return a != b and online_member(s, a) and online_member(s, b) and not separated(s, a, b)
 
 
+def overlay_route(s: State, a, b) -> bool:
+    """Whether a and b admit each other to the overlay (an L3 route): both the
+    owner's own (neither joined with a group key), or an owner route grant
+    names the pair (F54: a group-key member is a member, nothing more, until
+    a grant gives it some). Both ways: the router carries its user's packets
+    and their answers. Pure."""
+    if GROUP not in (joined_as(s, a), joined_as(s, b)):
+        return True
+    return (a, b) in s.route_grants or (b, a) in s.route_grants
+
+
 def joined_as(s: State, d) -> str:
     """How d joined: its history, or for a removed device the one it was
     removed from (a group member that has not heard of its removal is still
@@ -593,7 +608,7 @@ def expect(s: State) -> dict:
             # neither has heard of (made across a partition) leaves them linked.
             reach = (a in viewers and b in viewers and not separated(s, a, b)
                      and counts(s, a, b) and counts(s, b, a)
-                     and GROUP not in (joined_as(s, a), joined_as(s, b)))
+                     and overlay_route(s, a, b))
             l3[k] = reach
             # A name is not reach: a member's signed name keeps resolving
             # while a partition cuts the link, because the responder serves

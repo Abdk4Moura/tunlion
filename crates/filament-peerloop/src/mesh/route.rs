@@ -101,10 +101,12 @@ pub fn decide_route(cidr: &str, facts: &RouteFacts<'_>) -> Result<Prefix, RouteR
     if facts.rank == 0 {
         return Err(RouteRefusal::NotGranted);
     }
+    // The one rank rule (`net::min_route_rank`), which the overlay admission
+    // a route grant gives reads too: only an exit asks more than any owner rank.
+    if facts.rank < tunlion_access::net::min_route_rank(&p) {
+        return Err(RouteRefusal::ExitBelowRank2 { rank: facts.rank });
+    }
     if p.is_exit() {
-        if facts.rank < tunlion_access::net::EXIT_MIN_RANK {
-            return Err(RouteRefusal::ExitBelowRank2 { rank: facts.rank });
-        }
         return Ok(p);
     }
     if let Some(net) = tunlion_access::net::special_prefixes().iter().find(|r| overlaps(&p, r)) {

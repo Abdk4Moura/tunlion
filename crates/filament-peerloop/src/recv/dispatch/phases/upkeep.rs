@@ -1371,22 +1371,37 @@ impl RecvLoop<'_> {
         }
     }
 
-    /// An announce seen from a device that was no member then is judged again
-    /// when the store admits its sender now: one of the owner's devices, or
-    /// paired with this one by an owner route grant (a device that just
-    /// joined announces once, as the link comes up, before its membership or
-    /// the grant reaches this device). One judgement per announce: the
-    /// state decides, nothing is retried. Lock-free reads only.
+    /// The overlay admission judged again, both ways ([`l3_admission_judgement`]).
+    /// An announce seen from a device that was no member then is taken when
+    /// the store admits its sender now: one of the owner's devices, or paired
+    /// with this one by an owner route grant (a device that just joined
+    /// announces once, as the link comes up, before its membership or the
+    /// grant reaches this device). A verified peer the store no longer admits
+    /// (its route grant revoked or ended) is detached through the forget path
+    /// (`remove_by_pid`), its announce kept so a later grant admits it again.
+    /// The state decides, nothing is retried. Lock-free reads only.
     #[cfg(feature = "mesh")]
     async fn l3_rejudge(&mut self) {
         let access = &self.reads.access_cache;
+        let (conn, rv) = (&self.conn, self.ports.identity.fleet_rv());
         let judged = l3_admission_judgement(
             &self.mesh.l3_seen,
             &self.mesh.l3_verified,
             &self.mesh.l3_rejudged,
             |k| access.overlay_admission_now(k),
-            |_| false,
+            |pid| crate::recv::fleet::pair_link(conn, pid, rv.as_deref()),
         );
+        for pid in judged.detach {
+            self.mesh.l3_verified.remove(&pid);
+            self.mesh.l3_rejudged.remove(&pid);
+            if let Some(l3) = self.mesh.l3.as_ref() {
+                l3.remove_by_pid(&pid).await;
+                if let Some(ann) = self.mesh.l3_seen.get(&pid) {
+                    l3.reopen_seq(&ann.pubkey, ann.seq).await;
+                }
+            }
+            self.log.debug(&format!("  overlay route for {pid} withdrawn: this device no longer admits it"));
+        }
         for (pid, ann) in judged.admit {
             self.mesh.l3_rejudged.insert(pid.clone(), ann.seq);
             let _ = self.on_l3_announce(pid, ann.to_json(), None).await;
@@ -1688,13 +1703,15 @@ pub(super) fn l3_admission_judgement(
     paired: impl Fn(&str) -> bool,
 ) -> L3Judgement {
     use crate::access_gate::OverlayAdmission::Route;
-    let _ = &paired;
     let admit = seen
         .iter()
         .filter(|(pid, ann)| !verified.contains_key(*pid) && rejudged.get(*pid) != Some(&ann.seq) && admission(&ann.pubkey) == Route)
         .map(|(p, a)| (p.clone(), a.clone()))
         .collect();
-    L3Judgement { admit, detach: Vec::new() }
+    let mut detach: Vec<String> =
+        verified.iter().filter(|(pid, key)| admission(key) != Route && !paired(pid)).map(|(p, _)| p.clone()).collect();
+    detach.sort();
+    L3Judgement { admit, detach }
 }
 
 #[cfg(all(test, feature = "mesh"))]

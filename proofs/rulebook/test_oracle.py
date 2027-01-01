@@ -719,3 +719,23 @@ class NoticeTakenOnlyAgainstHeldCredentials(unittest.TestCase):
         s = self.run_(("setup", {"d": "b"}), ("code_join", {"d": "c"}), ("owner_add", {"d": "c"}),
                       ("offline", {"d": "b"}), ("remove", {"d": "b"}), ("online", {"d": "b"}))
         self.assertTrue(m.knows_own_removal(s, "b"))
+
+
+class OverlayRoute(unittest.TestCase):
+    """F54 with its exception: a group-key member has no overlay route to the
+    owner's devices until an owner route grant names the pair, and then both
+    ends have one (the router carries its user's answers)."""
+
+    def test_a_route_grant_gives_a_group_member_and_its_user_an_overlay_route(self):
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "a"}), ("group_join", {"d": "b"}), ("group_join", {"d": "c"})]:
+            s = m.apply(s, name, args)
+        self.assertFalse(m.overlay_route(s, "a", "b"), "a group member, no grant")
+        g = m.replace(s, route_grants=frozenset({("a", "b")}))
+        self.assertTrue(m.overlay_route(g, "a", "b"), "the user to its router")
+        self.assertTrue(m.overlay_route(g, "b", "a"), "the router to its user")
+        self.assertFalse(m.overlay_route(g, "a", "c"), "a member the grant does not name")
+        self.assertFalse(m.overlay_route(g, "b", "c"), "two group members the grant does not pair")
+        self.assertFalse(m.expect(s)["l3"]["a>b"], "the rule book's L3 reach: none before the grant")
+        self.assertTrue(m.expect(g)["l3"]["a>b"], "and the pair the grant names after it")
+        self.assertFalse(m.expect(g)["l3"]["a>c"])

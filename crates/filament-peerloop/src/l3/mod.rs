@@ -2103,6 +2103,12 @@ impl MeshTunnel for L3 {
     async fn seq_is_fresh(&self, pubkey: &[u8; 32], seq: u64) -> bool {
         L3::seq_is_fresh(self, pubkey, seq).await
     }
+    async fn reopen_seq(&self, pubkey: &[u8; 32], seq: u64) {
+        let mut seen = self.seen_seq.lock().await;
+        if seen.get(pubkey) == Some(&seq) {
+            seen.insert(*pubkey, seq.saturating_sub(1));
+        }
+    }
     async fn attach_peer(
         &self,
         pid: &str,

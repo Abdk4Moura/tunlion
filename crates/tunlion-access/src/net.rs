@@ -17,6 +17,32 @@ pub struct Prefix {
 /// installs the route read it here.
 pub const EXIT_MIN_RANK: u8 = 2;
 
+/// The least owner-credential rank a route grant through `p` must be signed
+/// at for the receiver to install it: [`EXIT_MIN_RANK`] for an exit, any
+/// owner rank (1) otherwise. THE rank rule: the route decision, and the
+/// overlay admission a route grant gives (`Engine::route_relates`), read it.
+pub fn min_route_rank(p: &Prefix) -> u8 {
+    if p.is_exit() {
+        EXIT_MIN_RANK
+    } else {
+        1
+    }
+}
+
+/// The private IPv4 ranges an exit route never carries, on every platform:
+/// the client keeps them off its exit routes (`exit_route::carve_outs`) and
+/// the router refuses them under an exit grant (`Engine::verb_matches`). An
+/// exit node is for reaching the internet; a network behind the router is
+/// reached only through a subnet grant that names it.
+pub const PRIVATE_V4: [&str; 3] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
+
+/// What an exit grant never carries to, both families: [`PRIVATE_V4`], IPv6
+/// unique-local (`fc00::/7`) and link-local (both families). THE list; the
+/// router adds its own subnets.
+pub fn private_prefixes() -> [Prefix; 6] {
+    [p(PRIVATE_V4[0]), p(PRIVATE_V4[1]), p(PRIVATE_V4[2]), p("fc00::/7"), p("169.254.0.0/16"), p("fe80::/10")]
+}
+
 /// Whether a prefix of length `len` is an exit: the whole of one address
 /// family (`0.0.0.0/0`, `::/0`), every destination routed away. THE exit
 /// rule; [`Prefix::is_exit`] and every crate that holds a prefix in another

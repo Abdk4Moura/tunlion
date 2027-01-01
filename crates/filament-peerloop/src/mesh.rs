@@ -379,6 +379,11 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn accept_seq(&self, pubkey: &[u8; 32], seq: u64) -> bool;
     /// Whether `seq` from `pubkey` would be accepted, without recording it.
     async fn seq_is_fresh(&self, pubkey: &[u8; 32], seq: u64) -> bool;
+    /// Let `seq` from `pubkey` be accepted once more when it is the last one
+    /// accepted: a peer detached because this device stopped admitting it
+    /// (`l3_rejudge`) is attached again from its latest announce when it is
+    /// admitted again. Never an older sequence, so no address rollback.
+    async fn reopen_seq(&self, _pubkey: &[u8; 32], _seq: u64) {}
     /// Attach a verified link of a peer to the overlay (its datagram pump and
     /// gate entry), without routing to it.
     async fn attach_peer(

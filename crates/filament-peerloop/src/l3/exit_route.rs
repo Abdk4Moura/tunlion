@@ -321,11 +321,12 @@ pub fn policy_pass(host: &mut impl PolicyHost, dev: &str, want: Option<&ExitRout
     pass
 }
 
-/// The private IPv4 ranges an exit route never captures, on every platform.
-/// An exit node is for reaching the internet; silently capturing the LAN breaks
-/// printers and NAS boxes. A granted subnet route inside one is longer and
-/// still wins.
-pub const PRIVATE_V4: [&str; 3] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
+/// The private IPv4 ranges an exit route never captures, on every platform:
+/// the one list in `tunlion_access::net`, which the router's exit check reads
+/// too. An exit node is for reaching the internet; silently capturing the LAN
+/// breaks printers and NAS boxes. A granted subnet route inside one is longer
+/// and still wins.
+pub use tunlion_access::net::PRIVATE_V4;
 
 /// How this build captures traffic for an exit node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

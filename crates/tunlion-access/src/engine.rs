@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use crate::net::{special_prefixes, Prefix};
+use crate::net::{min_route_rank, private_prefixes, special_prefixes, Prefix};
 use crate::objects::*;
 use crate::selector::{Facts, Membership, Selector, TagRecord, UntagRecord};
 
@@ -1185,11 +1185,24 @@ impl<'a> Engine<'a> {
         ifs.is_some_and(|i| i.subnets.iter().any(|n| n.broadcast() == Some(addr)))
     }
 
+    /// What an exit grant on the router `t` does not carry: the private
+    /// ranges (`net::private_prefixes`: RFC 1918, ULA, link-local) and the
+    /// networks `t` is on. An exit is for the internet; the router's own LAN
+    /// is reached only through a grant that names it (a subnet route), as the
+    /// client's own carve-out (`PRIVATE_V4`) already keeps it. Decided here,
+    /// at the router, because the client's carve-out is only its own choice.
+    fn exit_excludes(&self, t: &str, a: IpAddr) -> bool {
+        private_prefixes().iter().any(|p| p.contains(a))
+            || self.world.interfaces.get(t).is_some_and(|i| i.subnets.iter().any(|n| n.contains(a)))
+    }
+
     fn verb_matches(&self, gverb: &GrantVerb, ask: &Ask, t: &str) -> bool {
         match (gverb, ask) {
             (GrantVerb::Use(g), Ask::Use(v)) => g == v,
             (GrantVerb::Connect, Ask::Connect(_)) => true,
-            (GrantVerb::Route(p), Ask::Route(a)) => !self.unroutable(t, *a) && p.contains(*a),
+            (GrantVerb::Route(p), Ask::Route(a)) => {
+                !self.unroutable(t, *a) && p.contains(*a) && !(p.is_exit() && self.exit_excludes(t, *a))
+            }
             _ => false,
         }
     }
@@ -1635,16 +1648,9 @@ impl<'a> Engine<'a> {
         if a == b {
             return false;
         }
-        let names_from = |g: &Grantee, d: &str| matches!(g, Grantee::Device(_) | Grantee::Group(_)) && self.grantee_matches(g, d);
-        let names_to = |t: &Target, d: &str| match t {
-            Target::Device(x) | Target::Service(x, _) => x == d,
-            Target::Group(_) => self.to_matches(t, d, None),
-            _ => false,
-        };
         self.objs.iter().any(|o| match o {
             Object::Grant(g) => [(a, b), (b, a)].into_iter().any(|(s, t)| {
-                names_from(&g.from, s)
-                    && names_to(&g.target, t)
+                self.names_by_name(g, s, t)
                     && self.signer_may(&g.signer, t)
                     && !self.is_revoked(g)
                     && self.grant_end(g, t, s) > self.now
@@ -1652,6 +1658,20 @@ impl<'a> Engine<'a> {
             }),
             _ => false,
         })
+    }
+
+    /// Does `g` name `s` as its grantee and `t` as its target BY NAME: a
+    /// device, or a group the device is in? `everyone`, `@default` and
+    /// patterns name nobody. The one reading [`Engine::grant_relates`] and
+    /// [`Engine::route_relates`] share.
+    fn names_by_name(&self, g: &Grant, s: &str, t: &str) -> bool {
+        let from = matches!(g.from, Grantee::Device(_) | Grantee::Group(_)) && self.grantee_matches(&g.from, s);
+        let to = match &g.target {
+            Target::Device(x) | Target::Service(x, _) => x == t,
+            Target::Group(_) => self.to_matches(&g.target, t, None),
+            _ => false,
+        };
+        from && to
     }
 
     /// How long `t` and `s` stay as they are to each other: both members of
@@ -1694,22 +1714,32 @@ impl<'a> Engine<'a> {
         (rank > 0).then_some((*p, rank))
     }
 
+    /// THE live owner route grants on the router `t` from `s`, each with its
+    /// grant, prefix and signer's live rank ([`Engine::live_route_grant`]),
+    /// under the one precondition: both devices in good standing and sharing
+    /// a mesh (outsiders route nothing). [`Engine::route_prefix_rank`] and
+    /// [`Engine::route_relates`] read it and nothing else.
+    fn live_route_grants_between<'b>(&'b self, t: &'b str, s: &'b str) -> impl Iterator<Item = (&'b Grant, Prefix, u8)> + 'b {
+        let ok = self.device_ok(t) && self.device_ok(s) && self.shares_mesh(t, s).is_some();
+        self.objs.iter().filter(move |_| ok).filter_map(move |o| {
+            let (p, rank) = self.live_route_grant(o, t, Some(s))?;
+            let Object::Grant(g) = o else { return None };
+            Some((g, p, rank))
+        })
+    }
+
     /// The highest rank of the OWNER credentials that sign a live route grant
     /// on `t` from `s` containing the whole of `prefix`; 0 when there is none
     /// or the two share no mesh (outsiders route nothing). Asked by `s`
     /// before it installs a route `t` advertised; the rank lets the receiver
-    /// ask more of an exit route. `prefix.addr` must be its network address.
-    /// Not lockdown: only `t` knows its own lockdown, and its filter refuses
-    /// every routed packet while it lasts (`decide` on `Ask::Route`).
+    /// ask more of an exit route (`net::min_route_rank`). `prefix.addr` must
+    /// be its network address. Not lockdown: only `t` knows its own lockdown,
+    /// and its filter refuses every routed packet while it lasts (`decide` on
+    /// `Ask::Route`).
     pub fn route_prefix_rank(&self, t: &str, s: &str, prefix: Prefix) -> u8 {
-        if !self.device_ok(t) || !self.device_ok(s) || self.shares_mesh(t, s).is_none() {
-            return 0;
-        }
-        self.objs
-            .iter()
-            .filter_map(|o| self.live_route_grant(o, t, Some(s)))
-            .filter(|(p, _)| p.len <= prefix.len && p.contains(prefix.addr))
-            .map(|(_, rank)| rank)
+        self.live_route_grants_between(t, s)
+            .filter(|(_, p, _)| p.len <= prefix.len && p.contains(prefix.addr))
+            .map(|(_, _, rank)| rank)
             .max()
             .unwrap_or(0)
     }
@@ -1732,18 +1762,18 @@ impl<'a> Engine<'a> {
         out
     }
 
-    /// Does a live owner-signed route grant name one of `a`, `b` the router
-    /// and the other a device that may route through it (any prefix), by the
-    /// one rule [`Engine::route_prefix_rank`] counts? The owner's word that
-    /// the two carry each other's packets: the overlay admits the pair
-    /// whatever admitted each to the mesh (a key-joined router included).
+    /// Does a live owner-signed route grant pair `a` and `b`, either one the
+    /// router: a grant from [`Engine::live_route_grants_between`] that names
+    /// both BY NAME ([`Engine::names_by_name`]: `everyone`, `@default` and
+    /// patterns relate nobody) and is signed at the rank its prefix needs to
+    /// install (`net::min_route_rank`). The owner's word that the two carry
+    /// each other's packets: the overlay admits the pair whatever admitted
+    /// each to the mesh (a key-joined router included).
     pub fn route_relates(&self, a: &str, b: &str) -> bool {
         a != b
-            && self.device_ok(a)
-            && self.device_ok(b)
-            && self.shares_mesh(a, b).is_some()
-            && self.objs.iter().any(|o| {
-                self.live_route_grant(o, a, Some(b)).is_some() || self.live_route_grant(o, b, Some(a)).is_some()
+            && [(a, b), (b, a)].into_iter().any(|(t, s)| {
+                self.live_route_grants_between(t, s)
+                    .any(|(g, p, rank)| rank >= min_route_rank(&p) && self.names_by_name(g, s, t))
             })
     }
 
