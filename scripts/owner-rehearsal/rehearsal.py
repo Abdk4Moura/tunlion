@@ -385,6 +385,21 @@ class Desktop:
     def wait_has(self, rx, timeout, what):
         return self.run.wait_for(what, lambda: self.has(rx), timeout, every=0.7)
 
+    def wait_row(self, name_rx, timeout, what):
+        """A device's row in the sidebar. Your own offline devices sit in the
+        "Show N offline" fold (devices-view-spec 3.2; window.rs side_items),
+        so a person opens the fold to find one; this does the same."""
+        rx = rf"\[page tab[^\]]*\] {name_rx}"
+
+        def seen():
+            t = self.tree()
+            if re.search(rx, t, re.M):
+                return True
+            if re.search(r"\[push button[^\]]*\] Show \d+ offline", t):
+                self.click(r"Show \d+ offline.*", "push button")
+            return False
+        return self.run.wait_for(what, seen, timeout, every=0.7)
+
     def click(self, name_rx, role=None):
         args = ["a11y-find", self.wpid, name_rx] + ([role] if role else [])
         r = self.bus(*args)
@@ -730,7 +745,7 @@ def step_pair_phone(run):
     if row.get("tier") != "FLEET":
         raise StepFailed(f"the desktop lists the phone as {row.get('tier')} (membership {row.get('membership')}), "
                          f"not as one of its own devices (FLEET); desktop said: '{desk_said}'")
-    d.wait_has(rf"\[page tab[^\]]*\] {re.escape(PHONE_NAME)}", 60, "the desktop window never listed the phone")
+    d.wait_row(re.escape(PHONE_NAME), 60, "the desktop window never listed the phone")
     d.shot("phone-listed")
 
     # The phone lists the desktop among its own devices, and holds its certificate.
@@ -746,11 +761,19 @@ def step_pair_phone(run):
                          f"{[x for x in tx if x.isupper()]})")
     files = phone.run_as("find", "files/tunlion/state", "-type", "f").stdout
     (run.out / "logs" / "phone-state-files.txt").write_text(files)
-    cert = phone.run_as("sh", "-c", "grep -l -r deviceCert files/tunlion/state 2>/dev/null").stdout.strip()
-    if not cert:
-        raise StepFailed("the phone joined but stored no device certificate (no deviceCert under its state)")
+    # The core's local certificate record: {"cert": {...}} at identity/device-cert.json
+    # (filament-peerloop LOCAL_DEVICE_CERT_FILE, read by identity_flow.rs). adb joins a
+    # shell command's words with spaces, so no `sh -c '...'` here.
+    cert = "files/tunlion/state/identity/device-cert.json"
+    raw = phone.run_as("cat", cert).stdout
+    try:
+        held = isinstance(json.loads(raw).get("cert"), dict)
+    except (ValueError, AttributeError):
+        held = False
+    if not held:
+        raise StepFailed(f"the phone joined but holds no device certificate ({cert}: {raw.strip()[:120] or 'absent'})")
     return f"phone joined as {PHONE_NAME}; desktop lists it as own (page and devices --json); phone lists " \
-           f"{DESK_NAME}; certificate in {cert.splitlines()[0]}"
+           f"{DESK_NAME}; certificate in {cert}"
 
 
 # =========================================================================
@@ -948,6 +971,7 @@ def step_rename(run):
     global PHONE_NAME_NOW
     d, desk, cli2, phone = run.desktop, run.desk, run.cli2, run.phone
     new = "rehearsal-phone-2"
+    d.wait_row(re.escape(PHONE_NAME), 30, "the desktop window no longer lists the phone")
     d.click(rf"{re.escape(PHONE_NAME)}.*", "page tab")
     d.click(rf"More for {re.escape(PHONE_NAME)}")
     d.click("Rename…")
@@ -956,7 +980,7 @@ def step_rename(run):
     run.sh(["xdotool", "key", "ctrl+a"], env=run.xenv)
     d.type(new)
     d.click("Rename", "push button")
-    d.wait_has(rf"\[page tab[^\]]*\] {re.escape(new)}", 60, "the desktop's sidebar never showed the new name")
+    d.wait_row(re.escape(new), 60, "the desktop's sidebar never showed the new name")
     d.shot("renamed")
     run.wait_for("the desktop's `devices --json` never showed the new name", lambda: desk.row(new), 60, every=2)
     PHONE_NAME_NOW = new
@@ -1001,6 +1025,7 @@ def step_remove(run):
     Linux device and the phone itself (removal forgets)."""
     d, desk, cli2, phone = run.desktop, run.desk, run.cli2, run.phone
     name = PHONE_NAME_NOW
+    d.wait_row(re.escape(name), 30, f"the desktop window no longer lists {name}")
     d.click(rf"{re.escape(name)}.*", "page tab")
     d.click(rf"Remove {re.escape(name)} from your mesh for good")
     time.sleep(1)
