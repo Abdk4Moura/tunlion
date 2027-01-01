@@ -384,7 +384,7 @@ data class CoreDevice(
 ) : java.io.Serializable {
 }
 
-enum class CoreRelationship { PAIRED, FLEET, TEMPORARY, UNKNOWN }
+enum class CoreRelationship { PAIRED, FLEET, TEMPORARY, UNKNOWN, REMOVED }
 enum class CoreAccessState { AVAILABLE, PENDING, BLOCKED, UNSUPPORTED, UNKNOWN }
 enum class CoreActionKind { SEND, RECEIVE_INBOX, TERMINAL, FOLDER }
 /** One direction-named core action fact, preserved for rendering. */

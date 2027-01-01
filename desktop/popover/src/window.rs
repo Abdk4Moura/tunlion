@@ -479,7 +479,7 @@ fn side_items(s: &State) -> Vec<SideItem> {
             out.extend(sb.temp.iter().map(row));
         }
     }
-    for (t, rows) in [("People", &sb.people), ("Paired", &sb.paired), ("Needs review", &sb.review)] {
+    for (t, rows) in [("People", &sb.people), ("Paired", &sb.paired), ("Needs review", &sb.review), ("Removed", &sb.removed)] {
         if !rows.is_empty() {
             out.push(head(t));
             out.extend(rows.iter().map(row));
@@ -742,7 +742,12 @@ fn render_this(ui: &AppWindow, s: &State) {
 
 fn render_device(ui: &AppWindow, s: &State) {
     let Some(d) = s.device(&s.sel).cloned() else { return };
-    let person = !wm::is_mine(&d);
+    let removed = wm::is_removed(&d);
+    let person = !wm::is_mine(&d) && !removed;
+    // Forget, where the CLI offers it (`canForget`), and what it does.
+    ui.set_device_can_forget(d.can_forget);
+    ui.set_forget_line(wm::forget_confirm_line(&d.shown()).into());
+    ui.set_device_removed_line(if removed { wm::removed_line(&d.shown()) } else { String::new() }.into());
     let off = d.online != Some(true);
     let view = s.view.as_ref().filter(|(n, _)| *n == d.name).map(|(_, v)| v);
     let theirs = view.and_then(|v| wm::their_caps(v, &s.me));
@@ -764,7 +769,9 @@ fn render_device(ui: &AppWindow, s: &State) {
     ui.set_cut_busy(s.proof.as_ref().is_some_and(|p| matches!(&p.what, ProofFor::Cut { name, .. } if name == &d.name)));
     let their_device = s.preview_str(&format!("/people/{}", d.name));
     ui.set_device_sub(
-        if person {
+        if removed {
+            "removed from your mesh".to_string()
+        } else if person {
             [their_device.clone().unwrap_or_default(), "connected with a code".to_string()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ")
         } else {
             ["your device".to_string(), groups.clone()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ")
@@ -1427,6 +1434,7 @@ impl Ctx {
         ui.set_menu_open(false);
         ui.set_details_open(false);
         ui.set_lock_confirm(false);
+        ui.set_forget_confirm(false);
         ui.set_grant_step(0);
         ui.set_grant_done("".into());
         ui.set_send(0);
@@ -1971,6 +1979,25 @@ fn cut_device(c: &Ctx, action: &'static str, name: String) {
     }
     let argv = bridge::cut::argv(action, &name);
     start_proof(c, ProofFor::Cut { action, argv, name }, false);
+}
+
+/// Forget a device on this device: the CLI's own `devices forget`, once the
+/// window's one-line confirmation was answered, and only where the CLI
+/// offers it (`canForget`). The read after it drops the row.
+fn forget_device(c: &Ctx, name: String) {
+    let Some(shown) = c.st.borrow().device(&name).filter(|d| d.can_forget).map(|d| d.shown()) else { return };
+    if let Some(ui) = c.ui.upgrade() {
+        ui.set_forget_confirm(false);
+    }
+    c.say(3, "Working…");
+    c.run(wm::forget_argv(&name), move |c, r| match r {
+        Some((0, _)) => {
+            c.select("this");
+            c.say(1, format!("{shown} is forgotten on this device."));
+        }
+        Some((_, said)) => c.say(2, format!("{shown} is still here: {}", wm::said_line(&said))),
+        None => c.say(2, format!("Couldn't confirm that {shown} was forgotten; check tunlion devices.")),
+    });
 }
 
 /// The asking row: the ask the running action itself announced, in the
@@ -2599,6 +2626,10 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     {
         let c = c.clone();
         ui.on_remove_device(move |name| cut_device(&c, "remove", name.to_string()));
+    }
+    {
+        let c = c.clone();
+        ui.on_forget_device(move |name| forget_device(&c, name.to_string()));
     }
     {
         let c = c.clone();

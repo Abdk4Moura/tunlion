@@ -1686,6 +1686,16 @@ impl Standing {
         matches!(self, Standing::Removed | Standing::Frozen)
     }
 
+    /// Listed apart from every relationship: a removed device is no longer
+    /// the owner's, and it never became a person's or a paired device either,
+    /// whatever record of it is left here. Every device list (the CLI's
+    /// `devices` and its `--json`, so the desktop; the core's list, so the
+    /// phone) files it under its own "removed" section by this answer and no
+    /// other. A frozen device stays where it was: it is still the owner's.
+    pub fn listed_apart(self) -> bool {
+        matches!(self, Standing::Removed)
+    }
+
     /// The word a listing or a state field says of a cut device; `None` for
     /// one in good standing or outside.
     pub fn word(self) -> Option<&'static str> {
@@ -13627,5 +13637,8 @@ mod tests {
             Some("laptop is frozen by its owner; nothing reaches it until it is unfrozen")
         );
         assert_eq!(Standing::Outside.said_of("x"), None);
+        // Only a removed device is listed apart; a frozen one is still the owner's.
+        assert!(Standing::Removed.listed_apart());
+        assert!(!Standing::Frozen.listed_apart() && !Standing::InMesh.listed_apart() && !Standing::Outside.listed_apart());
     }
 }

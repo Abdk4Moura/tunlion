@@ -224,8 +224,12 @@ internal fun DeviceGroup(label: String, devices: List<CoreDevice>, start: Int = 
 internal fun DevicesPanel(devices: List<CoreDevice>, onOpen: (CoreDevice) -> Unit) {
     val tl = LocalTl.current
     // The 2 s poll hands a new list each time; split it only when it changed.
-    val quiet = remember(devices) { devices.filter { it.relationship == CoreRelationship.TEMPORARY || it.link is LinkState.Offline } }
-    val shown = remember(devices, quiet) { devices - quiet.toSet() }
+    // A device the owner removed is listed apart (the core's relationship):
+    // never under Paired, and never folded in with the offline ones.
+    val removed = remember(devices) { devices.filter { it.relationship == CoreRelationship.REMOVED } }
+    val listed = remember(devices, removed) { devices - removed.toSet() }
+    val quiet = remember(listed) { listed.filter { it.relationship == CoreRelationship.TEMPORARY || it.link is LinkState.Offline } }
+    val shown = remember(listed, quiet) { listed - quiet.toSet() }
     val yours = remember(shown) { shown.filter { it.relationship == CoreRelationship.FLEET } }
     LaunchedEffect(devices.size) { if (devices.isNotEmpty()) android.util.Log.i("TunlionEnrol", "HOME_DEVICES count=${devices.size}") }
     val shared = remember(shown) { shown.filter { it.relationship == CoreRelationship.PAIRED || it.relationship == CoreRelationship.UNKNOWN } }
@@ -233,6 +237,7 @@ internal fun DevicesPanel(devices: List<CoreDevice>, onOpen: (CoreDevice) -> Uni
     Column(verticalArrangement = Arrangement.spacedBy(Sp.s20)) {
         if (yours.isNotEmpty()) DeviceGroup("Your devices", yours, 0, onOpen)
         if (shared.isNotEmpty()) DeviceGroup("Paired", shared, yours.size, onOpen)
+        if (removed.isNotEmpty()) DeviceGroup("Removed, reach nothing", removed, yours.size + shared.size, onOpen)
         if (quiet.isNotEmpty()) {
             val temporary = quiet.count { it.relationship == CoreRelationship.TEMPORARY }
             val offline = quiet.count { it.link is LinkState.Offline && it.relationship != CoreRelationship.TEMPORARY }
@@ -321,6 +326,7 @@ internal fun relationshipWord(relationship: CoreRelationship): String? = when (r
     CoreRelationship.PAIRED -> "paired"
     CoreRelationship.TEMPORARY -> "temporary"
     CoreRelationship.UNKNOWN -> null
+    CoreRelationship.REMOVED -> "removed"
 }
 
 /** The device page's header: the Home row grown into the page title. */

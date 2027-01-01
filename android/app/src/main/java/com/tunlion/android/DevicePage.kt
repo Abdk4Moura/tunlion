@@ -93,6 +93,7 @@ private fun deviceKindLabel(device: CoreDevice) = when (device.relationship) {
     CoreRelationship.PAIRED -> "Paired, files only"
     CoreRelationship.TEMPORARY -> "Temporary"
     CoreRelationship.UNKNOWN -> "Not known yet"
+    CoreRelationship.REMOVED -> "Removed, reaches nothing"
 }
 
 /** Addresses and keys, copyable; folded under one row so the page stays calm. */

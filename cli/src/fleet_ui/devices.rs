@@ -54,7 +54,17 @@ pub enum DeviceTier {
     /// while it exists and removed when its lease or offline budget ends or it
     /// departs. Never a fleet member, so it is kept out of FLEET.
     Ephemeral,
+    /// The owner removed it (`tunlion remove`): no longer one of the owner's
+    /// devices, and never a person's or a paired device because a record of
+    /// it is left here. It can no longer reach anything; forgetting it drops
+    /// that record. Decided by `device_view::row_tier` alone.
+    Removed,
 }
+
+/// What the REMOVED section holds, in one line: the devices the owner removed
+/// for good that this device still holds a record of. They reach nothing;
+/// forgetting one drops its record here and changes nothing anywhere else.
+pub const REMOVED_SECTION: &str = "removed for good, can no longer reach anything; forget drops the record here";
 
 /// `render_devices_for` on the owner device.
 #[cfg(test)]
@@ -181,6 +191,8 @@ pub fn render_devices_for(
     section(&mut lines, "EXTERNAL", "other people, time-boxed, deny-by-default", tier(DeviceTier::External).collect());
 
     section(&mut lines, "PAIRED", "you can send each other files", tier(DeviceTier::Paired).collect());
+
+    section(&mut lines, "REMOVED", REMOVED_SECTION, tier(DeviceTier::Removed).collect());
 
     // One fix line for the section, under the detail column, as `doctor`
     // writes its fixes.

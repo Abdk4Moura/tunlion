@@ -20,7 +20,8 @@ export struct DeviceItem {
     // 1 online, 0 offline, -1 not known here.
     online: int,
     person: bool,
-    // 0 a device of yours, 1 a person's, 2 a group of join-key members.
+    // 0 a device of yours, 1 a person's, 2 a group of join-key members,
+    // 3 a device the owner removed (listed apart, reaches nothing).
     kind: int,
     // The right-hand word is a warning ("locked down").
     warn: bool,
@@ -1409,6 +1410,13 @@ export component AppWindow inherits Window {
     in property <bool> phone-running;
     // Turn on asks once (the owner's decision), and waits while it runs.
     in-out property <bool> lock-confirm;
+    // Forget (the CLI's `devices forget`): offered where `devices --json`
+    // says `canForget`; the one-line confirmation says what it does.
+    in property <bool> device-can-forget;
+    in property <string> forget-line;
+    in-out property <bool> forget-confirm;
+    // A removed device's page: what it is now, in one line (empty otherwise).
+    in property <string> device-removed-line;
     in property <bool> me-lock-on-busy;
     // The owner proof's name here ("Touch ID").
     in property <string> proof: "Touch ID";
@@ -1638,6 +1646,7 @@ export component AppWindow inherits Window {
     // Freeze or remove a lost device, by its exact name: the CLI's own verbs.
     callback freeze-device(string);
     callback remove-device(string);
+    callback forget-device(string);
     callback phone-cancel();
     callback phone-again();
     callback phone-other(string);
@@ -3379,7 +3388,7 @@ export component AppWindow inherits Window {
                                     color: Theme.sub;
                                 }
                                 // A person is in no group of yours: groups are for your mesh.
-                                if Access.live && !root.device.person: DeviceAccess { }
+                                if Access.live && root.device.kind == 0: DeviceAccess { }
                                 // Locked down (#1089): one warning line, and
                                 // the way back in place (C4).
                                 if root.device-lock: HorizontalLayout {
@@ -3457,7 +3466,8 @@ export component AppWindow inherits Window {
                                 }
                                 // The verbs first. None is primary: the one
                                 // primary per screen is Accept or Show code.
-                                HorizontalLayout {
+                                // A removed device reaches nothing: no verbs.
+                                if root.device.kind != 3: HorizontalLayout {
                                     padding-top: Space.s16;
                                     spacing: Space.s8;
                                     if !root.device.person: Button {
@@ -3913,11 +3923,67 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
+                                // A removed device: what it is now, in one line.
+                                if root.device-removed-line != "": Text {
+                                    text: root.device-removed-line;
+                                    color: Theme.sub;
+                                    wrap: word-wrap;
+                                    accessible-role: AccessibleRole.text;
+                                }
+                                // Forget, where the CLI offers it: this device
+                                // drops its record and nothing else. It asks
+                                // first, in one line; Cancel is the default.
+                                if root.device-can-forget: VerticalLayout {
+                                    padding-top: Space.s16;
+                                    Rule { }
+                                    if !root.forget-confirm: HorizontalLayout {
+                                        padding-top: Space.s12;
+                                        Button {
+                                            text: "Forget…";
+                                            spoken: "Forget " + root.device.name + " on this device: asks first";
+                                            clicked => {
+                                                root.forget-confirm = true;
+                                            }
+                                        }
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                    if root.forget-confirm: VerticalLayout {
+                                        padding-top: Space.s12;
+                                        spacing: Space.s8;
+                                        Text {
+                                            text: root.forget-line;
+                                            wrap: word-wrap;
+                                            accessible-role: AccessibleRole.text;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: Space.s8;
+                                            Button {
+                                                text: "Cancel";
+                                                is-default: true;
+                                                clicked => {
+                                                    root.forget-confirm = false;
+                                                }
+                                            }
+                                            Button {
+                                                text: "Forget";
+                                                spoken: "Forget " + root.device.name + " now";
+                                                clicked => {
+                                                    root.forget-device(root.device.key);
+                                                }
+                                            }
+                                            Rectangle {
+                                                horizontal-stretch: 1;
+                                            }
+                                        }
+                                    }
+                                }
                                 // Lost device: freeze now, or remove it for good.
                                 // Both run the CLI's own verb; the CLI asks for
                                 // the owner unlock (Touch ID or the OS password,
                                 // or the owner's phone) and refuses without one.
-                                if !root.device.person: VerticalLayout {
+                                if root.device.kind == 0: VerticalLayout {
                                     padding-top: Space.s16;
                                     Rule { }
                                     HorizontalLayout {
@@ -4568,7 +4634,7 @@ export component AppWindow inherits Window {
                                 y: 4px;
                             }
                         }
-                        for m in (root.device.person ? ["Copy details"] : ["Rename…", "Copy details", "Lost or stolen…", "Remove…"]): Row {
+                        for m in (root.device.kind != 0 ? ["Copy details"] : ["Rename…", "Copy details", "Lost or stolen…", "Remove…"]): Row {
                             min-height: Control.item-height;
                             spoken: m;
                             clicked => {
@@ -4787,7 +4853,7 @@ export component AppWindow inherits Window {
     // takes the control that had the keyboard with it.
     property <int> sheets-open: (Access.composing ? 1 : 0) + (Access.creating ? 1 : 0) + (Access.renaming ? 1 : 0)
         + (Access.adding ? 1 : 0) + (Access.joining ? 1 : 0) + (Access.ask-key != "" ? 1 : 0) + (Access.change-at != "" ? 1 : 0)
-        + (root.lock-confirm ? 1 : 0) + (root.confirm-reset ? 1 : 0) + (root.send != 0 ? 1 : 0) + (root.grant-confirm != "" ? 1 : 0)
+        + (root.lock-confirm ? 1 : 0) + (root.forget-confirm ? 1 : 0) + (root.confirm-reset ? 1 : 0) + (root.send != 0 ? 1 : 0) + (root.grant-confirm != "" ? 1 : 0)
         + (root.menu-open ? 1 : 0);
     property <int> sheets-was;
     changed sheets-open => {

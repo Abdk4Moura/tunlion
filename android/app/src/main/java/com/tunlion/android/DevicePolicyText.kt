@@ -50,6 +50,7 @@ internal fun relationshipLabel(relationship: CoreRelationship) = when (relations
     CoreRelationship.FLEET -> "Fleet device"
     CoreRelationship.TEMPORARY -> "Temporary worker"
     CoreRelationship.UNKNOWN -> "Relationship unknown"
+    CoreRelationship.REMOVED -> "Removed from your mesh"
 }
 
 /** State summary for the device list: every action, in the core's stable order. */

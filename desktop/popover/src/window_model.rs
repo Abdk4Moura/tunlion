@@ -85,6 +85,10 @@ pub struct Device {
     /// `offlineWhy`: the first known failure behind it being offline, as the
     /// CLI decided it (`devices_view::offline_why`); None: none is known.
     pub offline_why: Option<OfflineWhy>,
+    /// `canForget`: the CLI offers Forget for it (`device_view::forget_applies`):
+    /// `devices forget` then drops this device's record of it and nothing
+    /// else. Rendered, never decided here.
+    pub can_forget: bool,
 }
 
 /// Why a device is offline, as the CLI says it (`offlineWhy.kind`).
@@ -358,6 +362,7 @@ pub fn devices(v: &Value) -> Vec<Device> {
                 forwards: d["forwards"].as_bool(),
                 key: d["key"].as_str().filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_default().to_ascii_lowercase(),
                 offline_why: OfflineWhy::of(&d["offlineWhy"]),
+                can_forget: d["canForget"].as_bool().unwrap_or(false),
             })
         })
         .collect();
@@ -379,6 +384,13 @@ pub fn devices(v: &Value) -> Vec<Device> {
 /// apart, with a person mark.
 pub fn is_mine(d: &Device) -> bool {
     matches!(d.tier.as_str(), "FLEET" | "MESH" | "EPHEMERAL" | "KEY")
+}
+
+/// A device the owner removed for good, as the CLI files it (`tier`
+/// REMOVED, `device_view::row_tier`): neither yours nor a person's. It is
+/// listed apart, reaches nothing, and only Forget is offered for it.
+pub fn is_removed(d: &Device) -> bool {
+    d.tier == "REMOVED"
 }
 
 /// A device that joined through a join key and has no record here: known
@@ -451,7 +463,7 @@ pub struct SideRow {
     pub name: String,
     /// 1 online, 0 offline, -1 not known here.
     pub online: i32,
-    /// 0 a device of yours, 1 a person's, 2 a group.
+    /// 0 a device of yours, 1 a person's, 2 a group, 3 a removed device.
     pub kind: i32,
     pub right: String,
     /// What it can do here ("files here"), for its spoken label and the
@@ -474,6 +486,8 @@ pub struct Sidebar {
     pub people: Vec<SideRow>,
     pub paired: Vec<SideRow>,
     pub review: Vec<SideRow>,
+    /// Devices the owner removed whose record is still here.
+    pub removed: Vec<SideRow>,
 }
 
 impl Sidebar {
@@ -486,7 +500,7 @@ impl Sidebar {
         if temp_open {
             o.extend(&self.temp);
         }
-        o.extend(self.people.iter().chain(&self.paired).chain(&self.review));
+        o.extend(self.people.iter().chain(&self.paired).chain(&self.review).chain(&self.removed));
         o.into_iter().map(|r| r.key.clone()).collect()
     }
 }
@@ -591,6 +605,34 @@ pub fn key_groups(devs: &[Device]) -> Vec<KeyGroup> {
     out
 }
 
+/// A row's kind, from the CLI's tier: 0 yours, 1 a person's or a paired
+/// device, 3 removed. Pure.
+pub fn side_kind(d: &Device) -> i32 {
+    if is_mine(d) {
+        0
+    } else if is_removed(d) {
+        3
+    } else {
+        1
+    }
+}
+
+/// The one line a removed device's page says of it.
+pub fn removed_line(name: &str) -> String {
+    format!("{name} was removed from your mesh for good. It can no longer reach anything.")
+}
+
+/// What Forget does, said before it runs: the one-line confirmation.
+pub fn forget_confirm_line(name: &str) -> String {
+    format!("Forget {name}? This device drops its record of it and refuses its key here. Nothing is revoked or removed anywhere else.")
+}
+
+/// `tunlion devices forget -y -- NAME`: the CLI's own forget, confirmed in
+/// the window first. `--` keeps a name from being read as an option. Pure.
+pub fn forget_argv(name: &str) -> Vec<String> {
+    vec!["devices".into(), "forget".into(), "-y".into(), "--".into(), name.into()]
+}
+
 pub fn side_row(d: &Device, now: u64) -> SideRow {
     let status = status_line(d, now);
     let line = row_line(d);
@@ -602,7 +644,7 @@ pub fn side_row(d: &Device, now: u64) -> SideRow {
             Some(false) => 0,
             None => -1,
         },
-        kind: if is_mine(d) { 0 } else { 1 },
+        kind: side_kind(d),
         spoken: format!("{}, {status}, {line}", d.shown()),
         line: d.mark.clone().unwrap_or(line),
         right: short_status(d, now),
@@ -625,6 +667,7 @@ pub fn sidebar(devs: &[Device], filter: &str, now: u64) -> Sidebar {
             "EPHEMERAL" => sb.temp.push(r),
             "EXTERNAL" => sb.people.push(r),
             "NEEDS REVIEW" => sb.review.push(r),
+            "REMOVED" => sb.removed.push(r),
             _ => sb.paired.push(r),
         }
     }
@@ -2598,6 +2641,32 @@ mod tests {
         assert_eq!(sb.order(true, true).len(), 9);
         // The filter reaches a group by its group name.
         assert_eq!(names(&sidebar(&fleet_json(), "ci", 4600).temp), ["2 runners"]);
+    }
+
+    /// A device the owner removed is listed apart, under Removed, whatever
+    /// it was before (the CLI files it: `tier` REMOVED): never under People,
+    /// never as paired, never as yours, and with no person mark. Forget is
+    /// offered where the CLI says so, and nowhere else.
+    #[test]
+    fn a_removed_device_is_never_listed_as_a_person_or_paired() {
+        let devs = devices(&serde_json::json!({"data": {"devices": [
+            {"name": "win-test", "tier": "REMOVED", "online": false, "state": "removed", "canForget": true, "membership": {"by": "removed"}},
+            {"name": "jane-laptop", "tier": "EXTERNAL", "online": true, "canForget": true},
+            {"name": "studio", "tier": "FLEET", "online": true}
+        ]}}));
+        let sb = sidebar(&devs, "", 4600);
+        let names = |r: &[SideRow]| r.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&sb.removed), ["win-test"]);
+        assert_eq!(names(&sb.people), ["jane-laptop"]);
+        assert!(sb.paired.is_empty() && sb.own_off.is_empty() && sb.review.is_empty());
+        assert_eq!(sb.removed[0].kind, 3, "a removed row carries no person mark (kind 1)");
+        let by = |n: &str| devs.iter().find(|d| d.name == n).unwrap();
+        assert!(is_removed(by("win-test")) && !is_mine(by("win-test")));
+        assert!(by("win-test").can_forget && !by("studio").can_forget);
+        assert_eq!(sb.order(false, false), ["studio", "jane-laptop", "win-test"]);
+        assert_eq!(forget_argv("win-test"), ["devices", "forget", "-y", "--", "win-test"]);
+        let line = forget_confirm_line("win-test");
+        assert!(line.contains("drops its record") && line.contains("Nothing is revoked or removed anywhere else"), "{line}");
     }
 
     #[test]

@@ -6,11 +6,21 @@ use filament_id::DeviceCert;
 use filament_peerloop::access_gate::Verdict;
 use filament_peerloop::device_verdict::{decide, By, RecordFacts, Why};
 use filament_peerloop::recv::store::DeviceStore;
+use filament_peerloop::access_store::Standing;
 use filament_peerloop::refusal::Refusal;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
-pub enum DeviceRelationship { Paired, Fleet, Temporary, Unknown }
+pub enum DeviceRelationship {
+    Paired,
+    Fleet,
+    Temporary,
+    Unknown,
+    /// The owner removed it for good (`Standing::listed_apart`): not the
+    /// owner's device any more, and never a paired one or a person's because
+    /// a record of it is left here. It reaches nothing; Forget drops the record.
+    Removed,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum DevicePresence { Unknown, Live }
@@ -502,7 +512,7 @@ fn project(record: &Value, store: &DeviceStore, now: u64) -> Result<DeviceAccess
         None,
         &|_: &[u8; 32], _: &str| Verdict::refused(tunlion_access::Reason::NoGrant),
         &|_: &[u8; 32]| false,
-        &|_: &[u8; 32]| None,
+        &|_: &[u8; 32]| Standing::Outside,
         &|_: &[u8; 32]| None,
         now,
         &ProfileFacts::reduced(),
@@ -517,8 +527,9 @@ fn project_with(
     owner: Option<[u8; 32]>,
     granted: &dyn Fn(&[u8; 32], &str) -> Verdict,
     enrolled: &dyn Fn(&[u8; 32]) -> bool,
-    // The access engine cuts this device now (frozen, or cut for good): the list says so.
-    cut: &dyn Fn(&[u8; 32]) -> Option<&'static str>,
+    // What the owner's signed objects say this device is to the mesh: a cut
+    // one (frozen, or removed for good) the list says so.
+    standing: &dyn Fn(&[u8; 32]) -> Standing,
     // When the engine ends this owner device's Enrol (None: no end, or none).
     enrol_end: &dyn Fn(&[u8; 32]) -> Option<u64>,
     now: u64,
@@ -533,7 +544,8 @@ fn project_with(
     let key_blocked = key
         .as_ref()
         .is_some_and(|key| store.device_cert_revoked(key, filament_peerloop::access_store::now_utc_secs()));
-    let cut_word = key.as_ref().and_then(|key| cut(key));
+    let standing = key.as_ref().map_or(Standing::Outside, |key| standing(key));
+    let cut_word = standing.word();
     let engine_cut = cut_word.is_some();
     // The record's facts, read once (`device_verdict`), and composed with the
     // engine's verdict for each action by the one `decide`.
@@ -543,20 +555,12 @@ fn project_with(
     let revoked_source = if key_blocked || engine_cut { PolicySource::KeyBlock } else { PolicySource::Record };
     let temporary = record["ephemeral"].as_bool() == Some(true)
         || record["invitedAs"].as_str() == Some("runner");
-    let relationship = if temporary {
-        DeviceRelationship::Temporary
-    // Whose device this is, is the access store's answer: the owner enrolled
-    // its key. A certificate naming the owner says who signed it, not who the
-    // device belongs to. An expired personal device stays enrolled, so it
-    // remains personal while access below is blocked.
-    } else if key.as_ref().is_some_and(enrolled) && record["invitedAs"].as_str() != Some("person") {
-        DeviceRelationship::Fleet
-    } else if record["secret"].as_str().is_some_and(|secret| !secret.is_empty()) {
-        // A pair secret alone never proves fleet membership.
-        DeviceRelationship::Paired
-    } else {
-        DeviceRelationship::Unknown
-    };
+    let relationship = relationship_of(
+        standing,
+        temporary,
+        key.as_ref().is_some_and(enrolled) && record["invitedAs"].as_str() != Some("person"),
+        record["secret"].as_str().is_some_and(|secret| !secret.is_empty()),
+    );
     // What the access engine says about this device's key for `cap` here.
     let engine_says = |capability: &str| match key.as_ref() {
         Some(k) => granted(k, capability),
@@ -682,6 +686,29 @@ fn project_with(
     })
 }
 
+/// THE relationship the core's device list shows (the phone's sections read
+/// it, and nothing else): the core's one place for it, as
+/// `device_view::row_tier` is the CLI's. A device the owner removed is listed
+/// apart (`Standing::listed_apart`), whatever record is left; then a runner
+/// is temporary; whose device this is, is the access store's answer (the
+/// owner enrolled its key: a certificate naming the owner says who signed it,
+/// not who the device belongs to, and an expired personal device stays
+/// enrolled, so it remains personal while access is blocked); a pair secret
+/// alone never proves fleet membership. Pure.
+pub(crate) fn relationship_of(standing: Standing, temporary: bool, owner_enrolled: bool, has_pair_secret: bool) -> DeviceRelationship {
+    if standing.listed_apart() {
+        DeviceRelationship::Removed
+    } else if temporary {
+        DeviceRelationship::Temporary
+    } else if owner_enrolled {
+        DeviceRelationship::Fleet
+    } else if has_pair_secret {
+        DeviceRelationship::Paired
+    } else {
+        DeviceRelationship::Unknown
+    }
+}
+
 fn access_from_policy(policy: DevicePolicy) -> DeviceAccess {
     let state_of = |kind: ActionKind| policy.actions.iter().find(|a| a.action == kind).map(|a| a.state);
     let may_send = matches!(state_of(ActionKind::Send), Some(AccessState::Available | AccessState::Unknown));
@@ -738,7 +765,7 @@ fn enrollment_state(record: &Value, relationship: DeviceRelationship) -> Enrollm
         DeviceRelationship::Fleet => EnrollmentKind::OwnerDevice,
         DeviceRelationship::Paired => EnrollmentKind::Paired,
         DeviceRelationship::Temporary => EnrollmentKind::Temporary,
-        DeviceRelationship::Unknown => EnrollmentKind::NotRecorded,
+        DeviceRelationship::Unknown | DeviceRelationship::Removed => EnrollmentKind::NotRecorded,
     };
     EnrollmentState { kind, ceiling: Vec::new(), reason: None }
 }
@@ -758,7 +785,7 @@ pub(crate) fn delegated_ceiling(record: &Value) -> Vec<String> {
 /// No store, no device key, or an unreadable store: nothing is held.
 fn engine_access(
     dir: &std::path::Path,
-) -> (impl Fn(&[u8; 32], &str) -> Verdict, impl Fn(&[u8; 32]) -> bool, impl Fn(&[u8; 32]) -> Option<&'static str>, impl Fn(&[u8; 32]) -> Option<u64>) {
+) -> (impl Fn(&[u8; 32], &str) -> Verdict, impl Fn(&[u8; 32]) -> bool, impl Fn(&[u8; 32]) -> Standing, impl Fn(&[u8; 32]) -> Option<u64>) {
     use filament_peerloop::access_store::PersistentAccessStore;
     use std::sync::Arc;
     let opened = Arc::new(
@@ -808,17 +835,10 @@ fn engine_access(
     };
     let cut = move |subject: &[u8; 32]| {
         let (Some(ps), Some(me)) = (opened_for_cut.as_ref().as_ref(), self_for_cut.as_ref()) else {
-            return None;
+            return Standing::Outside;
         };
         // The one standing answer; its word is the cause a client shows.
-        let peer = filament_peerloop::access_store::standing_of(
-            ps.store(),
-            Some(me),
-            ps.local_state(),
-            subject,
-            filament_id::now_secs(),
-        );
-        peer.word()
+        filament_peerloop::access_store::standing_of(ps.store(), Some(me), ps.local_state(), subject, filament_id::now_secs())
     };
     let enrol_end = move |subject: &[u8; 32]| {
         let (Some(ps), Some(me)) = (opened_for_end.as_ref().as_ref(), self_key.as_ref()) else {
@@ -904,7 +924,7 @@ mod tests {
             None,
             &|_: &[u8; 32], _: &str| Verdict::refused(tunlion_access::Reason::NoGrant),
             &move |_: &[u8; 32]| enrolled,
-            &|_: &[u8; 32]| None,
+            &|_: &[u8; 32]| Standing::Outside,
             &|_: &[u8; 32]| None,
             3,
             &ProfileFacts::reduced(),
@@ -982,7 +1002,7 @@ mod tests {
                 Verdict::refused(tunlion_access::Reason::NoGrant)
             }
         };
-        let policy = project_with(&record, &store, None, &granted, &|_: &[u8; 32]| false, &|_: &[u8; 32]| None, &|_: &[u8; 32]| None, 10, &profile, None).unwrap();
+        let policy = project_with(&record, &store, None, &granted, &|_: &[u8; 32]| false, &|_: &[u8; 32]| Standing::Outside, &|_: &[u8; 32]| None, 10, &profile, None).unwrap();
         let terminal = &policy.actions[2];
         assert_eq!(terminal.action, ActionKind::Terminal);
         assert_eq!(terminal.state, AccessState::Pending);
@@ -1010,7 +1030,7 @@ mod tests {
             None,
             &|_: &[u8; 32], _: &str| Verdict::refused(tunlion_access::Reason::NoGrant),
             &|_: &[u8; 32]| false,
-            &|_: &[u8; 32]| None,
+            &|_: &[u8; 32]| Standing::Outside,
             &|_: &[u8; 32]| None,
             10,
             &ProfileFacts::reduced(),
@@ -1053,7 +1073,7 @@ mod tests {
                 None,
                 &move |_: &[u8; 32], _: &str| Verdict::refused(reason),
                 &|_: &[u8; 32]| false,
-                &|_: &[u8; 32]| None,
+                &|_: &[u8; 32]| Standing::Outside,
                 &|_: &[u8; 32]| None,
                 10,
                 &serving,
@@ -1302,5 +1322,28 @@ mod tests {
         // The cause is the owner's word for it (`Standing::word`), never a client's.
         assert_eq!(list[0].cut.as_deref(), Some(word), "{:?}", list[0]);
         assert_eq!(core.device_policy("build-1").unwrap().cut.as_deref(), Some(word));
+        // Removed is listed apart, never as a paired device or an unknown one;
+        // a frozen device keeps its relationship.
+        assert_eq!(list[0].relationship == DeviceRelationship::Removed, word == "removed", "{:?}", list[0]);
+    }
+
+    /// Model: whatever a device was before (the owner's via a code or a join
+    /// key, a person's, a paired device, a runner), once the owner removed it
+    /// the core lists it as Removed, never under Paired or as a person's.
+    #[test]
+    fn a_removed_device_is_removed_whatever_it_was_before() {
+        use filament_peerloop::access_store::Standing;
+        for temporary in [false, true] {
+            for owner_enrolled in [false, true] {
+                for secret in [false, true] {
+                    assert_eq!(relationship_of(Standing::Removed, temporary, owner_enrolled, secret), DeviceRelationship::Removed);
+                    for kept in [Standing::InMesh, Standing::Frozen, Standing::Outside] {
+                        assert_ne!(relationship_of(kept, temporary, owner_enrolled, secret), DeviceRelationship::Removed);
+                    }
+                }
+            }
+        }
+        assert_eq!(relationship_of(Standing::InMesh, false, true, false), DeviceRelationship::Fleet);
+        assert_eq!(relationship_of(Standing::Outside, false, false, true), DeviceRelationship::Paired);
     }
 }

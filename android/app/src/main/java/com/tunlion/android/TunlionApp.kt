@@ -917,6 +917,8 @@ private fun DeviceDetails(
         if (CoreOwnerActionKind.UNFREEZE in offered) SecondaryButton("Unfreeze this device…", enabled = !busy, modifier = Modifier.fillMaxWidth().testTag("owner-unfreeze")) { onOwnerAction(CoreOwnerActionKind.UNFREEZE) }
         if (CoreOwnerActionKind.FREEZE in offered) SecondaryButton("Freeze this device…", enabled = !busy, destructive = true, modifier = Modifier.fillMaxWidth().testTag("owner-freeze")) { onOwnerAction(CoreOwnerActionKind.FREEZE) }
         if (CoreOwnerActionKind.REMOVE in offered) SecondaryButton("Remove from my mesh…", enabled = !busy, destructive = true, quiet = true, modifier = Modifier.fillMaxWidth().testTag("owner-remove")) { onOwnerAction(CoreOwnerActionKind.REMOVE) }
+        // A removed device's record is all that is left of it here: Forget drops it.
+        if (device.relationship == CoreRelationship.REMOVED) SecondaryButton("Forget this device…", enabled = !busy, destructive = true, modifier = Modifier.fillMaxWidth().testTag("owner-forget")) { onRequestForget() }
     } else {
         SecondaryButton("Cut this device off…", enabled = !busy, destructive = true) { onRequestCutOff() }
         SecondaryButton("Forget this device…", enabled = !busy, destructive = true) { onRequestForget() }

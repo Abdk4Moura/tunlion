@@ -194,6 +194,9 @@ pub(crate) fn devices_json_rows_from(warm: Option<&Value>) -> Vec<Value> {
                 // and the text never disagree on whose device this is.
                 "membership": { "by": crate::device_view::membership_by(*tier) },
                 "ephemeral": ephemeral,
+                // Whether Forget is offered for it (`device_view::forget_applies`):
+                // the CLI decides, a client only renders it.
+                "canForget": crate::device_view::forget_applies(*tier, record.is_some()),
                 // A fleet sibling has no pair secret, so no pair channel.
                 "channel": s.as_deref().map_or(Value::Null, |s| json!(channel_of(s))),
                 "caps": caps,
@@ -666,6 +669,7 @@ pub(crate) fn tier_word(t: crate::fleet_ui::devices::DeviceTier) -> &'static str
         T::NeedsReview => "NEEDS REVIEW",
         T::Paired => "PAIRED",
         T::Ephemeral => "EPHEMERAL",
+        T::Removed => "REMOVED",
     }
 }
 

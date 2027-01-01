@@ -44,6 +44,7 @@ internal fun mapRelationship(relationship: NativeDeviceRelationship): CoreRelati
     NativeDeviceRelationship.FLEET -> CoreRelationship.FLEET
     NativeDeviceRelationship.TEMPORARY -> CoreRelationship.TEMPORARY
     NativeDeviceRelationship.UNKNOWN -> CoreRelationship.UNKNOWN
+    NativeDeviceRelationship.REMOVED -> CoreRelationship.REMOVED
 }
 
 /** Presence is projected only from the core enum; the client never probes. */
