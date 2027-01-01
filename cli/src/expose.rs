@@ -189,6 +189,10 @@ pub fn bound_now(state: &BoundState, want: &Binding, l3_ready: bool) -> bool {
 pub(crate) fn services_here() -> Vec<filament_peerloop::services_view::ServiceRow> {
     use filament_peerloop::access_store::PersistentAccessStore;
     let config_dir = crate::settings::config_dir();
+    // Only a store that is there: a look never makes one.
+    if !PersistentAccessStore::has_files(&config_dir) {
+        return Default::default();
+    }
     let (Ok(me), Ok(ps)) = (crate::overlay::existing_pubkey_bytes().ok_or(()), PersistentAccessStore::open_shared(&config_dir)) else {
         return Vec::new();
     };
@@ -205,6 +209,10 @@ pub(crate) fn service_target(host: &str, port: u16) -> Option<(String, u16)> {
     use filament_peerloop::access_store::PersistentAccessStore;
     use filament_peerloop::dns::Lookup;
     let config_dir = crate::settings::config_dir();
+    // Only a store that is there: a look never makes one.
+    if !PersistentAccessStore::has_files(&config_dir) {
+        return Default::default();
+    }
     let (Ok(me), Ok(ps)) = (crate::overlay::existing_pubkey_bytes().ok_or(()), PersistentAccessStore::open_shared(&config_dir)) else {
         return None;
     };
@@ -542,13 +550,18 @@ pub async fn expose_cmd(
     if let Some(why) = name.as_deref().and_then(filament_peerloop::share_name::problem) {
         crate::bail_usage!("{why}");
     }
+    // Nothing can ask who may reach a new share: say so, with a command that
+    // works, before anything is opened.
+    let interactive = can_ask(ui_caps.interactive);
+    if peers.iter().all(|p| p.trim().is_empty()) && !interactive && existing.is_none() {
+        crate::bail_usage!("{}", refusal_text(port, &target, &reachers()));
+    }
     // A share lives in the access store: with none, refuse before saying or
     // saving anything.
     let (mut ps, id) = crate::owner_proof::open_store_for_share()?;
     let me = id.public_key_bytes();
     let current = crate::owner_proof::shared_name_of(ps.store(), &me, port);
     let audience = crate::owner_proof::share_audience(&ps, &me, port);
-    let interactive = can_ask(ui_caps.interactive);
     // The name: as typed; else the one it is shared under; else the one the
     // port suggests (Enter accepts it at a terminal).
     let name = match (name, current.filter(|c| !c.starts_with("port-"))) {
@@ -779,7 +792,7 @@ async fn print_list(ui_caps: &crate::UiCapability, list_only: bool) -> Result<()
         // with the name each would be offered under.
         let found: Vec<serde_json::Value> =
             discover().await.into_iter().map(|(port, name)| serde_json::json!({"port": port, "name": name})).collect();
-        println!("{}", serde_json::json!({"services": services, "found": found}));
+        crate::render::json_line_value(&serde_json::json!({"services": services, "found": found}));
         return Ok(());
     }
     if !services.is_empty() {

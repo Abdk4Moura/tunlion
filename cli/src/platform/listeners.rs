@@ -131,7 +131,7 @@ fn listening_blocking() -> Vec<(u16, Option<String>)> {
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 fn bounded_output(cmd: &str, args: &[&str]) -> String {
     use std::io::Read;
-    let Ok(mut child) = std::process::Command::new(cmd)
+    let Ok(mut child) = crate::platform::command(cmd)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
