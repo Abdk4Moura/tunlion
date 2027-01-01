@@ -272,11 +272,11 @@ pub fn parse_exit_status(text: &str) -> Result<ExitStatus, String> {
 /// The longest reply a daemon reads: an `exit status` lists every pin.
 pub(crate) const MAX_REPLY: usize = 16 * 1024;
 
-/// May `net` be pinned? A public host address, or exactly one of the private
-/// IPv4 ranges an exit route leaves local. Pure.
+/// May `net` be pinned? Exactly one of the private IPv4 ranges an exit route
+/// leaves local. Tunlion's own traffic needs no pin: its sockets are bound
+/// to the physical interface (`filament_transport::underlay`). Pure.
 pub fn exit_pin_allowed(net: Prefix) -> bool {
-    let host = net.len == if net.addr.is_ipv4() { 32 } else { 128 };
-    (host && crate::l3::exit_route::pinnable(net.addr)) || crate::l3::exit_route::PRIVATE_V4.contains(&net.to_string().as_str())
+    crate::l3::exit_route::PRIVATE_V4.contains(&net.to_string().as_str())
 }
 
 /// Parse one request line (without its newline). Strict: exact token count,
@@ -472,7 +472,7 @@ pub fn validate(req: &Request, opened: bool, host: &Host) -> Result<(), String> 
         }
         Request::Exit(ExitRequest::Pin(net) | ExitRequest::Unpin(net)) => {
             if !exit_pin_allowed(net) {
-                return Err(format!("{net} is neither a public host address nor a private range an exit route leaves local"));
+                return Err(format!("{net} is not a private range an exit route leaves local"));
             }
         }
         Request::Exit(_) => {}

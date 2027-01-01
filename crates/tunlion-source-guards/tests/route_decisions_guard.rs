@@ -13,8 +13,12 @@
 //! - which exit grants a new one replaces: `owner_plan::exit_grants_replaced`
 //! - which routes this device installs for its exit node now, on every
 //!   platform: `l3::exit_route::exit_plan`
-//! - whether the exit node is in use (status `inUse`): `l3::exit_in_use`,
-//!   from the installed routes, never from the choice
+//! - whether the exit node is in use (status `inUse`): `l3::exit_in_use_now`,
+//!   from what the system reports capturing (`exit_route::policy_pass`,
+//!   `exit_route::split_pass`), never from the choice or a memory
+//! - keeping tunlion's own traffic off an exit route: the sockets, marked
+//!   where they are made (`underlay::bind_underlay`); never a list of their
+//!   addresses
 //! - why a device cannot forward: `mesh::route::forward_block`; which granted
 //!   exits cannot be used here: `mesh::route::unusable_exits`; their words:
 //!   `api_types::exit_unusable_words` (the CLI and the window both)
@@ -35,7 +39,9 @@ const HOMES: &[(&str, &str)] = &[
     ("fn route_ask_path(", "cli/src/grant_cmd.rs"),
     ("fn exit_grants_replaced<", "crates/filament-peerloop/src/owner_plan.rs"),
     ("fn exit_plan(", "crates/filament-peerloop/src/l3/exit_route.rs"),
-    ("fn exit_in_use<", "crates/filament-peerloop/src/l3/mod.rs"),
+    ("fn exit_in_use_now(", "crates/filament-peerloop/src/l3/mod.rs"),
+    ("fn policy_pass(", "crates/filament-peerloop/src/l3/exit_route.rs"),
+    ("fn split_pass(", "crates/filament-peerloop/src/l3/exit_route.rs"),
     ("fn forward_block(", "crates/filament-peerloop/src/mesh/route.rs"),
     ("fn unusable_exits<", "crates/filament-peerloop/src/mesh/route.rs"),
     ("fn exit_unusable_words(", "cli/src/api_types.rs"),
@@ -58,7 +64,16 @@ const CALLERS: &[(&str, &str)] = &[
     ("desktop/popover/src/window_model.rs", "route_offer_words("),
     ("desktop/popover/src/window_model.rs", "exit_choices("),
     ("crates/filament-peerloop/src/l3/mod.rs", "exit_route::exit_plan("),
-    ("crates/filament-peerloop/src/l3/mod.rs", "exit_in_use("),
+    ("crates/filament-peerloop/src/l3/mod.rs", "exit_in_use_now("),
+    ("crates/filament-peerloop/src/l3/mod.rs", "exit_route::policy_pass("),
+    ("crates/filament-peerloop/src/l3/mod.rs", "exit_route::split_pass("),
+    // Every socket tunlion opens to the underlay is marked where it is made.
+    ("crates/filament-transport/src/direct/handshake.rs", "underlay::bind_underlay("),
+    ("crates/filament-transport/src/relay/turn_client.rs", "underlay::bind_underlay("),
+    ("crates/filament-transport/src/turn_bridge.rs", "underlay::connect_tcp("),
+    ("crates/filament-transport/src/live.rs", "set_socket_setup("),
+    ("crates/filament-peerloop/src/holepunch.rs", "underlay::bind_underlay("),
+    ("crates/filament-signal/src/lib.rs", "underlay::connect_tcp("),
     ("crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs", "forward_block("),
     ("crates/filament-peerloop/src/recv/dispatch/phases/ctl.rs", "unusable_exits("),
     ("cli/src/status_cmd.rs", "exit_unusable_words("),
@@ -129,4 +144,23 @@ fn every_site_asks_its_route_decision() {
         }
     }
     assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
+
+/// Tunlion's own traffic is kept off an exit route by marking its sockets,
+/// not by listing addresses: no address-list machinery comes back.
+#[test]
+fn no_address_list_keeps_traffic_off_an_exit_route() {
+    let mut found = Vec::new();
+    for (rel, text) in tunlion_source_scan::workspace_sources(&["crates", "cli/src"]) {
+        if rel.starts_with("crates/tunlion-source-guards/") {
+            continue;
+        }
+        let body = tunlion_source_scan::production(&text);
+        for gone in ["fn underlay_now(", "fn set_link_underlay(", "fn pair_underlay(", "fn refresh_underlay(", "fn underlay_addrs_for(", "fn relay_urls("] {
+            if body.contains(gone) {
+                found.push(format!("{rel}: {gone}"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
 }

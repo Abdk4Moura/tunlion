@@ -52,7 +52,6 @@ mod lan_pair;
 mod lockdown_off;
 mod owner_ask_api;
 mod phone_ask;
-mod program_stdin;
 mod pair_code;
 mod subnet_forward;
 mod diag;
@@ -72,7 +71,7 @@ use filament_transfer::{
 };
 mod enrollment_review;
 mod fleet_renewal;
-mod exit_route;
+
 mod exec_recv;
 mod exec_send;
 mod exec_warm;

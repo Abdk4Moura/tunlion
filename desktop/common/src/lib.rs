@@ -37,10 +37,6 @@ pub mod device_section;
 #[path = "../../../crates/tunlion-client/src/reply.rs"]
 pub mod reply;
 pub use reply::{DaemonReply, NoAnswer};
-/// "Is this one of your devices?" between `add --json` and the window: the
-/// lines the CLI reads, from the one file the CLI compiles.
-#[path = "../../../crates/filament-peerloop/src/own_confirm.rs"]
-pub mod own_confirm;
 /// The one version order, from the one shared file.
 pub mod version_order {
     pub use crate::api_types::Version;

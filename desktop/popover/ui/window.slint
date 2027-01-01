@@ -1618,18 +1618,6 @@ export component AppWindow inherits Window {
     // How the code ended: its line, and 1 done, 2 not done, 3 cancelled.
     in property <string> make-line;
     in property <int> make-tone;
-    // A device that used My own new device's code asks to be one of yours
-    // (sheet "mconfirm"), in the CLI's words: who asks, its name and key,
-    // and what to compare. Yes or No goes back to the CLI; after yes
-    // ("msign") the owner key is proved the usual way, and a number to pick
-    // on the phone shows when the phone is asked (0: none).
-    in property <string> confirm-ask;
-    in property <string> confirm-name;
-    in property <string> confirm-key;
-    in property <string> confirm-compare;
-    in property <int> confirm-number;
-    // The answer given: yes (the owner key is being proved) or no.
-    in property <bool> confirm-yes;
     // The sheet's one field: the code to join, or the new name.
     in-out property <string> entry;
 
@@ -1707,8 +1695,6 @@ export component AppWindow inherits Window {
     // length, this device.
     pure callback invite-line(int, int, string) -> string;
     callback cancel-code();
-    // The person's answer to "is this one of your devices?".
-    callback confirm-own(bool);
     callback make-code(int, string);
     callback join-code(string);
     callback rename-device(string);
@@ -1779,13 +1765,8 @@ export component AppWindow inherits Window {
             if (e.text == Key.Escape) {
                 // A code being made or shown ends with its sheet; a join
                 // under way finishes first.
-                if (root.sheet == "making" || root.sheet == "mcode" || root.sheet == "msign") {
+                if (root.sheet == "making" || root.sheet == "mcode") {
                     root.cancel-code();
-                    return accept;
-                }
-                // Escape on the question is its No: nothing is signed.
-                if (root.sheet == "mconfirm") {
-                    root.confirm-own(false);
                     return accept;
                 }
                 if (root.sheet == "joining") {
@@ -2224,11 +2205,11 @@ export component AppWindow inherits Window {
                             // button runs; open codes and keys below.
                             if root.sel == "letin": lp := VerticalLayout {
                                 spacing: Space.s16;
-                                property <bool> made-code: root.sheet == "making" || root.sheet == "mcode" || root.sheet == "mconfirm" || root.sheet == "msign" || root.sheet == "mdone";
+                                property <bool> made-code: root.sheet == "making" || root.sheet == "mcode" || root.sheet == "mdone";
                                 property <int> path: root.sheet == "key" || root.sheet == "keymaking" || root.sheet == "keyshow" ? 1
                                     : root.sheet == "sheet" || (lp.made-code && root.make-kind == 1) ? 2
                                     : root.sheet == "asks" ? 3 : 0;
-                                property <bool> busy: root.sheet == "making" || root.sheet == "mcode" || root.sheet == "mconfirm" || root.sheet == "msign" || root.sheet == "keymaking";
+                                property <bool> busy: root.sheet == "making" || root.sheet == "mcode" || root.sheet == "keymaking";
                                 property <int> mask: (root.invite-files ? 1 : 0) + (root.invite-folders ? 2 : 0) + (root.invite-shell ? 4 : 0);
                                 PageHead {
                                     title: "Let someone in";
@@ -2593,128 +2574,6 @@ export component AppWindow inherits Window {
                                             color: Theme.ink;
                                             wrap: word-wrap;
                                         }
-                                        if root.sheet == "mconfirm": Rectangle {
-                                            border-width: 1px;
-                                            border-color: Theme.rule;
-                                            border-radius: Radius.card;
-                                            height: mcf.preferred-height;
-                                            mcf := VerticalLayout {
-                                                padding: Space.s12;
-                                                spacing: Space.s8;
-                                                Text {
-                                                    text: root.confirm-ask;
-                                                    color: Theme.ink;
-                                                    font-weight: 600;
-                                                    wrap: word-wrap;
-                                                    accessible-role: AccessibleRole.text;
-                                                }
-                                                Text {
-                                                    text: "Compare this with the other device's screen";
-                                                    font-size: TypeSize.small;
-                                                    color: Theme.sub;
-                                                    wrap: word-wrap;
-                                                }
-                                                for f in [
-                                                    { label: "NAME", value: root.confirm-name, mono: false },
-                                                    { label: "KEY", value: root.confirm-key, mono: true },
-                                                ]: HorizontalLayout {
-                                                    spacing: Space.s12;
-                                                    accessible-role: AccessibleRole.text;
-                                                    accessible-label: f.label + ": " + f.value;
-                                                    Text {
-                                                        width: 72px;
-                                                        text: f.label;
-                                                        font-size: TypeSize.label;
-                                                        font-weight: 600;
-                                                        color: Theme.sub;
-                                                        accessible-role: none;
-                                                    }
-                                                    Text {
-                                                        horizontal-stretch: 1;
-                                                        text: f.value;
-                                                        font-family: f.mono ? Words.mono : "";
-                                                        color: Theme.ink;
-                                                        wrap: char-wrap;
-                                                        accessible-role: none;
-                                                    }
-                                                }
-                                                Text {
-                                                    text: root.confirm-compare;
-                                                    font-size: TypeSize.small;
-                                                    color: Theme.sub;
-                                                    wrap: word-wrap;
-                                                }
-                                                HorizontalLayout {
-                                                    spacing: Space.s8;
-                                                    Button {
-                                                        text: "Yes, add it";
-                                                        spoken: "Yes: " + root.confirm-name + " is one of my devices; add it with my owner key";
-                                                        kind: ButtonKind.primary;
-                                                        clicked => {
-                                                            root.confirm-own(true);
-                                                        }
-                                                    }
-                                                    Button {
-                                                        text: "No";
-                                                        spoken: "No: " + root.confirm-name + " is not one of my devices";
-                                                        clicked => {
-                                                            root.confirm-own(false);
-                                                        }
-                                                    }
-                                                    Rectangle {
-                                                        horizontal-stretch: 1;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if root.sheet == "msign": Rectangle {
-                                            border-width: 1px;
-                                            border-color: Theme.rule;
-                                            border-radius: Radius.card;
-                                            height: msg.preferred-height;
-                                            msg := VerticalLayout {
-                                                padding: Space.s12;
-                                                spacing: 6px;
-                                                HorizontalLayout {
-                                                    spacing: Space.s8;
-                                                    Mark {
-                                                        size: 18px;
-                                                        pulse: true;
-                                                    }
-                                                    Text {
-                                                        text: root.confirm-yes ? "Adding " + root.confirm-name + " with your owner key…" : "Not adding " + root.confirm-name + ". Finishing the pairing…";
-                                                        color: Theme.ink;
-                                                        vertical-alignment: center;
-                                                        wrap: word-wrap;
-                                                        horizontal-stretch: 1;
-                                                    }
-                                                    if root.confirm-number > 0: Rectangle {
-                                                        width: cnb.preferred-width + 2 * Space.s12;
-                                                        height: cnb.preferred-height + Space.s8;
-                                                        border-radius: Radius.card;
-                                                        background: Theme.soft;
-                                                        accessible-role: AccessibleRole.text;
-                                                        accessible-label: "The number to choose on your phone: " + root.confirm-number;
-                                                        cnb := Text {
-                                                            text: root.confirm-number;
-                                                            font-family: Words.mono;
-                                                            font-size: TypeSize.display;
-                                                            font-weight: 650;
-                                                            color: Theme.ink;
-                                                            horizontal-alignment: center;
-                                                            vertical-alignment: center;
-                                                            accessible-role: none;
-                                                        }
-                                                    }
-                                                }
-                                                if root.confirm-yes: Text {
-                                                    text: root.confirm-number > 0 ? "Your phone asks: choose this number there." : "Confirm with your owner key if this device asks (Touch ID, Windows Hello or your password).";
-                                                    font-size: TypeSize.small;
-                                                    color: Theme.sub;
-                                                    wrap: word-wrap;
-                                                }
-                                            }
-                                        }
                                         if root.sheet == "mdone": HorizontalLayout {
                                             spacing: Space.s8;
                                             VerticalLayout {
@@ -2734,7 +2593,7 @@ export component AppWindow inherits Window {
                                                 accessible-role: AccessibleRole.text;
                                             }
                                         }
-                                            if root.sheet == "making" || root.sheet == "mcode" || root.sheet == "msign": HorizontalLayout {
+                                            if root.sheet == "making" || root.sheet == "mcode": HorizontalLayout {
                                                 Button {
                                                     text: "Cancel code";
                                                     clicked => {

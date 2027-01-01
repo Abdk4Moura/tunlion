@@ -393,7 +393,6 @@ impl HostServices for CoreHost {
         Box::pin(async move {
             let access_root = root.clone();
             let opts = filament_peerloop::l3::L3Options {
-                underlay_addrs: std::sync::Arc::new(Vec::new),
                 log: log.clone(),
                 next_seq: Arc::new(move || seq.next()),
                 access: Arc::new(move || core_access_inputs(&access_root, self_key)),

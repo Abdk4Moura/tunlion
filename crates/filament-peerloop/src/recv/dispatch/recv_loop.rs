@@ -503,8 +503,6 @@ pub(super) struct Ticks {
     pub(super) lan_beacon_planning: HashMap<String, Instant>,
     pub(super) last_renewal_check: Instant,
     pub(super) last_route_reconcile: Instant,
-    /// When the links' addresses were last read for the exit route.
-    pub(super) last_link_underlay: Instant,
     pub(super) last_wg_check: Instant,
     pub(super) last_gossip: Instant,
     pub(super) gossip_cursor: usize,

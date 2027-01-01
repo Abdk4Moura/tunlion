@@ -347,6 +347,8 @@ pub fn method_name(m: Method) -> &'static str {
 
 /// One allocation's client. Owns its socket, connected to the TURN server.
 pub struct TurnClient {
+    /// Before `sock`: dropped before the socket closes.
+    _underlay: crate::underlay::UnderlayToken,
     sock: UdpSocket,
     server: SocketAddr,
     session: Session,
@@ -366,9 +368,10 @@ impl TurnClient {
         .parse()
         .expect("literal");
         let sock = UdpSocket::bind(bind).await.map_err(io)?;
-        crate::underlay::bind_underlay(&sock);
+        let underlay = crate::underlay::bind_underlay(&sock);
         sock.connect(server).await.map_err(io)?;
         Ok(TurnClient {
+            _underlay: underlay,
             sock,
             server,
             session: Session::new(creds),

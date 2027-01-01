@@ -35,6 +35,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub mod hybrid_kx;
 pub mod tls;
+pub mod underlay;
 
 /// What the read loop delivers upward. One channel for everything, because every
 /// call site did the same thing with a per-event callback anyway.
@@ -64,11 +65,15 @@ fn next_conn_id() -> u64 {
     NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// The signaling connection's TCP stream: an underlay socket
+/// ([`underlay::bind_underlay`]), so an exit route never captures it.
+pub type Tcp = underlay::Marked<tokio::net::TcpStream>;
+
 type Writer = Arc<
     Mutex<
         Option<futures_util::stream::SplitSink<
             tokio_tungstenite::WebSocketStream<
-                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+                tokio_tungstenite::MaybeTlsStream<Tcp>,
             >,
             Message,
         >>,
@@ -309,7 +314,7 @@ impl Client {
         let dial = dial?;
         let (far, _) = accept?;
         let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
-            tokio_tungstenite::MaybeTlsStream::Plain(dial),
+            tokio_tungstenite::MaybeTlsStream::Plain(underlay::Marked::unmarked(dial)),
             tokio_tungstenite::tungstenite::protocol::Role::Client,
             None,
         )
@@ -481,7 +486,7 @@ impl Client {
         let dial = dial?;
         let (far, _) = accept?;
         let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
-            tokio_tungstenite::MaybeTlsStream::Plain(dial),
+            tokio_tungstenite::MaybeTlsStream::Plain(underlay::Marked::unmarked(dial)),
             tokio_tungstenite::tungstenite::protocol::Role::Client,
             None,
         )
@@ -656,12 +661,12 @@ pub const UNACKED_BOUND: std::time::Duration = std::time::Duration::from_secs(15
 /// The TCP socket under a websocket, plain or TLS.
 fn tcp_of(
     stream: &tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        tokio_tungstenite::MaybeTlsStream<Tcp>,
     >,
 ) -> Option<&tokio::net::TcpStream> {
     match stream.get_ref() {
-        tokio_tungstenite::MaybeTlsStream::Plain(s) => Some(s),
-        tokio_tungstenite::MaybeTlsStream::Rustls(s) => Some(s.get_ref().0),
+        tokio_tungstenite::MaybeTlsStream::Plain(s) => Some(s.get_ref()),
+        tokio_tungstenite::MaybeTlsStream::Rustls(s) => Some(s.get_ref().0.get_ref()),
         _ => None,
     }
 }
@@ -722,6 +727,27 @@ fn tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
     tls::client_config()
 }
 
+/// The websocket's TCP connection, on an underlay socket: the URL's host,
+/// IPv4 first (many hosts have no route to public IPv6), Nagle off.
+async fn dial_underlay(url: &str) -> Result<Tcp> {
+    let u = url::Url::parse(url).context("signaling URL")?;
+    let host = u.host_str().ok_or_else(|| anyhow!("signaling URL has no host"))?.to_string();
+    let port = u.port_or_known_default().ok_or_else(|| anyhow!("signaling URL has no port"))?;
+    let mut addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port)).await?.collect();
+    addrs.sort_by_key(|a| a.is_ipv6());
+    let mut last = anyhow!("{host} has no address");
+    for a in addrs {
+        match underlay::connect_tcp(a, None).await {
+            Ok(s) => {
+                let _ = s.get_ref().set_nodelay(true);
+                return Ok(s);
+            }
+            Err(e) => last = anyhow::Error::from(e).context(format!("connect {a}")),
+        }
+    }
+    Err(last)
+}
+
 async fn connect_inner(base_url: &str, tx: mpsc::UnboundedSender<Incoming>) -> Result<Client> {
     let url = ws_url(base_url)?;
     let connector = tokio_tungstenite::Connector::Rustls(Arc::new(
@@ -732,10 +758,10 @@ async fn connect_inner(base_url: &str, tx: mpsc::UnboundedSender<Incoming>) -> R
     // high-RTT link the daemon's signaling left at one segment per round trip
     // (2026-11-28 trace, 800 ms RTT) and each event, an offer included, could
     // go out a round trip late.
-    let (stream, _resp) =
-        tokio_tungstenite::connect_async_tls_with_config(&url, None, true, Some(connector))
-            .await
-            .with_context(|| format!("websocket connect to {url}"))?;
+    let tcp = dial_underlay(&url).await.with_context(|| format!("connect to {url}"))?;
+    let (stream, _resp) = tokio_tungstenite::client_async_tls_with_config(url.as_str(), tcp, None, Some(connector))
+        .await
+        .with_context(|| format!("websocket connect to {url}"))?;
     let unacked_bound = tcp_of(&stream).and_then(bound_unacked);
     if let Some(tcp) = tcp_of(&stream) {
         thin_stream(tcp);
@@ -834,7 +860,7 @@ async fn read_loop(
     conn: u64,
     mut reader: futures_util::stream::SplitStream<
         tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            tokio_tungstenite::MaybeTlsStream<Tcp>,
         >,
     >,
     writer: Writer,

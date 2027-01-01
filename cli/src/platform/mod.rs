@@ -2125,6 +2125,24 @@ pub fn network_helper_after_update() {
     }
 }
 
+/// Is stdin a pipe? Only then does its end mean that the program reading
+/// our output went away (a script's /dev/null or a terminal never does).
+/// `add --via code --json` withdraws its code when that pipe closes.
+pub(crate) fn stdin_is_pipe() -> bool {
+    #[cfg(unix)]
+    {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fstat on fd 0 into a zeroed stat buffer.
+        unsafe { libc::fstat(0, &mut st) == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFIFO }
+    }
+    #[cfg(windows)]
+    {
+        // The desktop app's job object ends the command with the window on
+        // Windows; the pipe is not watched here.
+        false
+    }
+}
+
 /// The helpers a release archive carries beside the CLI.
 pub const HELPER_NAMES: [&str; 2] = ["tunlion-touchid", "tunlion-fido"];
 

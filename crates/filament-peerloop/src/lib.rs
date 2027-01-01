@@ -117,7 +117,6 @@ pub mod owner_actions;
 pub mod owner_plan;
 pub mod pair_host;
 pub mod owner_words;
-pub mod own_confirm;
 pub mod petname;
 pub mod present;
 pub mod process;

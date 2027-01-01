@@ -120,6 +120,9 @@ impl Drop for IceSocketToken {
 /// the first peer connection binds anything.
 pub(crate) fn install_ice_census() {
     webrtc::util::conn::census::set_socket_census(ice_socket_token);
+    // And every ICE, STUN and TURN socket webrtc-util binds is an underlay
+    // socket (`underlay::bind_underlay`), held for its life.
+    webrtc::util::conn::census::set_socket_setup(|s| Box::new(crate::underlay::bind_underlay(s)));
 }
 
 /// ICE sockets (see [`IceSocketToken`]) not yet closed.
