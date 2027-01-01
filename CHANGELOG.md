@@ -222,9 +222,12 @@ release build failed and nothing was published under it.
   rules will enforce (a temporary member's access never outlasts its
   membership). Routes and exit nodes stay the owner's to end with
   `tunlion revoke`.
-- Windows desktop: the installer ships the signed Wintun driver DLL, so the
-  overlay runs in kernel mode when tunlion runs as Administrator from an
-  all-users install; it puts tunlion on the command line by default
+- Windows desktop: the installer ships the signed Wintun driver DLL. The
+  kernel overlay needs tunlion running as Administrator from a folder only
+  administrators can change (for now, copied by hand to
+  `C:\Program Files\tunlion`); an elevated tunlion inside the user's profile
+  refuses it and says why, and without it devices are reached through
+  tunlion's own commands. The installer puts tunlion on the command line by default
   (`/NOPATH` opts out, an update keeps the earlier choice) with `tl` beside
   it. The hints no longer send Windows users to `up --install --system`.
 - `tl` comes with the desktop app wherever it puts tunlion on the command
