@@ -69,7 +69,8 @@ pub enum WintunFailure {
 }
 
 pub use crate::mesh::{
-    host_overlay_mode, overlay_mode, KernelRights, OverlayPlatform, OverlayPreference,
+    host_overlay_mode, kernel_overlay_how, overlay_mode, KernelRights, OverlayPlatform,
+    OverlayPreference,
 };
 
 /// Marker in the load error: neither trusted location has a wintun.dll.
@@ -103,19 +104,19 @@ impl WintunFailure {
                 self.command().unwrap_or("")
             ),
             Self::NotElevated => format!(
-                "Run `{}` for the always-on service, or run this shell as Administrator and retry",
-                self.command().unwrap_or("")
+                "The kernel overlay on Windows needs {}",
+                kernel_overlay_how(OverlayPlatform::Windows)
             ),
             Self::Other => String::new(),
         }
     }
 
-    /// The copyable command from [`advice`](Self::advice), when the fix has one.
+    /// The copyable command from [`advice`](Self::advice), when the fix is one
+    /// command. `NotElevated`'s fix is two steps, said by [`kernel_overlay_how`].
     pub fn command(self) -> Option<&'static str> {
         match self {
             Self::DllAbsent => Some("irm https://tunlion.autumated.com/install.ps1 | iex"),
-            Self::NotElevated => Some("tunlion up --install"),
-            Self::Other => None,
+            Self::NotElevated | Self::Other => None,
         }
     }
 }
@@ -170,9 +171,9 @@ mod tests {
         let w = classify_wintun_failure(&raw).expect("a wintun error");
         assert_eq!(w, WintunFailure::NotElevated);
         assert!(w.cause().contains("not elevated"), "{}", w.cause());
-        assert_eq!(w.command(), Some("tunlion up --install"));
-        assert!(w.advice().contains("tunlion up --install"), "{}", w.advice());
-        assert!(w.advice().contains("Administrator"), "{}", w.advice());
+        assert_eq!(w.command(), None);
+        assert!(w.advice().contains(kernel_overlay_how(OverlayPlatform::Windows)), "{}", w.advice());
+        assert!(!w.advice().contains("--install"), "no service exists on Windows: {}", w.advice());
         // The one thing it must NOT say is "the DLL is missing".
         assert!(!w.advice().contains("wintun.dll is missing"), "{}", w.advice());
     }

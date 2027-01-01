@@ -3,7 +3,8 @@
 # - the Send page, from desktop/ui, into desktop/dist;
 # - the sidecars under src-tauri/binaries, named for the target triple: the
 #   CLI, the tray and the popover (Slint), which ships beside the app's main
-#   binary in every package.
+#   binary in every package;
+# - on Windows, wintun.dll (scripts/fetch-wintun.ps1) beside them.
 #
 #   desktop/scripts/stage.sh TUNLION_BIN [TRIPLE]
 #
@@ -35,6 +36,18 @@ cp "$tray_bin" "$bins/tunlion-tray-$triple$ext"
 cp "$popover_bin" "$bins/tunlion-popover-$triple$ext"
 cp "$cli" "$bins/tunlion-$triple$ext"
 chmod +x "$bins"/* 2>/dev/null || true
+
+# Windows: wintun.dll beside tunlion.exe (tauri.windows.conf.json installs it
+# as a resource in the install dir), or the kernel overlay is refused. The
+# same pinned, hash- and signature-checked DLL every Windows package ships:
+# scripts/fetch-wintun.ps1 is the one place it is fetched.
+case "$triple" in
+  *windows*)
+    ps=pwsh; command -v pwsh >/dev/null 2>&1 || ps=powershell
+    "$ps" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpath -w "$here/../scripts/fetch-wintun.ps1")" -Dest "$(cygpath -w "$bins")"
+    [ -f "$bins/wintun.dll" ] || { echo "stage.sh: no wintun.dll in $bins" >&2; exit 1; }
+    ;;
+esac
 
 # macOS: the tray is the main executable of its own helper app,
 # tunlion.app/Contents/Helpers/tunlion-tray.app (tauri.macos.conf.json puts

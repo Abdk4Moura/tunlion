@@ -241,15 +241,7 @@ try {
   if (-not $admin) { throw 'runner is not elevated; the kernel adapter cannot be tested here' }
 
   # Wintun: the same pinned, signature-checked DLL the release ships.
-  $zip = Join-Path $Dl 'wintun.zip'
-  Invoke-WebRequest 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $zip
-  $zh = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-  if ($zh -ne '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51') { throw "wintun zip sha256 $zh" }
-  Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $Dl 'wintun') -Force
-  $dll = Join-Path $Dl 'wintun\wintun\bin\amd64\wintun.dll'
-  $sig = Get-AuthenticodeSignature -LiteralPath $dll
-  if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'WireGuard LLC') { throw "wintun signature $($sig.Status)" }
-  Copy-Item $dll (Join-Path $Inst 'wintun.dll') -Force
+  & (Join-Path $PSScriptRoot 'fetch-wintun.ps1') -Dest $Inst | Out-Null
 
   # The released binary, verified against the release's SHA256SUMS.
   $rel = Join-Path $Dl 'release'

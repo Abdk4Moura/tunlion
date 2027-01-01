@@ -119,6 +119,22 @@ pub fn overlay_mode(platform: OverlayPlatform, rights: KernelRights, preference:
     }
 }
 
+/// What gives this platform the kernel overlay and system-wide device names
+/// (both need the same privilege): the one hint every message prints. On
+/// Windows there is no service yet (#177) and the per-user autostart is not
+/// elevated, so only a daemon started as Administrator has them. Pure.
+pub const fn kernel_overlay_how(platform: OverlayPlatform) -> &'static str {
+    match platform {
+        OverlayPlatform::Linux => "the installed service (`tunlion up --install`, asks for sudo once)",
+        OverlayPlatform::Macos => "the network helper (`tunlion up --install`)",
+        OverlayPlatform::Windows => {
+            "a daemon started as Administrator: `tunlion down`, then `tunlion up --detach` in an Administrator terminal (Windows has no tunlion service yet)"
+        }
+        OverlayPlatform::Android => "the tunlion app's VPN, on in the app",
+        OverlayPlatform::Other => "nothing on this system yet",
+    }
+}
+
 /// The mode for this host with the rights it has now. A build without the
 /// l3 data plane has no kernel TUN backend to unlock.
 pub fn host_overlay_mode(preference: OverlayPreference) -> L3Mode {

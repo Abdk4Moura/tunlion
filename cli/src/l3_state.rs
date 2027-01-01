@@ -165,14 +165,13 @@ pub fn not_ready_note(state: &Value) -> Option<String> {
     ))
 }
 
-/// What the userspace overlay means, plainly, with the exact command that gives
-/// kernel mode. On macOS the network helper; elsewhere the installed service,
-/// which sets up the TUN capability and names (one sudo, asked by the command). Pure.
-pub fn userspace_note(macos: bool) -> String {
+/// What the userspace overlay means, plainly, with what gives kernel mode on
+/// `platform` ([`kernel_overlay_how`], the one hint). Pure.
+pub fn userspace_note(platform: filament_peerloop::mesh::OverlayPlatform) -> String {
     format!(
         "L3 userspace: other apps can't reach devices by name or IP (ping, ssh, a browser); only tunlion's own commands do. \
-         Install the kernel overlay for all apps (kernel mode: {}).",
-        if macos { "tunlion up --install   (installs the network helper)" } else { "tunlion up --install   (asks for sudo once)" }
+         The kernel overlay for all apps comes from {}.",
+        filament_peerloop::mesh::kernel_overlay_how(platform)
     )
 }
 
@@ -213,7 +212,7 @@ pub fn native_notes(state: &Value) -> Vec<String> {
         return notes;
     }
     match state["mode"].as_str() {
-        Some("userspace") => notes.push(userspace_note(cfg!(target_os = "macos"))),
+        Some("userspace") => notes.push(userspace_note(filament_peerloop::mesh::OverlayPlatform::host())),
         Some("kernel") => {
             if let Some(problem) = state["v4Problem"].as_str() {
                 notes.push(format!(
@@ -280,13 +279,17 @@ mod tests {
         let notes = native_notes(&user);
         assert_eq!(notes.len(), 1);
         assert!(notes[0].contains("L3 userspace") && notes[0].contains("by name or IP") && notes[0].contains("tunlion up --install"), "{notes:?}");
-        // The command it names parses as typed (Linux's is the system service).
+        // Every command it names, on every platform, parses as typed.
         use clap::Parser;
-        for macos in [true, false] {
-            let note = userspace_note(macos);
-            let cmd = note.split("kernel mode: ").nth(1).unwrap().split("   (").next().unwrap();
-            let argv: Vec<&str> = cmd.split_whitespace().collect();
-            assert!(crate::Cli::try_parse_from(&argv).is_ok(), "{cmd}");
+        use filament_peerloop::mesh::OverlayPlatform;
+        for platform in [OverlayPlatform::Linux, OverlayPlatform::Macos, OverlayPlatform::Windows] {
+            let note = userspace_note(platform);
+            let cmds: Vec<&str> = note.split('`').skip(1).step_by(2).collect();
+            assert!(!cmds.is_empty(), "{platform:?}: {note}");
+            for cmd in cmds {
+                let argv: Vec<&str> = cmd.split_whitespace().collect();
+                assert!(crate::Cli::try_parse_from(&argv).is_ok(), "{platform:?}: {cmd}");
+            }
         }
         let v4_missing = serde_json::to_value(
             L3Status::ready("kernel").with_v4_problem(Some("IPv4 198.18.194.149 not installed on tunlion0: x".into())),

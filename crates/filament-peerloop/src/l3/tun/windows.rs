@@ -383,9 +383,8 @@ fn address_listed(listing: &str, addr: &str) -> bool {
 /// We can't self-elevate, so guide; the real check is the adapter-create error.
 pub fn ensure_net_admin_for_l3() -> bool {
     eprintln!(
-        "  L3 on Windows needs Administrator (adapter creation) and wintun.dll beside tunlion.exe. \
-         For the always-on service run `tunlion up --install`; for a kernel adapter run this shell \
-         as Administrator."
+        "  L3 on Windows needs wintun.dll beside tunlion.exe and {}.",
+        super::kernel_overlay_how(super::OverlayPlatform::Windows)
     );
     true
 }
