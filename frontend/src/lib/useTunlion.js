@@ -19,6 +19,7 @@ import { devicesLoad, devicesStore, devicesStoreV2, devicesForget, devicesRename
 import { mintWords, mintCreatedNameplate } from './words.js'
 import { loadDeviceName, saveDeviceName, loadOwnerToken, tabUid, currentGeneration, rotateGeneration } from './identity.js'
 import { pakeReady, channelKexApi, PakePairing, parseSpokenCode, splitChosenCode, PAIR_V2_CAPS } from './pairing.js'
+import { OLD_PEER, PEER_REFUSED } from '../net/app/pakePairing.js'
 import { respondToChallenge, deviceKey } from './deviceKey.js'
 
 /// The status line for a peer on another tunlion version (Tunlion.jsx
@@ -1296,7 +1297,7 @@ export function useTunlion() {
       pakeRef.current = null
       pendingPakeRef.current = null
     } else if (p.aborted) {
-      tel('pake-refused', { why: p.aborted })
+      tel('pake-refused', { why: p.aborted === OLD_PEER ? 'old-peer' : p.aborted === PEER_REFUSED ? 'peer-refused' : 'other' })
       setPairStatus(`pairing refused: ${p.aborted}`)
       pakeRef.current = null
       pendingPakeRef.current = null

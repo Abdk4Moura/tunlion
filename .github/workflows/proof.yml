@@ -98,6 +98,8 @@ jobs:
         run: node frontend/src/lib/__tests__/deviceKey.test.mjs
       - name: Browser diagnostics are on until the user turns them off
         run: node frontend/src/lib/__tests__/telOptIn.test.mjs
+      - name: Browser diagnostics carry no names, file names, keys or free text
+        run: node frontend/src/lib/__tests__/telPayload.test.mjs
       - name: Model-check device names (served set, offline memory, verdicts, registration; with mutants and vector drift)
         run: python3 proofs/names_model.py --check
 
