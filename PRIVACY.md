@@ -1,6 +1,6 @@
 # Tunlion privacy statement
 
-Effective date: 2026-12-31
+Effective date: 2027-01-01
 
 ## What tunlion is
 
