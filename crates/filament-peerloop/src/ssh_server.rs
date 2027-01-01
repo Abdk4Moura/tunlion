@@ -74,8 +74,9 @@ pub trait SshHost: Send + Sync {
     fn user_drop_unavailable(&self, drop_to: &Option<String>) -> bool;
     /// Start `argv` on a pseudoterminal, or say why not.
     fn open_terminal(&self, argv: &[String], cols: u16, rows: u16, term: &str) -> Result<Terminal, String>;
-    /// The system's sftp-server program, if this machine has one.
-    fn sftp_server(&self) -> Option<PathBuf>;
+    /// The system's sftp-server program, if this machine has one. Reads the
+    /// disk: called on a blocking thread.
+    fn sftp_server_blocking(&self) -> Option<PathBuf>;
     /// The one sentence a refused client is shown: who (`who`, this device's
     /// name for `peer`), as which account (`named`: the login asked for it by
     /// name; else it is the default), why (the refusal's words, the ones
@@ -237,8 +238,10 @@ fn unmapped(a: IpAddr) -> IpAddr {
 /// the caller drops this future). `Err` says why it could not start.
 #[cfg(feature = "mesh")]
 pub async fn serve(tunnel: Arc<dyn MeshTunnel>, served: Arc<Served>) -> Result<(), String> {
-    let expect = served.host.overlay_pubkey()?;
-    let key = host_key(&served.ssh.device_key_pkcs8()?, &expect)?;
+    let s = served.clone();
+    let key = crate::sim_rt::run_blocking(move || host_key(&s.ssh.device_key_pkcs8()?, &s.host.overlay_pubkey()?))
+        .await
+        .map_err(|e| e.to_string())??;
     let listener = tunnel.capture_listen(SSH_PORT).await?;
     served.log.say(&format!("  ssh on the overlay: port {SSH_PORT}, as this device's grants allow"));
     let config = Arc::new(config(key));
@@ -306,9 +309,16 @@ impl Who {
         .unwrap_or_else(|_| Err(Refusal::new(Code::Busy, Some(self.peer.name.clone()))))
     }
 
-    fn sentence(&self, r: &Refusal) -> String {
-        let (account, named) = crate::shell::admit::ssh_account_asked(&self.served.host.daemon_account(), &self.user, &lend());
-        self.served.ssh.refusal_sentence(r, &self.peer.key, &self.peer.name, &account, named)
+    /// The sentence for `r` (the host reads its stores for the remedy: off
+    /// the async threads).
+    async fn sentence(&self, r: &Refusal) -> String {
+        let (me, owned) = (self.clone(), r.clone());
+        crate::sim_rt::run_blocking(move || {
+            let (account, named) = crate::shell::admit::ssh_account_asked(&me.served.host.daemon_account(), &me.user, &lend());
+            me.served.ssh.refusal_sentence(&owned, &me.peer.key, &me.peer.name, &account, named)
+        })
+        .await
+        .unwrap_or_else(|_| format!("tunlion: refused: {}", r.reason))
     }
 
     fn log_refused(&self, what: &str, r: &Refusal) {
@@ -501,7 +511,7 @@ async fn watch(who: Who, handle: russh::server::Handle) {
         match who.admit().await {
             Err(r) if r.code != Code::Busy => {
                 who.log_refused("session", &r);
-                let _ = handle.disconnect(Disconnect::ByApplication, who.sentence(&r), String::new()).await;
+                let _ = handle.disconnect(Disconnect::ByApplication, who.sentence(&r).await, String::new()).await;
                 return;
             }
             _ => {}
@@ -560,13 +570,19 @@ async fn session_channel(channel: Channel<Msg>, who: Who) {
         Ok(l) => l,
         Err(r) => {
             who.log_refused("login", &r);
-            refuse(&tx, &who.sentence(&r), 1, raw).await;
+            refuse(&tx, &who.sentence(&r).await, 1, raw).await;
             return;
         }
     };
     who.served.log.say(&format!("ssh: {} logged in as {}", who.peer.name, login.account));
     match (start, pty) {
-        (Start::Sftp, _) => match who.served.ssh.sftp_server() {
+        (Start::Sftp, _) => match crate::sim_rt::run_blocking({
+            let ssh = who.served.ssh.clone();
+            move || ssh.sftp_server_blocking()
+        })
+        .await
+        .unwrap_or_default()
+        {
             Some(p) => run_exec(rx, tx, &who, &login, vec![p.to_string_lossy().into_owned()], early, early_eof).await,
             None => {
                 let s = format!("tunlion: {} has no sftp-server, so sftp and scp cannot run there; `scp -O` copies through the shell instead", who.served.host.machine_label());
@@ -581,11 +597,15 @@ async fn session_channel(channel: Channel<Msg>, who: Who) {
             run_terminal(rx, tx, &who, &login, &cmd, (term, cols, rows), early).await
         }
         (Start::Shell, None) => {
-            let argv = ShellHost::new(&account_shell(&who, &login)).interactive_args();
+            let (w, drop) = (who.clone(), login.drop_to());
+            let shell = crate::sim_rt::run_blocking(move || account_shell_blocking(&w, &drop)).await.unwrap_or_else(|_| vec!["/bin/sh".to_string()]);
+            let argv = ShellHost::new(&shell).interactive_args();
             run_exec(rx, tx, &who, &login, argv, early, early_eof).await
         }
         (Start::Exec(cmd), None) => {
-            let argv = ShellHost::new(&account_shell(&who, &login)).exec_cmd_args(&cmd);
+            let (w, drop) = (who.clone(), login.drop_to());
+            let shell = crate::sim_rt::run_blocking(move || account_shell_blocking(&w, &drop)).await.unwrap_or_else(|_| vec!["/bin/sh".to_string()]);
+            let argv = ShellHost::new(&shell).exec_cmd_args(&cmd);
             run_exec(rx, tx, &who, &login, argv, early, early_eof).await
         }
     }
@@ -596,10 +616,10 @@ fn clamp_size(n: u32) -> u16 {
     u16::try_from(n).unwrap_or(u16::MAX)
 }
 
-/// The shell a command runs under for `login`, as sshd picks it: the
-/// account's login shell, else the shell a terminal here runs.
-fn account_shell(who: &Who, login: &Login) -> Vec<String> {
-    let drop = login.drop_to();
+/// The shell a command runs under for the user drop `drop`, as sshd picks
+/// it: the account's login shell, else the shell a terminal here runs. Reads
+/// the password database and settings.
+fn account_shell_blocking(who: &Who, drop: &Option<String>) -> Vec<String> {
     let process = who.served.ssh.exec_process();
     match process.user_context(drop.as_deref()).ok().and_then(|u| u.shell).filter(|s| !s.is_empty()) {
         Some(shell) => vec![shell],
@@ -728,10 +748,14 @@ async fn run_terminal(
     (term, cols, rows): (String, u16, u16),
     early: Vec<u8>,
 ) {
-    let shell = ShellHost::new(&who.served.ssh.shell_argv(&login.drop_to()));
-    let argv = if cmd.is_empty() { shell.interactive_args() } else { shell.exec_cmd_args(cmd) };
     let ssh = who.served.ssh.clone();
-    let opened = crate::sim_rt::run_blocking(move || ssh.open_terminal(&argv, cols, rows, &term))
+    let (drop, cmd) = (login.drop_to(), cmd.to_string());
+    let opened = crate::sim_rt::run_blocking(move || {
+        // The terminal's shell policy reads the settings: here, off the workers.
+        let shell = ShellHost::new(&ssh.shell_argv(&drop));
+        let argv = if cmd.is_empty() { shell.interactive_args() } else { shell.exec_cmd_args(&cmd) };
+        ssh.open_terminal(&argv, cols, rows, &term)
+    })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
     let Terminal { mut output, mut input, mut control } = match opened {
@@ -813,7 +837,7 @@ async fn forward_local(channel: Channel<Msg>, reply: ChannelOpenHandle, who: Who
     };
     if let Err(r) = who.admit().await {
         who.log_refused("forward", &r);
-        reply.reject(refuse_open(who.sentence(&r))).await;
+        reply.reject(refuse_open(who.sentence(&r).await)).await;
         return;
     }
     let mut stream = None;

@@ -51,7 +51,7 @@ impl SshHost for CliSsh {
         let (output, input, control) = crate::platform::pty::spawn_shell(argv, cols, rows, term)?;
         Ok(Terminal { output, input, control: Box::new(Control(control)) })
     }
-    fn sftp_server(&self) -> Option<PathBuf> {
+    fn sftp_server_blocking(&self) -> Option<PathBuf> {
         SFTP_SERVERS.iter().map(PathBuf::from).find(|p| p.is_file())
     }
     fn refusal_sentence(&self, refusal: &Refusal, peer: &[u8; 32], who: &str, account: &str, named: bool) -> String {
