@@ -2130,7 +2130,7 @@ pub async fn nc_cmd(server: &str, peer: &crate::device_names::DeviceAddr, rport:
             }
             // The daemon's own no (no warm link), or no daemon: the cold
             // path below is the other way, with its own words on failure.
-            crate::ctl::DaemonReply::Refused(crate::ctl::DaemonNo::Daemon(_)) | crate::ctl::DaemonReply::NoAnswer(_) => {}
+            crate::ctl::DaemonReply::Refused(crate::ctl::DaemonNo::NoLink(_) | crate::ctl::DaemonNo::Daemon(_)) | crate::ctl::DaemonReply::NoAnswer(_) => {}
         }
     }
     // Bound the connect so an unreachable peer fails with a clear message
@@ -2691,7 +2691,7 @@ pub async fn forward_cmd(
             }
             // The daemon holds no link to ask through, or gave no answer: the
             // port is not known yet; the link line below says which.
-            crate::ctl::DaemonReply::Refused(crate::ctl::DaemonNo::Daemon(_)) | crate::ctl::DaemonReply::NoAnswer(_) => ForwardTarget::Open,
+            crate::ctl::DaemonReply::Refused(crate::ctl::DaemonNo::NoLink(_) | crate::ctl::DaemonNo::Daemon(_)) | crate::ctl::DaemonReply::NoAnswer(_) => ForwardTarget::Open,
         };
         let linked = match crate::ctl::try_ping(peer.address_form()).await {
             crate::ctl::DaemonReply::Answered(facts) => {
@@ -2903,7 +2903,7 @@ pub async fn forward_cmd(
                 }
                 // The daemon's own no (no warm link) or no answer: the
                 // cold fallback below is the other way.
-                crate::ctl::DaemonReply::Refused(crate::ctl::DaemonNo::Daemon(_)) | crate::ctl::DaemonReply::NoAnswer(_) => {
+                crate::ctl::DaemonReply::Refused(crate::ctl::DaemonNo::NoLink(_) | crate::ctl::DaemonNo::Daemon(_)) | crate::ctl::DaemonReply::NoAnswer(_) => {
                     // A peer that cut this device (revoke, freeze, removal) told
                     // the daemon why, typed, as it dropped the link: that is its
                     // answer, and policy ends the forward exactly as a refused
@@ -3019,7 +3019,7 @@ async fn watch_daemon_link(act: ForwardActivity, linked: bool, probed_at_start: 
                         }
                         // No link to ask through, or no answer: the port
                         // stays unknown (`Silent`), never "refused".
-                        crate::ctl::DaemonReply::Refused(crate::ctl::DaemonNo::Daemon(_)) | crate::ctl::DaemonReply::NoAnswer(_) => {
+                        crate::ctl::DaemonReply::Refused(crate::ctl::DaemonNo::NoLink(_) | crate::ctl::DaemonNo::Daemon(_)) | crate::ctl::DaemonReply::NoAnswer(_) => {
                             ForwardProbe::Silent
                         }
                     };

@@ -330,10 +330,18 @@ impl Req {
         self.sock
     }
 
-    /// Decline (no warm link / not permitted); the client falls back to a
-    /// fresh establish. Best-effort; the socket drops on return.
+    /// Decline with this daemon's own no (not permitted, unknown, failed).
+    /// Best-effort; the socket drops on return.
     pub async fn reject(self, err: &str) {
         self.reject_with(serde_json::json!({ "ok": false, "err": err })).await;
+    }
+
+    /// Decline because this daemon holds no usable link for the request (no
+    /// warm link, no warm path, the link went unresponsive): a MISS, marked
+    /// `"miss": true`, so a client that has another way (a cold dial) takes
+    /// it on this answer alone and never on any other no.
+    pub async fn reject_miss(self, err: &str) {
+        self.reject_with(serde_json::json!({ "ok": false, "err": err, "miss": true })).await;
     }
 
     /// Decline with the peer's refusal: its words (`refused: <words>`) and the

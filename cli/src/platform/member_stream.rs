@@ -79,7 +79,7 @@ pub(crate) async fn open(peer: &str, open: &Value, after: impl FnOnce(&Value) ->
     match crate::ctl::try_stream(peer, open).await {
         // The daemon's own no (it holds no link): the caller may use another
         // way if the peer has one.
-        DaemonReply::Refused(DaemonNo::Daemon(why)) => Opened::NoPath(why),
+        DaemonReply::Refused(DaemonNo::NoLink(why) | DaemonNo::Daemon(why)) => Opened::NoPath(why),
         DaemonReply::NoAnswer(why) => Opened::NoPath(why.sentence().to_string()),
         DaemonReply::Refused(DaemonNo::Peer(said)) => Opened::Refused(crate::refusal::from_client(said)),
         DaemonReply::Answered((mut sock, ack)) => {

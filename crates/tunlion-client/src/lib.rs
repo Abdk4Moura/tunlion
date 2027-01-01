@@ -57,22 +57,29 @@ impl PeerRefusal {
     }
 }
 
-/// Why the daemon said no to an open: the PEER's refusal (definitive: the
-/// peer answered, a cold retry would only ask again) or the daemon's own words
-/// (no warm path, link unresponsive).
+/// Why the daemon said no to a request over its links: the PEER's refusal
+/// (definitive: the peer answered, a cold retry would only ask again), the
+/// daemon's MISS (it holds no usable link: no warm link, no warm path, the
+/// link went unresponsive; the one answer on which a caller with another way
+/// takes it), or the daemon's own other no (unknown peer, not permitted, a
+/// failure), which is final.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonNo {
     Peer(PeerRefusal),
+    NoLink(String),
     Daemon(String),
 }
 
 impl DaemonNo {
     /// A daemon's `{"ok":false,"err":..,"code":..}` reply. The peer's refusals
     /// are the replies whose `err` is `refused: <words>`.
+    /// A miss is the reply's typed `"miss": true` (`Req::reject_miss`),
+    /// never read out of its words.
     pub(crate) fn from_reply(v: &serde_json::Value) -> DaemonNo {
         let err = v["err"].as_str().unwrap_or("rejected");
         match err.strip_prefix("refused:") {
             Some(words) => DaemonNo::Peer(PeerRefusal::with_parts(words.trim(), v)),
+            None if v["miss"].as_bool() == Some(true) => DaemonNo::NoLink(err.to_string()),
             None => DaemonNo::Daemon(err.to_string()),
         }
     }
@@ -89,7 +96,7 @@ impl std::fmt::Display for DaemonNo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DaemonNo::Peer(r) => f.write_str(&r.reason),
-            DaemonNo::Daemon(words) => f.write_str(words),
+            DaemonNo::NoLink(words) | DaemonNo::Daemon(words) => f.write_str(words),
         }
     }
 }
@@ -535,7 +542,7 @@ mod imp {
         /// or its refusal relayed whole (`denied`). `Refused` is the daemon's
         /// own no (no link, or [`crate::HELD_NO_ANSWER`]'s hold); `NoAnswer`
         /// is why nothing came. Bounded: a hung peer must not stall ssh.
-        pub async fn try_bootstrap(&self, peer: &str, ssh_port: u16, account: Option<&str>) -> DaemonReply<Value> {
+        pub async fn try_bootstrap(&self, peer: &str, ssh_port: u16, account: Option<&str>) -> DaemonReply<Value, DaemonNo> {
             if reuse_disabled() {
                 return DaemonReply::NoAnswer(NoAnswer::NotUsed);
             }
@@ -548,7 +555,7 @@ mod imp {
                 Ok((_, v)) if v["ok"].as_bool() == Some(true) || v["denied"].as_bool() == Some(true) => {
                     DaemonReply::Answered(v)
                 }
-                Ok((_, v)) => DaemonReply::Refused(refusal_words(&v)),
+                Ok((_, v)) => DaemonReply::Refused(DaemonNo::from_reply(&v)),
             }
         }
 
@@ -1017,5 +1024,25 @@ mod tests {
         let r = Client::at(&p).forward_probe("box", 22).await;
         assert_eq!(r, DaemonReply::Refused(DaemonNo::Peer(PeerRefusal::plain("not allowed"))));
         assert_eq!(parsed(srv.await.unwrap()), json!({"op": "open", "peer": "box", "rport": 22}));
+    }
+
+    /// A miss is the reply's typed `miss`, not its words: the same words
+    /// without it are the daemon's own no, which no caller falls back on.
+    #[tokio::test]
+    async fn a_miss_is_typed_apart_from_the_daemons_own_no() {
+        let p = scratch_sock("miss");
+        let srv = one_shot(&p, "{\"ok\":false,\"err\":\"no warm link to that peer\",\"miss\":true}\n").await;
+        assert_eq!(
+            Client::at(&p).try_bootstrap("box", 22, None).await,
+            DaemonReply::Refused(DaemonNo::NoLink("no warm link to that peer".into()))
+        );
+        srv.await.unwrap();
+        let p = scratch_sock("own-no");
+        let srv = one_shot(&p, "{\"ok\":false,\"err\":\"no warm link to that peer\"}\n").await;
+        assert_eq!(
+            Client::at(&p).try_bootstrap("box", 22, None).await,
+            DaemonReply::Refused(DaemonNo::Daemon("no warm link to that peer".into()))
+        );
+        srv.await.unwrap();
     }
 }

@@ -952,7 +952,7 @@ async fn try_warm_pty(
         }
         // The daemon's own no (no warm path) or no answer from it: the cold
         // path is the other way, with its own words when it fails.
-        crate::ctl::DaemonReply::Refused(crate::ctl::DaemonNo::Daemon(_)) | crate::ctl::DaemonReply::NoAnswer(_) => return None,
+        crate::ctl::DaemonReply::Refused(crate::ctl::DaemonNo::NoLink(_) | crate::ctl::DaemonNo::Daemon(_)) | crate::ctl::DaemonReply::NoAnswer(_) => return None,
     };
     if let Some(from) = resume_from {
         crate::ui::debug(&format!(
