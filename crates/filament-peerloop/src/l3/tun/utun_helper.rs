@@ -121,21 +121,38 @@ pub const DNS_KEY_BARE: &str = "State:/Network/Service/autumated.tunlion.utun-he
 pub enum Gateway {
     Via(String),
     Interface(String),
+    /// The scoped default route of the physical interface `iface` (through
+    /// `via`, or straight out of it): what a socket bound to that interface
+    /// (`IP_BOUND_IF`, tunlion's own underlay sockets) routes by while the
+    /// split halves capture everything else. macOS keeps one only for some
+    /// interfaces; without it a bound socket finds no route at all (ENETUNREACH).
+    Scoped { iface: String, via: Option<String> },
 }
 
 impl Gateway {
     /// The `route` arguments naming it.
     fn route_args(&self) -> Vec<String> {
         match self {
-            Gateway::Via(g) => vec![g.clone()],
-            Gateway::Interface(i) => vec!["-interface".into(), i.clone()],
+            Gateway::Via(g) | Gateway::Scoped { via: Some(g), .. } => vec![g.clone()],
+            Gateway::Interface(i) | Gateway::Scoped { iface: i, via: None } => vec!["-interface".into(), i.clone()],
         }
     }
 
     /// Does it leave through `dev`?
     pub fn through(&self, dev: &str) -> bool {
-        matches!(self, Gateway::Interface(i) if i == dev)
+        matches!(self, Gateway::Interface(i) | Gateway::Scoped { iface: i, .. } if i == dev)
     }
+}
+
+/// The scoped default route of `iface` for one family, as a pin: held by the
+/// session with the split halves, removed with them. Pure.
+pub fn scoped_default(v6: bool, iface: &str, gw: &Gateway) -> Pin {
+    let net: Prefix = if v6 { "::/0" } else { "0.0.0.0/0" }.parse().expect("built-in prefix");
+    let via = match gw {
+        Gateway::Via(g) => Some(g.clone()),
+        _ => None,
+    };
+    Pin { net, gw: Gateway::Scoped { iface: iface.to_string(), via } }
 }
 
 /// One installed exit pin: the prefix and the gateway it was pinned to.
@@ -193,7 +210,9 @@ pub fn pin_route_args(add: bool, pin: &Pin) -> Vec<String> {
         if add { "add" } else { "delete" }.into(),
         if pin.net.addr.is_ipv4() { "-inet" } else { "-inet6" }.into(),
     ];
-    if host {
+    if let Gateway::Scoped { iface, .. } = &pin.gw {
+        args.extend(["-ifscope".to_string(), iface.clone(), "default".to_string()]);
+    } else if host {
         args.extend(["-host".to_string(), pin.net.addr.to_string()]);
     } else {
         args.extend(["-net".to_string(), pin.net.to_string()]);
@@ -208,6 +227,10 @@ pub fn pin_route_args(add: bool, pin: &Pin) -> Vec<String> {
 pub fn repins(pins: &[Pin], gw4: Option<&Gateway>, gw6: Option<&Gateway>) -> Vec<(Pin, Pin)> {
     pins.iter()
         .filter_map(|p| {
+            // A scoped default moves with its interface (`exit check`).
+            if matches!(p.gw, Gateway::Scoped { .. }) {
+                return None;
+            }
             let now = if p.net.addr.is_ipv4() { gw4 } else { gw6 }?;
             (*now != p.gw).then(|| (p.clone(), Pin { net: p.net, gw: now.clone() }))
         })
@@ -220,6 +243,7 @@ pub fn pins_record(pins: &[Pin]) -> String {
         .map(|p| match &p.gw {
             Gateway::Via(g) => format!("{} via {g}\n", p.net),
             Gateway::Interface(i) => format!("{} interface {i}\n", p.net),
+            Gateway::Scoped { iface, via } => format!("{} scoped {iface} {}\n", p.net, via.as_deref().unwrap_or("-")),
         })
         .collect()
 }
@@ -229,6 +253,10 @@ pub fn parse_pins_record(text: &str) -> Vec<Pin> {
     text.lines()
         .filter_map(|l| {
             let w: Vec<&str> = l.split_whitespace().collect();
+            if let [net, "scoped", iface, via] = w[..] {
+                let via = (via != "-").then(|| via.to_string());
+                return Some(Pin { net: net.parse().ok()?, gw: Gateway::Scoped { iface: iface.to_string(), via } });
+            }
             let [net, kind, gw] = w[..] else { return None };
             let net: Prefix = net.parse().ok()?;
             let gw = match kind {
@@ -1246,6 +1274,11 @@ mod shell {
 
     /// The system default route's gateway for one family, read now.
     fn default_gateway(v6: bool) -> Result<Option<Gateway>> {
+        Ok(default_route(v6)?.map(|(gw, _)| gw))
+    }
+
+    /// The system default route of one family: its gateway and interface.
+    fn default_route(v6: bool) -> Result<Option<(Gateway, String)>> {
         let mut c = crate::l3::command("/sbin/route");
         c.args(["-n", "get"]);
         if v6 {
@@ -1256,7 +1289,25 @@ mod shell {
         if !out.status.success() {
             return Ok(None);
         }
-        Ok(parse_route_get(&String::from_utf8_lossy(&out.stdout)))
+        let text = String::from_utf8_lossy(&out.stdout);
+        Ok(parse_route_get(&text).zip(parse_route_interface(&text)))
+    }
+
+    /// Give the physical interface a scoped default route for `v6`, owned by
+    /// this connection (a pin), unless one stands already.
+    fn ensure_scoped_default(conn: u64, name: &str, v6: bool) -> Result<(), String> {
+        let e = |e: anyhow::Error| format!("{e:#}");
+        let (gw, iface) = default_route(v6).map_err(e)?.ok_or_else(|| "no default route to keep tunlion's own traffic on".to_string())?;
+        if iface == name {
+            return Err(format!("the default route leaves through {name} itself"));
+        }
+        let pin = scoped_default(v6, &iface, &gw);
+        let ours = ownership().live_for(conn).is_some_and(|l| l.pins.contains(&pin));
+        if route_pin(true, &pin).map_err(e)? || ours {
+            ownership().add_pin(conn, pin)?;
+            record_pins_blocking();
+        }
+        Ok(())
     }
 
     /// Remove [`EXIT_PINS`]: every pin it named is gone.
@@ -1323,6 +1374,12 @@ mod shell {
                 Ok(None)
             }
             ExitRequest::On { v4, v6 } => {
+                // First a scoped default route for the physical interface of
+                // each family: the route tunlion's own bound sockets take once
+                // the halves capture everything else.
+                for fam in [v4.then_some(false), v6.then_some(true)].into_iter().flatten() {
+                    ensure_scoped_default(conn, name, fam)?;
+                }
                 for half in crate::l3::exit_route::split_halves(v4, v6) {
                     let net: Prefix = half.parse()?;
                     super::super::macos::route(true, &half, name).map_err(e)?;
@@ -1388,8 +1445,29 @@ mod shell {
                 // back on the same gateway) goes back.
                 let table = routing_table().map_err(e)?;
                 let pins = ownership().live_for(conn).map(|l| l.pins.clone()).unwrap_or_default();
-                for pin in pins.iter().filter(|p| !table.iter().any(|(r, dev)| *r == p.net && dev != name)) {
-                    route_pin(true, pin).map_err(e)?;
+                for pin in pins.iter().filter(|p| !matches!(p.gw, Gateway::Scoped { .. })) {
+                    if !table.iter().any(|(r, dev)| *r == pin.net && dev != name) {
+                        route_pin(true, pin).map_err(e)?;
+                    }
+                }
+                // The scoped default follows the physical interface and its
+                // gateway (put back too when the system dropped it).
+                for old in pins.iter().filter(|p| matches!(p.gw, Gateway::Scoped { .. })) {
+                    let v6 = old.net.addr.is_ipv6();
+                    let now = default_route(v6).map_err(e)?.map(|(gw, iface)| scoped_default(v6, &iface, &gw));
+                    match now {
+                        Some(now) if now != *old && !now.gw.through(name) => {
+                            let _ = route_pin(false, old);
+                            ownership().take_pin(conn, old.net)?;
+                            if route_pin(true, &now).map_err(e)? {
+                                ownership().add_pin(conn, now)?;
+                            }
+                            record_pins_blocking();
+                        }
+                        _ => {
+                            let _ = route_pin(true, old);
+                        }
+                    }
                 }
                 Ok(None)
             }
@@ -2598,18 +2676,21 @@ ff00::/8                                ::1                                     
         drop(b);
     }
 
-    /// `exit` requests parse strictly and validate to exactly public host
-    /// pins, the private ranges, the split halves, off and check, after open.
+    /// `exit` requests parse strictly and validate to exactly the private
+    /// ranges as pins, the split halves, off and check, after open. No host
+    /// pin: tunlion's own sockets are bound, not listed.
     #[test]
     fn exit_requests_are_strict() {
         let (own, addrs, subnets) = (vec![a(ME6)], vec![a(ME6)], Vec::new());
         let h = host(&own, &addrs, &subnets);
-        for ok in ["exit pin 162.35.114.254/32", "exit pin 2606:4700::1/128", "exit pin 10.0.0.0/8", "exit unpin 192.168.0.0/16", "exit on 4", "exit on 6", "exit on 46", "exit off", "exit check"] {
+        for ok in ["exit pin 10.0.0.0/8", "exit pin 172.16.0.0/12", "exit unpin 192.168.0.0/16", "exit on 4", "exit on 6", "exit on 46", "exit off", "exit check"] {
             let req = parse(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
             assert_eq!(validate(&req, true, &h), Ok(()), "{ok}");
             assert_eq!(validate(&req, false, &h), Err("open first".into()), "{ok}");
         }
         for refused in [
+            "exit pin 162.35.114.254/32",
+            "exit pin 2606:4700::1/128",
             "exit pin 192.168.0.5/32",
             "exit pin 10.9.0.0/16",
             "exit pin 8.8.0.0/16",
@@ -2626,7 +2707,7 @@ ff00::/8                                ::1                                     
             let err = validate(&parse(refused).unwrap(), true, &closed).unwrap_err();
             assert!(err.contains("not allowed") && err.contains("tunlion up --install"), "{refused}: {err}");
         }
-        for still in ["exit off", "exit check", "exit unpin 162.35.114.254/32"] {
+        for still in ["exit off", "exit check", "exit unpin 10.0.0.0/8"] {
             assert_eq!(validate(&parse(still).unwrap(), true, &closed), Ok(()), "{still}: taking down is always allowed");
         }
         for bad in ["exit on", "exit on 5", "exit pin 1.2.3.4/24", "exit pin 1.2.3.4", "exit", "exit off now", "exit via 1.2.3.4/32 192.168.0.1"] {
@@ -2788,5 +2869,20 @@ ff00::/8                                ::1                                     
         assert_eq!(parse_route_interface(v4).as_deref(), Some("en0"));
         let half = "destination: 0.0.0.0\n       mask: 128.0.0.0\n  interface: utun6\n";
         assert_eq!(parse_route_interface(half), None, "a split half is never the physical interface");
+    }
+
+    /// The scoped default route a bound socket needs: `-ifscope <if>
+    /// default <gateway>`, recorded and read back like any pin, and never
+    /// moved by the plain gateway comparison.
+    #[test]
+    fn the_scoped_default_is_a_pin_of_its_own() {
+        let pin = scoped_default(false, "en0", &Gateway::Via("192.168.64.1".into()));
+        assert_eq!(pin_route_args(true, &pin), ["-q", "-n", "add", "-inet", "-ifscope", "en0", "default", "192.168.64.1"]);
+        let link = scoped_default(true, "en0", &Gateway::Interface("en0".into()));
+        assert_eq!(pin_route_args(false, &link), ["-q", "-n", "delete", "-inet6", "-ifscope", "en0", "default", "-interface", "en0"]);
+        let rec = pins_record(&[pin.clone(), link.clone()]);
+        assert_eq!(parse_pins_record(&rec), vec![pin.clone(), link]);
+        assert!(repins(&[pin.clone()], Some(&Gateway::Via("10.0.0.1".into())), None).is_empty());
+        assert!(pin.gw.through("en0") && !pin.gw.through("utun6"));
     }
 }

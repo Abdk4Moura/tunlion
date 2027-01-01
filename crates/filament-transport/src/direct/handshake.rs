@@ -460,10 +460,11 @@ pub(crate) fn bind_endpoint_on(port: u16) -> Result<(Endpoint, u16)> {
 /// and the endpoint dials with the direct client config.
 pub fn counted_endpoint(socket: std::net::UdpSocket, server: Option<quinn::ServerConfig>) -> Result<Endpoint> {
     socket.set_nonblocking(true).context("set nonblocking")?;
-    crate::underlay::bind_underlay(&socket);
+    let underlay = crate::underlay::bind_underlay(&socket);
     let port = socket.local_addr().context("socket local addr")?.port();
     let runtime = quinn::default_runtime().ok_or_else(|| anyhow::anyhow!("no async runtime found"))?;
     let counted = Arc::new(CountedSocket {
+        _underlay: underlay,
         inner: runtime.wrap_udp_socket(socket)?,
         _token: crate::live::SocketToken::new(port),
     });
@@ -476,6 +477,8 @@ pub fn counted_endpoint(socket: std::net::UdpSocket, server: Option<quinn::Serve
 /// the socket, once the endpoint and every connection on it have let go.
 #[derive(Debug)]
 struct CountedSocket {
+    /// Before `inner`: dropped before the socket can close.
+    _underlay: crate::underlay::UnderlayToken,
     inner: Arc<dyn quinn::AsyncUdpSocket>,
     _token: crate::live::SocketToken,
 }

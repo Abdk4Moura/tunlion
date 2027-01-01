@@ -347,7 +347,9 @@ pub fn method_name(m: Method) -> &'static str {
 
 /// One allocation's client. Owns its socket, connected to the TURN server.
 pub struct TurnClient {
-    sock: UdpSocket,
+    /// An underlay socket with its token, which travels with it (into the
+    /// relay socket, `into_parts`) for the socket's whole life.
+    sock: crate::underlay::Marked<UdpSocket>,
     server: SocketAddr,
     session: Session,
     inbound: VecDeque<Inbound>,
@@ -366,7 +368,7 @@ impl TurnClient {
         .parse()
         .expect("literal");
         let sock = UdpSocket::bind(bind).await.map_err(io)?;
-        crate::underlay::bind_underlay(&sock);
+        let sock = crate::underlay::Marked::new(crate::underlay::bind_underlay(&sock), sock);
         sock.connect(server).await.map_err(io)?;
         Ok(TurnClient {
             sock,
@@ -391,7 +393,7 @@ impl TurnClient {
     /// Give up the socket and the authenticated session (after an Allocate),
     /// with any peer packets that arrived during the transactions: the relay
     /// socket carries on with them.
-    pub fn into_parts(self) -> (UdpSocket, Session, Vec<Inbound>) {
+    pub fn into_parts(self) -> (crate::underlay::Marked<UdpSocket>, Session, Vec<Inbound>) {
         (self.sock, self.session, self.inbound.into())
     }
 

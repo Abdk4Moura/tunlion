@@ -1510,7 +1510,7 @@ pub use resolve::{SIGNALING_DNS_CACHE_FILE, signaling_dns_cache_path};
 mod signaling;
 use resolve::{host_port_from_url, resolve_warm};
 pub use resolve::{
-    context_ice, fetch_auto_room, fetch_config, http_get_json, ice_with_stun, is_stun_only, relay_urls, stun_list, stun_only_config,
+    context_ice, fetch_auto_room, fetch_config, http_get_json, ice_with_stun, is_stun_only, stun_list, stun_only_config,
     ServerConfig, DEFAULT_STUN, STUN_NONE,
 };
 pub use signaling::{
