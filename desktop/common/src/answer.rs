@@ -185,20 +185,19 @@ pub struct ExtendRequest {
     pub key: Option<String>,
 }
 
-/// The `--for` window that moves `req`'s end an hour past where it is,
-/// from a fresh read; None when the press is too old or nothing of that
-/// device and capability ends soon any more. Pure.
-pub fn extend_window(req: &ExtendRequest, fresh: Option<&RequestsReport>, now: u64) -> Option<String> {
+/// The device key `grants extend` takes for `req`, from a fresh read: the
+/// end it names is still coming and the CLI can move it. None when the press
+/// is too old, it names no key (a device is never found by its name), or
+/// that end is gone or cannot move. Pure.
+pub fn extend_key(req: &ExtendRequest, fresh: Option<&RequestsReport>, now: u64) -> Option<String> {
     if now.saturating_sub(req.at) > MAX_AGE_SECS || req.at > now + MAX_AGE_SECS {
         return None;
     }
-    let same = |e: &crate::api_types::EndingSoon| match &req.key {
-        Some(k) => e.key.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(k)),
-        None => e.name == req.extend,
-    };
-    let e = fresh?.ending_soon.iter().find(|e| same(e) && (e.cap.as_deref() == Some(req.capability.as_str()) || (e.cap.is_none() && e.caps.contains(&req.capability))))?;
-    let mins = e.ends.checked_sub(now)?.div_ceil(60);
-    Some(format!("{}m", mins + 60))
+    let key = req.key.as_deref()?;
+    let e = fresh?.ending_soon.iter().find(|e| {
+        e.key.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(key)) && (e.cap.as_deref() == Some(req.capability.as_str()) || (e.cap.is_none() && e.caps.contains(&req.capability)))
+    })?;
+    (e.ends > now && e.extends_to.is_some()).then(|| key.to_string())
 }
 
 /// What the CLI's reply means. `cli` is its exit code and what it printed
@@ -401,28 +400,29 @@ mod tests {
     fn extend_moves_only_an_end_still_coming_by_an_hour() {
         let fresh: RequestsReport = serde_json::from_value(serde_json::json!({
             "api_version": 1, "ok": true, "verb": "requests", "devices": {"online": 1, "total": 1}, "asks": [],
-            "ending_soon": [{"name": "sam", "cap": "transfer", "caps": ["transfer"], "ends": 1000 + 25 * 60}]
+            "ending_soon": [{"name": "sam", "cap": "transfer", "caps": ["transfer"], "ends": 1000 + 25 * 60, "key": "bb22", "extends_to": 1000 + 85 * 60}]
         }))
         .unwrap();
-        let r = ExtendRequest { at: 1000, extend: "sam".into(), capability: "transfer".into(), key: None };
-        assert_eq!(extend_window(&r, Some(&fresh), 1000).as_deref(), Some("85m"));
+        let r = ExtendRequest { at: 1000, extend: "sam".into(), capability: "transfer".into(), key: Some("bb22".into()) };
+        assert_eq!(extend_key(&r, Some(&fresh), 1000).as_deref(), Some("bb22"));
         // An answer line is not an extend line, and the other way round.
         assert!(serde_json::from_str::<ExtendRequest>(&serde_json::to_string(&req(true, "1h")).unwrap()).is_err());
         assert!(serde_json::from_str::<AnswerRequest>(&serde_json::to_string(&r).unwrap()).is_err());
-        assert_eq!(extend_window(&ExtendRequest { capability: "shell".into(), ..r.clone() }, Some(&fresh), 1000), None, "not what ends");
-        assert_eq!(extend_window(&ExtendRequest { extend: "jane".into(), ..r.clone() }, Some(&fresh), 1000), None);
-        assert_eq!(extend_window(&r, Some(&fresh), 1000 + MAX_AGE_SECS + 1), None, "a stale press");
-        assert_eq!(extend_window(&r, None, 1000), None, "no read, nothing run");
-        assert_eq!(extend_window(&ExtendRequest { at: 3000, ..r.clone() }, Some(&fresh), 3000), None, "already ended");
-        // With a key, the end is found by the key alone: a row under the same
-        // name with another key is not it.
-        let keyed: RequestsReport = serde_json::from_value(serde_json::json!({
+        assert_eq!(extend_key(&ExtendRequest { capability: "shell".into(), ..r.clone() }, Some(&fresh), 1000), None, "not what ends");
+        assert_eq!(extend_key(&r, Some(&fresh), 1000 + MAX_AGE_SECS + 1), None, "a stale press");
+        assert_eq!(extend_key(&r, None, 1000), None, "no read, nothing run");
+        assert_eq!(extend_key(&ExtendRequest { at: 3000, ..r.clone() }, Some(&fresh), 3000), None, "already ended");
+        // By the key alone: the same name with another key, or no key at all,
+        // is not it (a device is never found by its name).
+        assert_eq!(extend_key(&ExtendRequest { key: Some("aa11".into()), ..r.clone() }, Some(&fresh), 1000), None, "same name, another device");
+        assert_eq!(extend_key(&ExtendRequest { key: None, ..r.clone() }, Some(&fresh), 1000), None, "no key, no guess by name");
+        // An end the CLI cannot move is not extended.
+        let fixed: RequestsReport = serde_json::from_value(serde_json::json!({
             "api_version": 1, "ok": true, "verb": "requests", "devices": {"online": 1, "total": 1}, "asks": [],
             "ending_soon": [{"name": "sam", "cap": "transfer", "caps": ["transfer"], "ends": 1000 + 25 * 60, "key": "bb22"}]
         }))
         .unwrap();
-        assert_eq!(extend_window(&ExtendRequest { key: Some("bb22".into()), ..r.clone() }, Some(&keyed), 1000).as_deref(), Some("85m"));
-        assert_eq!(extend_window(&ExtendRequest { key: Some("aa11".into()), ..r }, Some(&keyed), 1000), None, "same name, another device");
+        assert_eq!(extend_key(&r, Some(&fixed), 1000), None);
     }
 
     fn req(accept: bool, pick: &str) -> AnswerRequest {

@@ -990,8 +990,11 @@ pub(crate) enum Cmd {
     /// and the computed @default and @all.
     Groups,
     /// List the grants that count now (all with -v), by the name the revoke
-    /// command takes.
-    Grants,
+    /// command takes; or end, extend or restore one device's own access here.
+    Grants {
+        #[command(subcommand)]
+        action: Option<GrantsAction>,
+    },
     /// Revoke a grant by its name (from `tunlion grants`). A grant on this
     /// device, or signed by it, this device revokes itself; any other needs
     /// owner proof.
@@ -1351,6 +1354,44 @@ pub(crate) enum IdAction {
         /// Read recovery words from an already-open file descriptor.
         #[arg(long, value_name = "FD", conflicts_with = "words_file")]
         words_fd: Option<i32>,
+    },
+}
+
+/// One device's own access here: end, extend or restore it (`tunlion grants`).
+#[derive(Subcommand)]
+pub(crate) enum GrantsAction {
+    /// End a device's own access on this device now: every grant that is its
+    /// own here (files, folders, shell, services) is revoked, as one change.
+    /// A route through this device is the owner's: `tunlion revoke`.
+    End {
+        /// The device: its name here, or its key
+        #[arg(value_name = "DEVICE")]
+        device: String,
+    },
+    /// Move the end of a device's own access here: each of its grants with
+    /// an end is granted again to end later and the old one revoked, as one
+    /// change. The end never passes what the access rests on (its code
+    /// pairing, its enrolment).
+    Extend {
+        /// The device: its name here, or its key
+        #[arg(value_name = "DEVICE")]
+        device: String,
+        /// Only this capability (files, folders, shell; transfer, mount)
+        #[arg(long, value_name = "CAP")]
+        cap: Option<String>,
+        /// How much later, such as 1h or 30m
+        #[arg(long, value_name = "LENGTH", default_value = "1h")]
+        by: String,
+    },
+    /// Bring back what `grants end` ended: the grants it named, granted again
+    /// with the terms they had. Only when `grants end` said it can.
+    Restore {
+        /// The device: its name here, or its key
+        #[arg(value_name = "DEVICE")]
+        device: String,
+        /// The ended grants' names, as `grants end --json` gave them
+        #[arg(value_name = "GRANT", required = true)]
+        grants: Vec<String>,
     },
 }
 

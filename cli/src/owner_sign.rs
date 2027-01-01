@@ -256,6 +256,16 @@ pub(crate) async fn sign_as_device(ps: &mut PersistentAccessStore, object: Objec
     Ok(signed)
 }
 
+/// Sign `objects` as this device and insert them as one change: all of them,
+/// or none ([`PersistentAccessStore::insert_all_or_none`]).
+pub(crate) async fn sign_all_as_device(ps: &mut PersistentAccessStore, objects: Vec<Object>) -> Result<Vec<Signed>> {
+    let id = crate::overlay::load_identity()?;
+    let signed: Vec<Signed> = objects.into_iter().map(|o| Signed::sign(o, PublicKey::ed25519(id.public_key_bytes()), |m| id.sign(m).to_vec())).collect();
+    ps.insert_all_or_none(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+    crate::membership_confirm::after_change().await;
+    Ok(signed)
+}
+
 /// What a queued run returns after printing its result: exit 17, nothing
 /// more printed. Not signed is not done.
 pub(crate) fn queued_exit() -> anyhow::Error {

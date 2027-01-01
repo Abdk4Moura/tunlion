@@ -930,31 +930,19 @@ impl Core {
             Cmd::Accept { .. } | Cmd::Decline(_) => {
                 self.answer(&cmd);
             }
-            // The heads-up's Extend: a new grant ending where the CLI says
-            // Extend takes it (`grants --json` `access.extends_to`), then the
-            // old one revoked by name (#1002's object commands; nothing
-            // writes the capability store). A change that needs owner proof
-            // is queued and said so: it has not happened.
-            Cmd::Extend { device, key, capability, window } => {
-                use common::grants::{self as g, Outcome};
-                let t = Duration::from_secs(20);
-                // Its grants by its key, as `requests --json` named it.
-                let old = common::run_json(&["grants", "--json"], t).and_then(|v| g::parse(&v)).and_then(|all| g::for_cap(&all, &key, &capability).cloned());
-                let run = |a: Vec<String>| {
-                    let a: Vec<&str> = a.iter().map(String::as_str).collect();
-                    let r = common::run_cli(&a, t);
-                    g::outcome(r.as_ref().map(|x| x.0), r.as_ref().map(|x| x.1.as_str()).unwrap_or_default())
-                };
-                let r = match old.as_ref().map(|o| (o, g::extend_args(&[o], &device))) {
-                    Some((_, steps)) if !steps.is_empty() => match run(steps[0].clone()) {
-                        Outcome::Signed => run(steps[1].clone()),
-                        other => other,
-                    },
-                    Some(_) => Outcome::Refused("it already ends with the code or enrolment it rests on".into()),
-                    None => Outcome::Refused("no grant to extend here".into()),
-                };
-                log(&format!("extend {device} {capability} by {window}: {r:?}"));
-                let to = old.as_ref().and_then(|o| o.access.as_ref()?.extends_to);
+            // The heads-up's Extend: the CLI moves the end (`grants extend`,
+            // by the device's key, one change) and says where it is now; a
+            // refusal or a timeout is said in the CLI's words, never one made
+            // up here.
+            Cmd::Extend { device, key, capability } => {
+                use common::grants as g;
+                let argv = g::extend_args(&key, Some(&capability));
+                let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let said = common::run_cli(&a, Duration::from_secs(20));
+                let out = said.as_ref().map(|x| x.1.as_str()).unwrap_or_default();
+                let r = g::outcome(said.as_ref().map(|x| x.0), out);
+                let to = (r == g::Outcome::Signed).then(|| g::done(out)).flatten().and_then(|d| d.until);
+                log(&format!("extend {device} {capability}: {r:?}"));
                 let n = crate::notice::extend_result(&device, &capability, &r, to);
                 if self.notifier.is_none() {
                     self.notifier = self.events.clone().and_then(crate::notifier::backend);
@@ -978,8 +966,8 @@ impl Core {
                 }
                 let fresh: Option<tunlion_desktop_common::api_types::RequestsReport> =
                     common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok());
-                match common::answer::extend_window(&req, fresh.as_ref(), common::now_secs()) {
-                    Some(window) => return self.run(Cmd::Extend { device: req.extend, key: req.key.unwrap_or_default(), capability: req.capability, window }),
+                match common::answer::extend_key(&req, fresh.as_ref(), common::now_secs()) {
+                    Some(key) => return self.run(Cmd::Extend { device: req.extend, key, capability: req.capability }),
                     None => {
                         log(&format!("popover extend {}: nothing of it ends soon now", req.extend));
                         let n = crate::notice::extend_result(&req.extend, &req.capability, &common::grants::Outcome::Refused("nothing of it ends soon any more".into()), None);

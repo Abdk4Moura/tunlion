@@ -722,6 +722,59 @@ fn run_steps(c: &Ctx, steps: Vec<Vec<String>>, done: impl Fn(&Ctx, common::grant
     );
 }
 
+/// The line when the rule a press was about is no longer listed.
+const RULE_GONE: &str = "That rule changed or is no longer listed; the list now shows the rules as they are.";
+
+/// Run `steps_for` on the rule `was` as the CLI lists it at the moment of
+/// acting: a fresh `rules --json` read, then [`ax::current_rule`] (itself, or
+/// the rule that replaced it, as Extend does). Never on an id from an older
+/// read: that revoked the replaced rule while its replacement kept counting.
+fn run_on_rule(c: &Ctx, was: ax::Rule, steps_for: impl Fn(&ax::Rule, u64) -> Vec<Vec<String>> + Send + 'static, done: impl Fn(&Ctx, common::grants::Outcome) + 'static) {
+    {
+        let mut s = c.st.borrow_mut();
+        if s.access.busy {
+            return;
+        }
+        s.access.busy = true;
+        s.access.said = (3, "Working…".into());
+    }
+    redraw(c);
+    let now = c.st.borrow().now;
+    let c2 = c.clone();
+    crate::off_thread(
+        move || {
+            let listed = common::run_json(&["rules", "--json"], super::READ).as_ref().and_then(ax::rules);
+            let last = match listed.as_deref().and_then(|l| ax::current_rule(l, &was)) {
+                None => common::grants::Outcome::Refused(RULE_GONE.into()),
+                Some(r) => {
+                    let mut last = common::grants::Outcome::Signed;
+                    for a in &steps_for(r, now) {
+                        let argv: Vec<&str> = a.iter().map(String::as_str).collect();
+                        let said = common::run_cli_said(&argv, Duration::from_secs(60));
+                        last = common::grants::outcome(said.as_ref().map(|x| x.0), said.as_ref().map(|x| x.1.as_str()).unwrap_or_default());
+                        if last != common::grants::Outcome::Signed {
+                            break;
+                        }
+                    }
+                    last
+                }
+            };
+            (last, read())
+        },
+        move |out| {
+            c2.st.borrow_mut().access.busy = false;
+            match out {
+                Some((r, reads)) => {
+                    apply(&mut c2.st.borrow_mut(), reads);
+                    done(&c2, r);
+                }
+                None => c2.st.borrow_mut().access.said = (2, "The change stopped unexpectedly; `tunlion rules` shows what holds.".into()),
+            }
+            redraw(&c2);
+        },
+    );
+}
+
 fn said(c: &Ctx, r: &common::grants::Outcome, done: String) -> bool {
     let mut s = c.st.borrow_mut();
     s.access.said = match r {
@@ -892,7 +945,7 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
                 return;
             };
             let done = taking.done(&r);
-            run_steps(&c, vec![ax::revoke_args(&r.name)], move |c, o| {
+            run_on_rule(&c, r, |r, _| vec![ax::revoke_args(&r.name)], move |c, o| {
                 said(c, &o, done.clone());
             });
         });
@@ -901,9 +954,8 @@ pub(super) fn wire(ui: &AppWindow, c: &Ctx) {
         let c = c.clone();
         g.on_extend(move |key| {
             let Some(r) = rule(&c, &key) else { return };
-            let now = c.st.borrow().now;
             let words = ax::sentence(&r);
-            run_steps(&c, ax::extend_args(&r, now), move |c, o| {
+            run_on_rule(&c, r, ax::extend_args, move |c, o| {
                 said(c, &o, format!("Extended by 1 hour: {words}."));
             });
         });
