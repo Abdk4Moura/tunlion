@@ -601,6 +601,21 @@ impl Refusal {
         r
     }
 
+    /// [`Self::from_verdict`] whose words name the asker as `shown` (as the
+    /// owner's devices list it: a join-key member by the name its presence
+    /// said, display only), while its `as` stays `address`, the name its
+    /// requests are filed and looked up under. Pure.
+    pub fn from_verdict_named(
+        v: crate::access_gate::Verdict,
+        what: &str,
+        address: Option<String>,
+        shown: Option<String>,
+    ) -> Refusal {
+        let mut r = Refusal::from_verdict(v, what, shown.or_else(|| address.clone()));
+        r.as_name = address;
+        r
+    }
+
     /// Add the code and name to an outgoing refusal frame.
     pub fn annotate(&self, frame: &mut Value) {
         frame["code"] = json!(self.code.as_wire());

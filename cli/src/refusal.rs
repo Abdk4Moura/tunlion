@@ -578,6 +578,21 @@ pub(crate) fn ended_remedy(verb: &str, peer: &crate::device_names::DeviceAddr, a
     ("To ask for it again,".to_string(), ask)
 }
 
+/// This device as the refusing device's owner knows it, for a command the
+/// owner runs: the refusal's `as`, unless that is only a key name (a device
+/// known there by its key, a join-key member), then the name the refusal's
+/// words give it (the owner's listing name, `Refusal::from_verdict_named`),
+/// else this device's own name. Pure but for the last.
+pub(crate) fn me_as_listed(as_name: Option<&str>, reason: &str) -> String {
+    let keyish = |n: &str| filament_peerloop::device_ref::DeviceRef::is_key_name(n);
+    let said = name_from_reason(reason).filter(|n| !keyish(n));
+    match as_name {
+        Some(a) if !keyish(a) => a.to_string(),
+        Some(a) => said.unwrap_or_else(|| a.to_string()),
+        None => said.unwrap_or_else(crate::device_names::this_device_name),
+    }
+}
+
 /// [`explain`] from a whole refusal frame: the code, the acceptor's name for
 /// us, and (for an expiry) the re-invite it sent.
 pub(crate) fn explain_frame(verb: &str, peer: &crate::device_names::DeviceAddr, v: &Value, reason_key: &str) -> String {
@@ -627,11 +642,7 @@ pub(crate) fn explain_with(
         return ended_text(verb, &crate::device_names::DeviceAddr::new(peer), &action, end, crate::capability::now_secs());
     }
     let head = head(&crate::device_names::DeviceAddr::new(peer), verb, &reason);
-    let fallback = crate::device_names::this_device_name();
-    let me = as_name
-        .map(str::to_string)
-        .or_else(|| name_from_reason(&reason))
-        .unwrap_or(fallback);
+    let me = me_as_listed(as_name, &reason);
     // The frame's fields when it had them, else what the reason carries:
     // the same acceptor record either way.
     let reinvite = reinvite.cloned().or_else(|| reinvite_from_reason(&reason));

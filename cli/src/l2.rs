@@ -1934,7 +1934,7 @@ fn forward_refusal_fix(peer: &crate::device_names::DeviceAddr, refused: &filamen
         crate::refusal::Code::NotGranted | crate::refusal::Code::ShellOff => crate::refusal::Code::TunnelOff,
         c => c,
     };
-    let me = refused.as_name.clone().or_else(|| crate::refusal::name_from_reason(reason)).unwrap_or_else(crate::device_names::this_device_name);
+    let me = crate::refusal::me_as_listed(refused.as_name.as_deref(), reason);
     Some(crate::refusal::remedy_from_reason(code, &peer, &me, reason))
 }
 

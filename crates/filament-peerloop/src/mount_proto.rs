@@ -4366,7 +4366,11 @@ pub(crate) mod tests {
         .await;
         assert!(served, "the grant held when the mount opened");
         let why = closed.expect("the revoked grant ends the mount");
-        assert!(why.contains("mount refused"), "{why}");
+        assert_eq!(
+            crate::refusal::grant_ended_from_reason(&why),
+            Some(("mount".to_string(), crate::access_gate::GrantEnded::ByOwner)),
+            "{why}"
+        );
     }
 
     #[tokio::test]

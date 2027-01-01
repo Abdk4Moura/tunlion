@@ -100,9 +100,7 @@ fn build(verb: &str, peer: &crate::device_names::DeviceAddr, reason: &str, code:
     match code {
         Some(c) if filament_peerloop::refusal::askable(c) => {
             let head = text.lines().next().unwrap_or_default().to_string();
-            let me = as_name
-                .or_else(|| crate::refusal::name_from_reason(&reason))
-                .unwrap_or_else(crate::device_names::this_device_name);
+            let me = crate::refusal::me_as_listed(as_name.as_deref(), &reason);
             let ended = filament_peerloop::refusal::grant_ended_from_reason(&reason).is_some();
             Refused { peer: peer.address_form().to_string(), me, head, request, text, ended }.into()
         }

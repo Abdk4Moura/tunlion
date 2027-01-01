@@ -1293,10 +1293,7 @@ pub async fn pty_cmd(server: &str, peer: &crate::device_names::DeviceAddr, relay
                 // the one sentence exec and the live PTY say too, then how to
                 // ask again. Never the wire reason itself.
                 if let Some((action, end)) = filament_peerloop::refusal::grant_ended_from_reason(&reason.reason) {
-                    eprintln!(
-                        "{}",
-                        crate::refusal::ended_text("shell", &peer, &action, end, crate::capability::now_secs())
-                    );
+                    crate::ui::critical(&crate::refusal::ended_text("shell", &peer, &action, end, crate::capability::now_secs()));
                     return Err(crate::exit_codes::exit_with(4));
                 }
                 if let Some([first, files]) = crate::refusal::lockdown_refusal(&peer, &reason) {
@@ -1307,11 +1304,7 @@ pub async fn pty_cmd(server: &str, peer: &crate::device_names::DeviceAddr, relay
                 // this device the way the peer knows it.
                 let hint = match reason.code {
                     Some(code) => {
-                        let me = reason
-                            .as_name
-                            .clone()
-                            .or_else(|| crate::refusal::name_from_reason(&reason.reason))
-                            .unwrap_or_else(crate::device_names::this_device_name);
+                        let me = crate::refusal::me_as_listed(reason.as_name.as_deref(), &reason.reason);
                         let (text, cmd) = crate::refusal::remedy_from_reason(code, &peer, &me, &reason.reason);
                         match cmd {
                             Some(c) => format!(
@@ -1406,7 +1399,7 @@ pub async fn pty_cmd(server: &str, peer: &crate::device_names::DeviceAddr, relay
                                         "or its owner grants it outright: {}",
                                         crate::refusal::paint_command(&crate::refusal::owner_grant_shell_text(
                                             &peer,
-                                            &crate::refusal::name_from_reason(&reason).unwrap_or_else(crate::device_names::this_device_name),
+                                            &crate::refusal::me_as_listed(None, &reason),
                                             &facts,
                                         ))
                                     )

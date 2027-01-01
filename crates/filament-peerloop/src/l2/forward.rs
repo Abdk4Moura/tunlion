@@ -190,9 +190,8 @@ pub async fn admit_forward_open(
             Some(ask) => access_gate::decide_link(conn, pid, ask),
             None => Verdict::refused(Reason::NoGrant),
         };
-        let as_name = conn.link_shown_name(pid);
         engine_reason = Some(verdict.reason);
-        let mut refusal = Refusal::from_verdict(verdict, "forward", as_name);
+        let mut refusal = Refusal::from_verdict_named(verdict, "forward", conn.link_peer_name(pid), conn.link_shown_name(pid));
         if !port_ok {
             refusal.reason = "port out of range".to_string();
         }
