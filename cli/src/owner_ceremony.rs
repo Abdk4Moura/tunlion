@@ -462,15 +462,29 @@ mod tests {
             assert!(!arm.contains(n), "the unlock arm names {n}: {arm}");
         }
         let op = tunlion_source_scan::source!("owner_proof.rs");
-        for f in ["pub(crate) fn sign_with_owner_auth_unattended(", "fn phone_first_unattended("] {
-            let from = op.find(f).unwrap();
+        // The signer picks its way through `unattended_way` (the one reading
+        // of what an unattended unlock can use, shared with the rename's
+        // queue-or-unlock choice): the way is read there, so the Touch ID key
+        // is offered there, and none of the three reaches a file key or the
+        // phrase.
+        let body_of = |f: &str| {
+            let from = op.find(f).unwrap_or_else(|| panic!("no {f}"));
             let end = from + op[from..].find("\n}\n").unwrap();
-            let signer = &op[from..end];
+            &op[from..end]
+        };
+        for (f, offers) in [
+            ("pub(crate) fn sign_with_owner_auth_unattended(", "unattended_way("),
+            ("pub(crate) fn unattended_way(", "offered_touchid_key("),
+            ("fn phone_first_unattended(", "offered_touchid_key("),
+        ] {
+            let signer = body_of(f);
             for n in ["owner_device", "interactive_offer", "load_owner_device_key", "RecoveryPhrase", "phrase_file", "Ed25519KeyPair"] {
                 assert!(!signer.contains(n), "{f} reaches {n}");
             }
-            assert!(signer.contains("offered_touchid_key("), "{f} offers no Touch ID key");
+            assert!(signer.contains(offers), "{f} offers no Touch ID key (through {offers})");
         }
+        let signer = body_of("pub(crate) fn sign_with_owner_auth_unattended(");
+        assert!(signer.contains("UnattendedWay::TouchId =>") && signer.contains("sign_object_named("), "the signer signs with the Touch ID key the way names");
     }
 
     /// `pending confirm` is the ceremony too: its command owns no consent

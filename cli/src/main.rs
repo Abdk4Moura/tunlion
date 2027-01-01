@@ -838,8 +838,17 @@ pub(crate) fn display_name() -> String {
 /// (70-90 ms). Otherwise the configured name stands, and it is the last signed
 /// name this device read ([`signed_name_read`] keeps the setting in step), so
 /// a store that cannot answer now never turns this device into another name.
+///
+/// `TUNLION_NAME` stands in for the setting only before this device is in a
+/// mesh: once its access store is active the owner has named it (an enrolment
+/// always carries a name), so the stored name, the last signed one, wins.
 pub(crate) fn display_name_of(key: Option<&[u8; 32]>) -> String {
-    let configured = std::env::var("TUNLION_NAME").ok().or_else(|| config_get("name"));
+    let env = || std::env::var("TUNLION_NAME").ok().filter(|n| !n.trim().is_empty());
+    let configured = if filament_peerloop::access_store::PersistentAccessStore::exists(&crate::settings::config_dir()) {
+        config_get("name").or_else(env)
+    } else {
+        env().or_else(|| config_get("name"))
+    };
     let signed = key.and_then(signed_name_held);
     filament_peerloop::device_name::my_name(
         signed.as_deref(),

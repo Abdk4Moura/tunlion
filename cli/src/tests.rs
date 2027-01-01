@@ -6136,4 +6136,18 @@ fn this_devices_name_is_the_signed_one_and_a_silent_store_keeps_it() {
     let said = format!("{:#}", said.expect("a silent store is not an unnamed device").unwrap_err());
     assert!(said.contains(crate::settings::NAME_UNKNOWN_NOW), "{said}");
     assert_eq!(crate::config_get("name").as_deref(), Some("macs-macbook-pro"), "nothing was written");
+    // Nor does an unset or a reset drop the kept name unseen.
+    let unset = format!("{:#}", rt.block_on(crate::settings::run_unset("name", &[])).unwrap_err());
+    assert!(unset.contains(crate::settings::NAME_UNKNOWN_NOW), "{unset}");
+    rt.block_on(crate::settings::run_set(None, None, &[], false, true, false, false, false, true, false)).unwrap();
+    assert_eq!(crate::config_get("name").as_deref(), Some("macs-macbook-pro"), "a reset kept the signed name");
+    // TUNLION_NAME stands in only before the owner names the device.
+    let previous = std::env::var_os("TUNLION_NAME");
+    unsafe { std::env::set_var("TUNLION_NAME", "from-env") };
+    let shown = crate::display_name();
+    match previous {
+        Some(v) => unsafe { std::env::set_var("TUNLION_NAME", v) },
+        None => unsafe { std::env::remove_var("TUNLION_NAME") },
+    }
+    assert_eq!(shown, "macs-macbook-pro", "the kept signed name wins over TUNLION_NAME");
 }
