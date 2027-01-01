@@ -883,6 +883,53 @@ async fn a_starting_daemon_holds_a_request_until_presence_settles() {
     assert!(link_in_flight(&conn, &kn, late).is_none(), "the window ran out: settled");
 }
 
+/// A held request whose client has gone is never released: the client
+/// disconnects while its exec waits on the link, the link comes up, and the
+/// request is dropped, not served (the command is never sent to the peer).
+/// A client still connected is served as before.
+#[tokio::test]
+async fn a_held_request_whose_client_left_is_dropped_not_sent() {
+    use crate::control::{Req, ReqKind};
+    let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
+    let pid = "caps-pending";
+    let mut link = direct_link(pid, "test-b", "test-b", FakeQuic::flowing());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.peer_daemon = false;
+    let now = Instant::now();
+    link.established_at = Some(now);
+    conn.links.insert(pid.to_string(), link);
+    conn.note_announced_key(pid, [0x5a; 32]);
+    conn.observe_heartbeats();
+    conn.observe_heartbeats();
+    let kn = crate::device_ref::DeviceRef::for_key(&[0x5a; 32], None).key_name;
+
+    let dir = std::env::temp_dir().join(format!("hg-{}-{}", std::process::id(), now.elapsed().as_nanos()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("c.sock");
+    let mut listener = tunlion_client::ControlListener::bind(&path, tunlion_client::Access::Owner).unwrap();
+    let exec = |sock| Req {
+        kind: ReqKind::Exec { peer: kn.clone(), argv: vec!["touch".into(), "x".into()], cwd: None, env: vec![], tty: false, ask: None, account: None, hold_until: None },
+        sock,
+    };
+    let gone_client = tunlion_client::ControlStream::connect(&path).await.unwrap();
+    let gone = exec(listener.accept().await.unwrap());
+    let kept_client = tunlion_client::ControlStream::connect(&path).await.unwrap();
+    let kept = exec(listener.accept().await.unwrap());
+    conn.hold_request(gone);
+    conn.hold_request(kept);
+    assert!(conn.take_ready_held(now).is_empty(), "the link is in flight: both wait");
+    drop(gone_client);
+    conn.note_peer_caps(pid, &serde_json::json!({"daemon": true}));
+    let ready = conn.take_ready_held(now);
+    assert_eq!(ready.len(), 1, "the link is up: only the request whose client is still there is served");
+    assert!(!ready[0].client_gone());
+    assert_eq!(conn.held_count(), 0, "the gone client's request is dropped, not kept");
+    drop(kept_client);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A paired device is never held on a starting daemon's presence: its verb
 /// has a cold dial of its own, and waited out the 20 s window first.
 #[tokio::test]

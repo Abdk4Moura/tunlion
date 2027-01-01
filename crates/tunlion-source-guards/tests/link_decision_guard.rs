@@ -158,3 +158,21 @@ fn a_held_request_is_waited_on_in_one_place() {
     let wait = tunlion_source_scan::body_of(client, "pub async fn read_past_held<", "    }");
     assert!(wait.contains("timeout_at(until") && wait.contains("HELD_ANSWER_CEILING"), "the wait past `held` is bounded by the ceiling");
 }
+
+/// Whether a held request's client is still there is asked in one place,
+/// where held requests are released (`Conn::take_ready_held`), through
+/// `Req::client_gone`: a request whose client left is never sent.
+#[test]
+fn a_held_request_is_released_only_while_its_client_is_there() {
+    let files = shipped(&["crates/filament-peerloop/src", "cli/src"]);
+    let asks = hits(&files, "client_gone(");
+    assert!(
+        asks.len() == 2
+            && asks.iter().any(|h| h.starts_with("crates/filament-peerloop/src/control.rs:"))
+            && asks.iter().any(|h| h.starts_with("crates/filament-peerloop/src/conn.rs:")),
+        "`Req::client_gone` is defined once and asked once, by `take_ready_held`: {asks:?}"
+    );
+    let conn = file(&files, "crates/filament-peerloop/src/conn.rs");
+    let release = tunlion_source_scan::body_of(conn, "pub fn take_ready_held(", "    }");
+    assert!(release.contains("if req.client_gone() {"), "the release point drops a request whose client left");
+}

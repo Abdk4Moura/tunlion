@@ -1751,7 +1751,9 @@ impl Conn {
     }
 
     /// The held requests that can be served again now: a warm path to their
-    /// peer exists, nothing is in flight any more, or the hold ran out.
+    /// peer exists, nothing is in flight any more, or the hold ran out. One
+    /// whose client has gone ([`crate::control::Req::client_gone`]) is
+    /// dropped instead, never released.
     pub fn take_ready_held(&self, now: Instant) -> Vec<crate::control::Req> {
         let mut guard = self.held_execs.lock().unwrap_or_else(|e| e.into_inner());
         if guard.held.is_empty() {
@@ -1769,6 +1771,12 @@ impl Conn {
         let mut ready = Vec::new();
         let mut waiting = Vec::new();
         for mut req in std::mem::take(&mut guard.held) {
+            // Its client left while it was held: dropped here, never served
+            // (a held exec would otherwise run on the peer for nobody).
+            if req.client_gone() {
+                self.log.debug(&format!("held {} request dropped: its client left", req.kind.kind()));
+                continue;
+            }
             let serve = match req.kind.holdable() {
                 Some((peer, hold_until)) => {
                     if hold_until.is_some_and(|u| now >= u) || warm_link_for(self, peer).is_some() {

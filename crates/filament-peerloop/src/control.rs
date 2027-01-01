@@ -301,6 +301,16 @@ pub struct Req {
 }
 
 impl Req {
+    /// Has the client that sent this request gone (its process closed the
+    /// control connection)? THE one check before a held request is served
+    /// ([`crate::conn::Conn::take_ready_held`]): a request whose client left
+    /// is never sent to the peer, so a command nobody waits for never runs.
+    /// Never blocks; a stream with no kernel handle to probe (an in-memory
+    /// pair) never reads as gone.
+    pub fn client_gone(&self) -> bool {
+        self.sock.hangup_probe().is_some_and(|p| p.peer_hung_up())
+    }
+
     /// Confirm the stream is opening; returns the socket for the bridge.
     pub async fn accept(mut self) -> ControlStream {
         let _ = self.sock.write_all(b"{\"ok\":true}\n").await;
