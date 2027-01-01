@@ -1,47 +1,26 @@
+-rw-------  1 runner  staff  285287 Jan  1 16:56 /Users/runner/work/_temp/mac/config/daemon.log
 ✓ exit-node: none → ci-linux-owner (global)
   applied to the running daemon
-Routing tables
-
-Internet:
-Destination        Gateway            Flags               Netif Expire
-default            192.168.64.1       UGScg                 en0       
-127                127.0.0.1          UCS                   lo0       
-127.0.0.1          127.0.0.1          UH                    lo0       
-169.254            link#7             UCS                   en0      !
-192.168.64         link#7             UCS                   en0      !
-192.168.64.1/32    link#7             UCS                   en0      !
-192.168.64.1       a6:77:f3:10:ab:64  UHLWIir               en0   1189
-192.168.64.5/32    link#7             UCS                   en0      !
-192.168.64.5       22:2a:a5:f1:cf:73  UHLWI                 lo0       
-192.168.64.255     ff:ff:ff:ff:ff:ff  UHLWbI                en0      !
-198.18.0/15        utun4              USc                 utun4       
-198.18.209.48      198.18.209.48      UH                  utun4       
-224.0.0/4          link#7             UmCS                  en0      !
-224.0.0.251        1:0:5e:0:0:fb      UHmLWI                en0       
-239.255.84.76      1:0:5e:7f:54:4c    UHmLWI                en0       
-255.255.255.255/32 link#7             UCS                   en0      !
-{'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+t=5 halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+t=10 halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+t=15 halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+t=20 halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+t=25 halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+t=30 halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+t=35 halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+t=40 halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+t=45 halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+t=50 halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+t=55 halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+t=60 halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+t=65 halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+t=70 halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+t=75 halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+t=80 halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+t=85 halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
+t=90 halves=0 exits={'allowed': ['ci-linux-owner'], 'inUse': None, 'unusable': []}
 13.105.117.210 (exit 20.80.254.222)
-2027-01-01T16:55:46Z tunlion: TURN over tcp to turn.cloudflare.com:3478 bridged at 127.0.0.1:50608
-2027-01-01T16:55:46Z tunlion: TURN over tls to turn.cloudflare.com:5349 bridged at 127.0.0.1:62770
-2027-01-01T16:55:46Z tunlion: TURN over tcp to turn.cloudflare.com:80 bridged at 127.0.0.1:52432
-2027-01-01T16:55:46Z tunlion: TURN over tls to turn.tunlion.autumated.com:443 bridged at 127.0.0.1:60617
-2027-01-01T16:55:46Z tunlion: TURN over tls to turn.cloudflare.com:443 bridged at 127.0.0.1:54702
-2027-01-01T16:55:46Z tunlion: TURN over tcp to turn.cloudflare.com:80 bridged at 127.0.0.1:57329
-2027-01-01T16:55:46Z tunlion: TURN over tls to turn.cloudflare.com:443 bridged at 127.0.0.1:65215
-2027-01-01T16:55:46Z tunlion: TURN over tls to turn.tunlion.autumated.com:443 bridged at 127.0.0.1:55673
-2027-01-01T16:55:46Z tunlion: TURN over tls to turn.cloudflare.com:5349 bridged at 127.0.0.1:54204
-2027-01-01T16:55:46Z tunlion: TURN over tcp to turn.cloudflare.com:3478 bridged at 127.0.0.1:60578
-2027-01-01T16:55:50Z tunlion: TURN over tls to turn.tunlion.autumated.com:443 bridged at 127.0.0.1:60710
-2027-01-01T16:55:50Z tunlion: TURN over tls to turn.cloudflare.com:5349 bridged at 127.0.0.1:53804
-2027-01-01T16:55:50Z tunlion: TURN over tcp to turn.cloudflare.com:3478 bridged at 127.0.0.1:62104
-2027-01-01T16:55:50Z tunlion: TURN over tcp to turn.cloudflare.com:80 bridged at 127.0.0.1:52737
-2027-01-01T16:55:50Z tunlion: TURN over tls to turn.cloudflare.com:443 bridged at 127.0.0.1:56388
-2027-01-01T16:55:50Z tunlion: TURN over tls to turn.cloudflare.com:5349 bridged at 127.0.0.1:60068
-2027-01-01T16:55:50Z tunlion: TURN over tls to turn.cloudflare.com:443 bridged at 127.0.0.1:53582
-2027-01-01T16:55:50Z tunlion: TURN over tls to turn.tunlion.autumated.com:443 bridged at 127.0.0.1:62832
-2027-01-01T16:55:50Z tunlion: TURN over tcp to turn.cloudflare.com:80 bridged at 127.0.0.1:63595
-2027-01-01T16:55:50Z tunlion: TURN over tcp to turn.cloudflare.com:3478 bridged at 127.0.0.1:53636
-2027-01-01T16:55:53Z tunlion: TURN over tls to turn.tunlion.autumated.com:443 bridged at 127.0.0.1:62962
+2027-01-01T16:55:51Z link verdict new -> Proving (heartbeat): pid=5nZhycw0MfWqRZtsAIJe name="ci-linux-owner" verified=None key=none route=webrtc gen=1 age=0s
+2027-01-01T16:55:51Z link verdict Proving -> Up (heartbeat): pid=5nZhycw0MfWqRZtsAIJe name="ci-linux-owner" verified=None key=a1f9eb605cd81301f325 route=webrtc gen=1 age=0s
 ✓ exit-node: ci-linux-owner → none (global)
   applied to the running daemon
