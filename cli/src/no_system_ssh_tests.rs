@@ -23,15 +23,17 @@ use std::path::{Path, PathBuf};
 const MARKER: &str = "NO-SYSTEM-SSH-SCAN-BEGINS";
 
 /// Text that only appears in code that edits the system ssh setup.
-const NEEDLES: [&str; 7] = [
+const NEEDLES: [&str; 8] = [
     "authorized_keys",
     "sshd_config",
     "TrustedUserCAKeys",
     "AuthorizedPrincipals",
     "cert-authority",
     "/etc/ssh",
-    // A path into a user's ssh directory: `home.join(".ssh")`, "~/.ssh/...".
+    // A path into a user's ssh directory: `home.join(".ssh")`, and any
+    // spelled path: "~/.ssh/...", "/root/.ssh", format!("{home}/.ssh/..").
     "\".ssh",
+    "/.ssh",
 ];
 
 /// Commands that reload or restart sshd. A hit is one of these followed by
@@ -260,6 +262,9 @@ fn the_scan_catches_a_planted_write() {
         r#"let p = home.join(".ssh/authorized_keys");"#,
         // Any path into the user's ssh directory: config, known_hosts.
         r#"let kh = home.join(".ssh").join("known_hosts");"#,
+        r#"let p = "~/.ssh/config";"#,
+        r#"std::fs::write("/root/.ssh/known_hosts", line)?;"#,
+        r#"let p = format!("{home}/.ssh/authorized", home = h);"#,
         r#"std::fs::OpenOptions::new().append(true).open(dirs.join(".ssh/config"))"#,
         r#"std::fs::write("/etc/ssh/tunlion_ca.pub", key)?;"#,
         r#"const C: &str = "/etc/ssh/sshd_config";"#,

@@ -149,3 +149,5 @@ jobs:
         run: cargo build --locked -p tunlion --bin tunlion
       - name: The server's unit tests
         run: cargo test --locked -p tunlion-peerloop --features ssh-server --lib ssh_server
+      - name: The account-switch admission on Windows
+        run: cargo test --locked -p tunlion --bin tunlion -- account_switch_admission

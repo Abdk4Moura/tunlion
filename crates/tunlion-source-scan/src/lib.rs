@@ -245,6 +245,40 @@ fn block_end_line(lines: &[&str], start: usize) -> usize {
     lines.len().saturating_sub(1)
 }
 
+/// Is `attr` a `#[cfg(..)]` that compiles its item only in tests: `test`
+/// itself, or `all(..)` with `test` among its terms. `not(test)`, a feature
+/// named like a test (`feature = "test-hooks"`) and `any(test, ..)` also
+/// compile outside tests, so they are production. Pure.
+fn is_test_only_cfg(attr: &str) -> bool {
+    let Some(inner) = attr.strip_prefix("#[cfg(").and_then(|r| r.strip_suffix(")]")) else { return false };
+    let inner = inner.trim();
+    if inner == "test" {
+        return true;
+    }
+    let Some(terms) = inner.strip_prefix("all(").and_then(|r| r.strip_suffix(')')) else { return false };
+    let mut depth = 0i32;
+    let mut term = String::new();
+    let mut found = false;
+    for c in terms.chars().chain(std::iter::once(',')) {
+        match c {
+            '(' => {
+                depth += 1;
+                term.push(c);
+            }
+            ')' => {
+                depth -= 1;
+                term.push(c);
+            }
+            ',' if depth == 0 => {
+                found |= term.trim() == "test";
+                term.clear();
+            }
+            _ => term.push(c),
+        }
+    }
+    found
+}
+
 fn strip_test_modules(text: &str, keep_lines: bool) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = String::with_capacity(text.len());
@@ -252,7 +286,7 @@ fn strip_test_modules(text: &str, keep_lines: bool) -> String {
     while i < lines.len() {
         let line = lines[i];
         let trimmed = line.trim_start();
-        let is_test_gate = trimmed.starts_with("#[cfg(") && trimmed.contains("test") && trimmed.trim_end().ends_with(")]");
+        let is_test_gate = is_test_only_cfg(trimmed.trim_end());
         if is_test_gate {
             // The gated item: skip further attributes and blank lines to find it.
             let mut j = i + 1;
@@ -423,6 +457,20 @@ mod tests {
         let kept = production_keeping_lines(src);
         assert_eq!(kept.lines().count(), src.lines().count());
         assert_eq!(kept.lines().nth(5), Some("fn b() {}"));
+    }
+
+    /// Only a test-only gate cuts: `not(test)`, a test-named feature and
+    /// `any(test, ..)` compile into production, so their modules stay.
+    #[test]
+    fn a_module_that_compiles_outside_tests_is_production() {
+        for gate in ["#[cfg(not(test))]", "#[cfg(feature = \"test-hooks\")]", "#[cfg(any(test, feature = \"x\"))]", "#[cfg(all(unix, not(test)))]"] {
+            let src = format!("fn a() {{}}\n{gate}\nmod kept {{\n    fn spawns() {{}}\n}}\n");
+            assert_eq!(production(&src), src, "{gate}");
+        }
+        for gate in ["#[cfg(test)]", "#[cfg(all(test, unix))]", "#[cfg(all(unix, test))]", "#[cfg(all(test, feature = \"x\"))]"] {
+            let src = format!("fn a() {{}}\n{gate}\nmod gone {{\n    fn t() {{}}\n}}\n");
+            assert_eq!(production(&src), "fn a() {}\n", "{gate}");
+        }
     }
 
     #[test]

@@ -49,12 +49,27 @@ with no method to try. It then asks `admit` for every session, command,
 subsystem and forward, and again on the revocation ticker and at once when
 lockdown begins; a refusal mid-connection disconnects with the sentence.
 
-The login name: an ssh client always sends one (the local account when the
-person typed none). A name this machine lends is a request for it, judged by
-both locks (`ssh root@mac` with a grant that does not name root is refused,
-saying so); any other name asks for the default account, which the caller
-would get from `tunlion shell` with no name. An ssh login is never wider than
-the same device's `tunlion shell`.
+The login name (owner decision 2027-01-01): an ssh client always sends one
+(the local account when the person typed none). A name this machine lends, or
+one that is an account on it (the platform's account database), is a request
+for it, judged by both locks: a real account that is not lent is refused with
+the sentence naming what is lent (`mac does not lend root: it lends only
+builder`). A name that is no account here (usually the client's own local
+name) asks for the default account, which the caller would get from `tunlion
+shell` with no name, and the server says so once on stderr (`tunlion: logged
+in as builder (mac has no account alice)`). An ssh login is never wider than
+the same device's `tunlion shell`, and a real account is never silently
+replaced. A connection keeps the account it started with: a recheck that
+gives another account ends it.
+
+Bounds (every linked peer reaches the server before any decision):
+`LOGIN_GRACE` (30 s) for banner, key exchange and login; at most
+`CONNECTIONS_PER_KEY` (8) connections per peer key; `CHANNELS_PER_CONNECTION`
+(10); `EARLY_INPUT` (32 KiB) held before a command starts; each session and
+forward decided before it is accepted (the sentence is the open's failure
+reason); the served stack counts a connection from its first SYN and resets a
+handshake not done in 30 s; under lockdown a new connection gets a TCP reset
+from the gate.
 
 ## Host key (D3)
 
@@ -78,7 +93,9 @@ path signs a raw, peer-chosen 32-byte value with the device key.
   to the process group; the exit code (128+signal).
 - subsystem sftp: the system's `sftp-server` as the account (scp and sshfs
   ride it). None installed: refused in words (`scp -O` still works).
-- direct-tcpip (`-L`, `-W`, VS Code): this device's loopback only.
+- direct-tcpip (`-L`, `-W`, VS Code): this device's loopback only, connected
+  as the login account on Linux (the socket is made under the account's
+  file-system uid and gid); on macOS and Windows as the daemon.
 - Refused: `-R` (said on the session's stderr), agent forwarding, X11,
   streamlocal, env (the account's own environment only).
 
@@ -86,5 +103,9 @@ path signs a raw, peer-chosen 32-byte value with the device key.
 
 russh 0.67.1, pinned exactly, no default features: the `ring` backend the
 workspace already ships and ML-KEM (OpenSSH 10 warns on a non-PQ kex); no
-RSA/DSA/ECDSA/SHA-1/CBC/DH. Every RustSec advisory against russh and
-russh-cryptovec is patched at or below this version (checked 2027-01-01).
+RSA/DSA/ECDSA/SHA-1/CBC/DH. RustSec (advisory-db, 2027-01-01) and the
+first fixed version of each, all at or below 0.67.1: RUSTSEC-2024-0450
+(>= 0.44.1), RUSTSEC-2026-0154 and russh-cryptovec RUSTSEC-2026-0153
+(>= 0.60.3), RUSTSEC-2026-0492 (>= 0.63.1), RUSTSEC-2026-0493 (>= 0.61.1),
+RUSTSEC-2026-0494 (>= 0.61.0), RUSTSEC-2026-0495 (>= 0.65.0),
+RUSTSEC-2026-0496 (>= 0.60.1).

@@ -289,19 +289,20 @@ pub(crate) fn login_for(
 pub fn ssh_login_for(
     daemon: &(String, bool),
     user: &str,
+    exists: impl Fn(&str) -> bool,
     gate: &crate::shell_gate::ShellGate,
     shell_user: &Option<String>,
     who: &str,
 ) -> Result<Login, Refusal> {
-    let requested = with_lend(daemon, shell_user, |lend| login_account::ssh_request(lend, user));
+    let requested = with_lend(daemon, shell_user, |lend| login_account::ssh_request(lend, user, exists));
     login_for(daemon, requested, gate, shell_user, who)
 }
 
 /// The account an ssh login name is about, for the words of a refusal: the
 /// name when it is a request ([`login_account::ssh_request`]), else the
 /// default account; and whether it was named. Pure.
-pub fn ssh_account_asked(daemon: &(String, bool), user: &str, shell_user: &Option<String>) -> (String, bool) {
-    with_lend(daemon, shell_user, |lend| match login_account::ssh_request(lend, user) {
+pub fn ssh_account_asked(daemon: &(String, bool), user: &str, exists: impl Fn(&str) -> bool, shell_user: &Option<String>) -> (String, bool) {
+    with_lend(daemon, shell_user, |lend| match login_account::ssh_request(lend, user, exists) {
         Some(u) => (u.to_string(), true),
         None => (login_account::default_account(lend).unwrap_or_else(|| user.to_string()), false),
     })

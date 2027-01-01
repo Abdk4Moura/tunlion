@@ -60,4 +60,10 @@ impl SshHost for CliSsh {
     fn device_key_pkcs8(&self) -> Result<Vec<u8>, String> {
         crate::overlay::key().load_pkcs8().map_err(|e| e.to_string())
     }
+    fn account_exists_blocking(&self, name: &str) -> bool {
+        crate::platform::account_exists(name)
+    }
+    fn connect_loopback_blocking(&self, addr: std::net::SocketAddr, drop_to: &Option<String>) -> std::io::Result<std::net::TcpStream> {
+        crate::platform::connect_as(addr, drop_to)
+    }
 }

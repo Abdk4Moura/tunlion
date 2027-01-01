@@ -365,23 +365,6 @@ pub(crate) const NO_PROMPT_SSH_OPTS: [&str; 3] = [
 pub(crate) struct SshOutcome {
     pub code: i32,
     pub auth_refused: bool,
-    /// ssh never reached a server that holds the pinned key (refused or
-    /// unanswered connect, another host key): nothing ran.
-    pub never_connected: bool,
-}
-
-/// Whether ssh's stderr says it reached no server holding the key it was
-/// given: the connection failed, or the host presented another key. Pure.
-pub(crate) fn never_connected_in(stderr: &str) -> bool {
-    [
-        "Host key verification failed",
-        "Connection refused",
-        "Connection timed out",
-        "No route to host",
-        "Network is unreachable",
-    ]
-    .iter()
-    .any(|m| stderr.contains(m))
 }
 
 /// Whether ssh's stderr says the server refused authentication. Only the
@@ -401,8 +384,7 @@ pub(crate) fn status_watching_auth(cmd: &mut std::process::Command) -> Result<Ss
     let mut err = child.stderr.take();
     let watcher = std::thread::spawn(move || {
         let mut refused = false;
-        let mut unreached = false;
-        let Some(err) = err.as_mut() else { return (refused, unreached) };
+        let Some(err) = err.as_mut() else { return refused };
         let mut buf = [0u8; 4096];
         let mut tail: Vec<u8> = Vec::new();
         loop {
@@ -413,9 +395,7 @@ pub(crate) fn status_watching_auth(cmd: &mut std::process::Command) -> Result<Ss
                     let _ = out.write_all(&buf[..n]);
                     let _ = out.flush();
                     tail.extend_from_slice(&buf[..n]);
-                    let said = String::from_utf8_lossy(&tail);
-                    refused = refused || auth_refused_in(&said);
-                    unreached = unreached || never_connected_in(&said);
+                    refused = refused || auth_refused_in(&String::from_utf8_lossy(&tail));
                     // Keep a short tail so a message split across reads still matches.
                     if tail.len() > 512 {
                         tail.drain(..tail.len() - 256);
@@ -423,11 +403,11 @@ pub(crate) fn status_watching_auth(cmd: &mut std::process::Command) -> Result<Ss
                 }
             }
         }
-        (refused, unreached)
+        refused
     });
     let status = child.wait()?;
-    let (auth_refused, never_connected) = watcher.join().unwrap_or((false, false));
-    Ok(SshOutcome { code: status.code().unwrap_or(1), auth_refused, never_connected })
+    let auth_refused = watcher.join().unwrap_or(false);
+    Ok(SshOutcome { code: status.code().unwrap_or(1), auth_refused })
 }
 
 /// ssh directly to a stable overlay host (no ProxyCommand), with the user's own
@@ -760,14 +740,10 @@ pub async fn ssh_cmd(server: &str, peer: &crate::device_names::DeviceAddr, extra
     let peer = &crate::device_names::DeviceAddr::new(crate::l3::strip_mesh_suffix(peer.address_form(), &crate::l3::mesh_names()));
 
     // The peer's own ssh server on its overlay address: no bootstrap, no key.
+    // Once ssh has started there, its outcome is final: nothing runs twice.
     #[cfg(feature = "ssh-server")]
     if let Some(outcome) = builtin_ssh(peer, extra)? {
-        // Nothing reached it (an older tunlion, whose overlay port 22 is its
-        // host's): the user's own sshd below.
-        if !(outcome.code == 255 && outcome.never_connected) {
-            return if outcome.code == 0 { Ok(()) } else { Err(crate::exit_codes::exit_with(outcome.code)) };
-        }
-        crate::ui::debug("the peer's overlay port 22 is not tunlion's ssh server; using its own sshd");
+        return if outcome.code == 0 { Ok(()) } else { Err(crate::exit_codes::exit_with(outcome.code)) };
     }
 
     // The bootstrap fetches host keys + sshd status only and installs NOTHING
@@ -866,9 +842,16 @@ fn builtin_ssh(peer: &crate::device_names::DeviceAddr, extra: &[String]) -> Resu
     let Some(key) = crate::device_names::key_named(&known, &crate::device_names::given_names_here(), peer.address_form()) else {
         return Ok(None);
     };
+    let addr = filament_overlay::addr_from_pubkey(&key);
+    // The server says what it is before ssh starts: its identification
+    // line. Anything else there (an older tunlion, whose overlay port 22 is
+    // its host's, or nothing) is the user's own sshd's case.
+    if !serves_builtin_ssh(std::net::SocketAddr::new(addr.into(), 22)) {
+        crate::ui::debug("the peer's overlay port 22 is not tunlion's ssh server; using its own sshd");
+        return Ok(None);
+    }
     let alias = builtin_host_alias(&key);
     crate::sshkeys::pin_host_keys(&alias, &[filament_peerloop::ssh_server::host_key_line(&key)])?;
-    let addr = filament_overlay::addr_from_pubkey(&key);
     // `account@device` names the account; else ssh's own (the server takes
     // a name it does not lend as the default).
     let account = std::env::var("TUNLION_SSH_USER").ok().filter(|a| !a.is_empty()).or_else(crate::login_target::requested);
@@ -880,6 +863,23 @@ fn builtin_ssh(peer: &crate::device_names::DeviceAddr, extra: &[String]) -> Resu
     cmd.args(builtin_ssh_opts(&alias));
     push_ssh_args(&mut cmd, &dest, extra);
     status_watching_auth(&mut cmd).map(Some)
+}
+
+/// Does the server at `at` identify itself as tunlion's built-in ssh server
+/// (its first line is [`filament_peerloop::ssh_server::IDENT`])? A bounded
+/// connect and one line: the peer's typed answer, never a guess from how an
+/// ssh run ended.
+#[cfg(feature = "ssh-server")]
+fn serves_builtin_ssh(at: std::net::SocketAddr) -> bool {
+    use std::io::Read;
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(&at, std::time::Duration::from_secs(10)) else { return false };
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while line.len() < 255 && s.read(&mut byte).is_ok_and(|n| n == 1) && byte[0] != b'\n' {
+        line.push(byte[0]);
+    }
+    filament_peerloop::ssh_server::is_builtin_ident(&String::from_utf8_lossy(&line))
 }
 
 /// ssh exit 255 is ssh's own connect/session failure (no sshd reachable, timed
