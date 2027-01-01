@@ -66,7 +66,7 @@ impl Conn {
             nonce: nonce.clone(),
             reason: reason.wire().to_string(),
             candidate: true,
-            transport_dead: !carries(t),
+            transport_dead: !carries(&t),
             age_ms: 0,
         });
         let (ack, signal) = oneshot::channel();
@@ -103,7 +103,7 @@ impl Conn {
             nonce: nonce.clone(),
             reason: PathRefusal::HalfOpen.wire().to_string(),
             candidate: false,
-            transport_dead: !carries(t),
+            transport_dead: !carries(&t),
             age_ms: self.links.get(pid).and_then(|l| l.established_at).map_or(0, |t| t.elapsed().as_millis() as u64),
         });
         let notified = super::NotifiedClose {

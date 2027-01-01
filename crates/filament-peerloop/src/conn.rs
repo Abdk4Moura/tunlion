@@ -3777,7 +3777,7 @@ impl Conn {
                 nonce: frame["nonce"].as_str().unwrap_or("none").to_string(),
                 reason,
                 candidate: false,
-                transport_dead: !carries(t),
+                transport_dead: !carries(&t),
                 age_ms,
             });
         }
