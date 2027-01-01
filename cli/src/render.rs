@@ -857,6 +857,32 @@ pub(crate) fn wording_own_device_done(name: &str) -> String {
     format!("  done: {name} is one of your devices")
 }
 
+/// What `tunlion add` says before the code when the new device becomes one of
+/// the owner's own: one line, naming it when the owner did. `caps` is what the
+/// invitation allows (the default is files only).
+pub(crate) fn wording_own_device_intro(name: Option<&str>, caps: &[String]) -> String {
+    let who = match name {
+        Some(n) => format!("Adding {n} as one of your own devices."),
+        None => "Adding one of your own devices.".to_string(),
+    };
+    format!("  {who} It may {}.", crate::pair_cmd::plain_caps(caps))
+}
+
+/// Where the code goes, under it on the code screen.
+pub(crate) fn wording_code_where() -> &'static str {
+    "  On the other device: tunlion join, then enter this code. Keep this window open."
+}
+
+/// The code screen's last line: how long the code lasts, and the other way in
+/// (`not_both_here`: the file path, for a device that is not beside this one).
+pub(crate) fn wording_code_lifetime(not_both_here: bool) -> &'static str {
+    if not_both_here {
+        "  It works once, for 10 minutes. Not both here? tunlion add --via file"
+    } else {
+        "  It works once, for 10 minutes. The Tunlion app can scan it."
+    }
+}
+
 /// The owner said yes and the device has not yet stored its certificate.
 pub(crate) fn own_device_waiting(name: &str) {
     ui::say(&wording_own_device_waiting(name));
