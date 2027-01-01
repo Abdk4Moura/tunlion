@@ -988,10 +988,11 @@
       "second_sources": []
     },
     "implied_port": {
-      "says": "Where a connection to the front door (overlay 80/443) goes: the service the Host header or TLS server name names on this device, if the peer may use its shared port (the engine's localhost-port decision); else one sentence.",
+      "says": "Where a connection to a service name with no port goes: 80 and 443 reach the shared port (services_view::implied_port, asked by the front door and the proxy); at the front door the Host header or TLS server name names the service on this device, reached if the peer may use its shared port (the engine's localhost-port decision), else one sentence.",
       "model": null,
       "model_gap": "the model has no packet plane",
       "code": [
+        "crates/filament-peerloop/src/services_view.rs::implied_port",
         "crates/filament-peerloop/src/l3/service_door.rs::route"
       ],
       "guard": "crates/tunlion-source-guards/tests/service_names_guard.rs::one_decision_routes_an_implied_port",

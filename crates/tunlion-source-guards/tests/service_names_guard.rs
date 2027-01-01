@@ -74,7 +74,9 @@ fn one_rule_says_what_a_device_serves() {
 #[test]
 fn one_resolver_matches_a_name_to_a_service() {
     let makers = files_with("Lookup::Service(");
-    let allowed = ["crates/filament-peerloop/src/dns.rs", "crates/filament-peerloop/src/l3/service_door.rs"];
+    // The resolver, and the two that act on its answer (the door, the proxy's
+    // `service_target`): each calls `Zone::lookup` and matches its result.
+    let allowed = ["crates/filament-peerloop/src/dns.rs", "crates/filament-peerloop/src/l3/service_door.rs", "cli/src/expose.rs"];
     let extra: Vec<&String> = makers.iter().filter(|m| !allowed.contains(&m.as_str())).collect();
     assert!(extra.is_empty(), "a name matched to a service outside the resolver: {extra:?}");
     let by_hand: Vec<String> = production_sources()
@@ -89,6 +91,15 @@ fn one_resolver_matches_a_name_to_a_service() {
 fn one_decision_routes_an_implied_port() {
     let makers = files_with("Route::Forward {");
     assert_eq!(makers, vec!["crates/filament-peerloop/src/l3/service_door.rs".to_string()]);
+    // No second port map: 80/443 become the shared port only in implied_port.
+    let mappers: Vec<String> = production_sources()
+        .into_iter()
+        .filter(|(rel, t)| {
+            (t.contains("== 80 ||") || t.contains("== HTTP_PORT ||")) && rel != "crates/filament-peerloop/src/services_view.rs"
+        })
+        .map(|(rel, _)| rel)
+        .collect();
+    assert!(mappers.is_empty(), "a second implied-port decision: {mappers:?}");
 }
 
 #[test]

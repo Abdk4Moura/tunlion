@@ -42,16 +42,7 @@ pub const EVERY_MEMBER: &str = "all your devices";
 /// one knows, by key, with the name it gives each; this device included),
 /// as the zone answers them. Pure.
 pub fn rows(store: &Store, local: &LocalState, me: &DeviceKey, names: &BTreeMap<DeviceKey, String>, clock_now: u64) -> Vec<ServiceRow> {
-    let services = crate::access_gate::services_in(store, local, me, clock_now);
-    let own_name = names.get(me).cloned().unwrap_or_default();
-    let entries: Vec<Entry> = names
-        .iter()
-        .filter(|(k, _)| *k != me)
-        .map(|(k, n)| Entry { name: n.clone(), v6: filament_overlay::addr_from_pubkey(k), v4: None })
-        .collect();
-    let zone = Zone::new(None, entries, &Default::default())
-        .with_own(Some(Entry { name: own_name, v6: filament_overlay::addr_from_pubkey(me), v4: None }))
-        .with_services(services.iter().map(|(d, n, p)| Svc { name: n.clone(), device: filament_overlay::addr_from_pubkey(d), port: *p }));
+    let zone = zone(store, local, me, names, clock_now);
     let by_v6: BTreeMap<std::net::Ipv6Addr, DeviceKey> =
         names.keys().chain(std::iter::once(me)).map(|k| (filament_overlay::addr_from_pubkey(k), *k)).collect();
     let may = |dev: &DeviceKey, port: u16| -> bool {
@@ -84,6 +75,40 @@ pub fn rows(store: &Store, local: &LocalState, me: &DeviceKey, names: &BTreeMap<
         .collect();
     out.sort_by(|a, b| (!a.mine, &a.device, &a.name).cmp(&(!b.mine, &b.device, &b.name)));
     out
+}
+
+/// The ports a service name with no port arrives on: plain HTTP and TLS.
+pub const HTTP_PORT: u16 = 80;
+pub const TLS_PORT: u16 = 443;
+
+/// THE service-port decision: the port a connection to a service name
+/// reaches. The ports a name with no port implies (80, 443) reach the shared
+/// port; any other port is asked as it is. The front door and the proxy both
+/// ask this. Pure.
+pub fn implied_port(asked: u16, svc: &Svc) -> u16 {
+    if asked == HTTP_PORT || asked == TLS_PORT {
+        svc.port
+    } else {
+        asked
+    }
+}
+
+/// The names zone a process without the daemon's resolves by: the devices
+/// `names` gives (this one included) and the live services in `store`, under
+/// the mesh label. The same `Zone` and the same services the daemon serves.
+pub fn zone(store: &Store, local: &LocalState, me: &DeviceKey, names: &BTreeMap<DeviceKey, String>, clock_now: u64) -> Zone {
+    let services = crate::access_gate::services_in(store, local, me, clock_now);
+    let own_name = names.get(me).cloned().unwrap_or_default();
+    let entries: Vec<Entry> = names
+        .iter()
+        .filter(|(k, _)| *k != me)
+        .map(|(k, n)| Entry { name: n.clone(), v6: filament_overlay::addr_from_pubkey(k), v4: None })
+        .collect();
+    let label = access_store::mesh_label_of(store);
+    Zone::new(label.as_deref(), entries, &Default::default())
+        .with_local_name(access_store::current_mesh_name(store, clock_now).as_deref())
+        .with_own(Some(Entry { name: own_name, v6: filament_overlay::addr_from_pubkey(me), v4: None }))
+        .with_services(services.iter().map(|(d, n, p)| Svc { name: n.clone(), device: filament_overlay::addr_from_pubkey(d), port: *p }))
 }
 
 /// Who holds a live connect grant on this device's service `name`, in words.
