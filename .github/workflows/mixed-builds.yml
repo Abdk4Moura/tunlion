@@ -69,7 +69,7 @@ jobs:
           case "${{ matrix.which }}" in
             head) ref="$(git rev-parse HEAD)" ;;
             # The last stable CLI release (no prerelease suffix).
-            tag)  ref="$(git tag -l 'cli-v*' --sort=-v:refname | grep -vE -- '-[a-z]' | head -1)" ;;
+            tag)  ref="$(git tag -l 'cli-v*' --sort=-v:refname | grep -E '^cli-v[0-9]+\.[0-9]+\.[0-9]+$' | head -1)" ;;
             # The commit before the PR base (push, dispatch: before this commit).
             prev) base="${{ github.event.pull_request.base.sha || github.sha }}"; ref="$(git rev-parse "$base^")" ;;
           esac
