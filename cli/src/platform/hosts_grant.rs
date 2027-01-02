@@ -7,13 +7,12 @@
 /// prompt, otherwise by naming the command. Returns the line to show, if any.
 #[cfg(target_os = "linux")]
 pub(crate) fn remove_old_hosts_grant() -> Option<String> {
-    use std::io::IsTerminal as _;
     let user = std::env::var("USER").ok().filter(|u| u != "root")?;
     let out = super::command("getfacl").args(["-cp", "/etc/hosts"]).output().ok()?;
     if !old_hosts_grant(&String::from_utf8_lossy(&out.stdout), &user) {
         return None;
     }
-    let removed = std::io::stdin().is_terminal()
+    let removed = crate::platform::stdin_is_terminal()
         && super::command("sudo")
             .args(["setfacl", "-x", &format!("u:{user}"), "/etc/hosts"])
             .status()

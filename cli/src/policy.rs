@@ -8,7 +8,6 @@
 use crate::shared_defs::{NO_INTERACTIVE, NO_RELAY};
 use crate::ui;
 use anyhow::{anyhow};
-use std::io::IsTerminal;
 use std::time::Duration;
 
 /// G-k: how long the recv quiet-check must hold (everything done, nobody
@@ -36,7 +35,7 @@ pub(crate) fn relay_forbidden() -> bool {
 /// parse error + expected format and non-zero exit for a malformed arg, or the
 /// existing non-interactive default for a missing-but-optional code). NEVER block.
 pub(crate) fn interactive_allowed() -> bool {
-    std::io::stdin().is_terminal()
+    crate::platform::stdin_is_terminal()
         && !NO_INTERACTIVE.load(std::sync::atomic::Ordering::Relaxed)
         && std::env::var_os("TUNLION_NONINTERACTIVE").is_none()
 }

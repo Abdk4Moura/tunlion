@@ -1604,7 +1604,7 @@ fn run_reset(dry_run: bool, yes: bool) -> Result<()> {
     }
     // Destructive: confirm at a TTY, require --yes in a pipe (never hang).
     if !yes {
-        if std::io::stdin().is_terminal() {
+        if crate::platform::stdin_is_terminal() {
             // Esc declines like n.
             let line = crate::prompt_line(
                 "reset ALL settings to defaults? this clears global + per-peer overrides [y/N] ",

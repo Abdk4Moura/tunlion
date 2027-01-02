@@ -1056,7 +1056,7 @@ async fn try_warm_pty(
 pub async fn pty_cmd(server: &str, peer: &crate::device_names::DeviceAddr, relay: bool, cmd: Vec<String>) -> Result<()> {
     let one_shot = cmd.join(" ");
     use std::io::IsTerminal;
-    let stdin_is_tty = std::io::stdin().is_terminal();
+    let stdin_is_tty = crate::platform::stdin_is_terminal();
     let interactive = stdin_is_tty && std::io::stdout().is_terminal();
     // Random, per-invocation, in-memory only: distinct runs never collide; only
     // THIS process's reconnects reattach (see the user's "same client" concern).

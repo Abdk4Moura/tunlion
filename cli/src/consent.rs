@@ -183,9 +183,9 @@ pub(crate) fn piped_phrase(source: &str) -> Result<(OwnerKey, Consent)> {
 /// [`piped_phrase`]'s reading, for a caller that needs the words themselves
 /// (setup's resume compares the phrase before it signs with it).
 pub(crate) fn read_phrase_input(source: &str) -> Result<RecoveryPhrase> {
-    use std::io::{IsTerminal, Read};
+    use std::io::Read;
     crate::owner_proof::phrase_source_stdin_only(source).map_err(|e| err(ExitKind::Usage, e))?;
-    let raw = match crate::owner_proof::phrase_read(std::io::stdin().is_terminal()) {
+    let raw = match crate::owner_proof::phrase_read(crate::platform::stdin_is_terminal()) {
         crate::owner_proof::PhraseRead::HiddenLine => Zeroizing::new(crate::prompt_secret("  Enter 12-word recovery phrase: ")?),
         crate::owner_proof::PhraseRead::ToEnd => {
             let mut s = String::new();

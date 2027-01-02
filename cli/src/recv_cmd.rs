@@ -94,7 +94,7 @@ pub(crate) async fn recv_cmd(
             .unwrap_or(false),
         daemon_ready: false,
         pid: std::process::id(),
-        interactive_terminal: std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        interactive_terminal: crate::platform::stdin_is_terminal(),
         pair_grace: std::env::var("TUNLION_PAIR_GRACE_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
