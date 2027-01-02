@@ -115,7 +115,7 @@ from  phone          may  route 192.168.1.0/24  via  studio  until  revoked
    device that may open a shell there (a shell grant, or a passkey exception
    for shell, with the same end) may also connect to its localhost ports,
    since a shell already reaches every one of them; a frozen device, or one
-   the never switch shuts out of shell, gets nothing. A key-joined device
+   the never switch shuts out of shell, gets nothing. A temporary member
    (section 9) is an explicit-only peer: it reaches only what grants name. Each
    device can switch to "only what I explicitly expose", and **primary devices
    default to it** (so even ssh to a primary device over the mesh needs
@@ -144,7 +144,7 @@ from  phone          may  route 192.168.1.0/24  via  studio  until  revoked
    mesh** within the window (default 24 hours, set per mesh).
    - "Heard from the mesh" means received, and verified against the owner key,
      an object or a gossip exchange from a current member that was **enrolled
-     with owner proof**. Key-joined devices do not count.
+     with owner proof**. Temporary members do not count.
    - Devices in no mesh and one-shot users are exempt.
    - A device with no real-time clock uses a time floor: the latest time
      signed by a live credential. No device's signed time (its own included)
@@ -435,8 +435,8 @@ Remove work-macbook-pro
 ## 6. History and gossip
 
 - **History** is recorded on the target device: metadata only, never contents.
-  Gossiped among devices enrolled with owner proof (never to key-joined
-  devices, never across bridges); each side keeps its own records; 90 days by
+  Gossiped among devices enrolled with owner proof (never to temporary
+  members, never across bridges); each side keeps its own records; 90 days by
   default, with a size cap.
 - **Tamper evidence.** Each device's history is a hash chain; its head (length
   and hash) is gossiped with every exchange. A peer whose stored head is no
@@ -495,9 +495,9 @@ What should your devices be able to do with each other?
 **Groups** ("groups" in the UI, `tag` in the CLI) are created on demand, never
 built in, suggested once when useful (at the 4th device: [Make a group] [Not
 now]; "Not now" is final). A device can be in several groups. "Everyone"
-(the `all` grantee on rules) means every live member of the mesh: devices
-enrolled with owner proof and devices joined with a join key. Key-joined
-devices belong only to the key's groups and stay explicit-only for network
+(the `all` grantee on rules) means every live member of the mesh: the
+owner's own devices and temporary members, however each one joined. A
+temporary member is in its groups, if any, and stays explicit-only for network
 reach (section 9).
 
 ```
@@ -665,16 +665,22 @@ Connect with Ana's laptop
 ## 9. Join keys
 
 A join key is an introduction with a lifetime, created once with owner proof.
-A device presenting it is **enrolled** into the groups the key names, within
-its use count and expiry. It is a first-class way to join, alongside the code.
-It is for any device, your own laptop as much as a server or a CI runner: it
-lets a device join with no one at it. Whether that device becomes one of
-yours or a temporary one is a choice made when it joins, not a property of
-the key: "One of my devices" or "Temporary" (below), and one of your
-devices only once you approve it.
+It is a first-class way to join, alongside the code, for any device: your own
+laptop as much as a server or a CI runner. There is ONE key type with knobs
+(owner, 2027-01-02: "one join key, with different knobs"), like an auth key:
+making the key is the owner's approval, so a device joins with no one at it
+and no owner online.
 
-- **Options:** `--uses N` or `--reusable`; `--expires <duration|date>`;
-  `--ephemeral`; `--group <g>...`.
+A device's class is never read from how it joined. It is one of the owner's
+own devices or a temporary member, and that is the key's class knob, set when
+the key is made, exactly as the choice made at a code pairing sets it there.
+dovm and build-1 joined with a key and are ordinary own devices.
+
+- **Knobs:** own devices or temporary (`--own-devices`, else temporary);
+  `--uses N` or `--reusable`; `--expires <duration|date>`; `--ephemeral`
+  (temporary only); `--group <g>...`, optional; `--name` for the one device a
+  single-use own key admits. A group is an extra, never a class: it is what
+  its grants and nevers make it (a group may forbid file sends, for example).
   - **Ephemeral** means the enrolment ends when the device leaves: on
     `tunlion down`, or after 30 minutes unheard. An owner-enrolled member
     that has watched for 30 minutes, awake and online (the watch starts
@@ -695,12 +701,17 @@ devices only once you approve it.
     revocation, or an owner removal or freeze (of it or of its recorder). A
     record dated ahead of the receiver's clock is refused. Cross-member
     liveness (signed "heard" attestations) is not gossiped yet.
-- **Scope.** Key-joined devices belong only to the key's groups and not to
-  the owner-enrolled mesh group: they never count as "heard from the mesh",
-  and get no history gossip. They are explicit-only peers for network reach
-  (rule 6), while the owner's default files grant (`all`) covers them like
-  owner-enrolled devices. A key never carries owner powers. CI runners are
-  just key-joined devices.
+- **Scope.** A device an own key admits is one of the owner's devices like
+  any other (it is in `mine`, the own mesh, and reaches what they reach); an
+  owner device signs its `Enrol` when it next sees it, with no prompt, and
+  only then may it witness redemptions (WITNESS). A temporary member is in
+  the key's groups, if any, and not in the own mesh: it never counts as
+  "heard from the mesh", gets no history gossip, and is an explicit-only peer
+  for network reach (rule 6). The owner's default files grant (`all`) covers
+  every device, own or temporary, unless a group it is in forbids it. A key
+  never carries an owner credential: no device holds owner powers because of
+  a key. A legacy owned key (one use, a name, no group) reads as the own key
+  it was.
 - **The token** is about 35 characters: `tlk_` plus, in base58, an 8-byte key
   ID and a 16-byte secret. The full signed `AuthKey` record lives in the mesh
   and is gossiped like any object; no server holds it. It carries the groups,
@@ -710,7 +721,7 @@ devices only once you approve it.
 - **Finding members.** A joiner meets members on a channel derived from the
   key ID and the key's public key, so only a token holder finds them. Members
   meet each other on a channel derived from the mesh's genesis; a device that
-  once held the mesh's objects (a removed device, or a key-joined device whose
+  once held the mesh's objects (a removed device, or a temporary member whose
   membership ended) can still compute it.
 - **Redemption.**
   - The joining device signs ("redeem", key ID, its own device key, the
@@ -743,17 +754,14 @@ devices only once you approve it.
     sessions end.
   - The residual is bounded by the number of owner-enrolled recorders and is
     accepted. Expiry is exact (each recorder's clock).
-- **One of my devices.** At a key join the person chooses "one of my devices"
-  or temporary (Enter, a pipe and `--json` are temporary). "One of my
-  devices" joins as a temporary member, then asks the owner: the device signs
-  one ask carrying exactly its own `Enrol`, which only owner-enrolled devices
-  see. The owner approves it on one of their devices (`tunlion requests`, or
-  the phone's card) by entering the number the device shows, then the usual
-  owner proof, which signs that `Enrol`. A decline sticks to the device until
-  it joins again; an hour of silence leaves it temporary. A
-  leaked key alone never yields an own device. An ephemeral key never asks.
-- **Lifecycle.** The key is shown once. `tl join-keys` lists keys, their uses, and
-  the devices they enrolled. Revoking a key stops new joins; removing the
+- **The owner's approval is the key.** The owner signs the class with the
+  key (the card and the Touch ID prompt say it first: "for your own devices"
+  or "for temporary members"), so there is no ask at the join. A leaked own
+  key admits own devices until it is used up, expires or is revoked: keep own
+  keys single-use and short where that fits.
+- **Lifecycle.** The key is shown once. `tl join-keys` lists every key made
+  (open, used up, expired or revoked), its class, uses and the devices it
+  admitted. Revoking a key stops new joins; removing the
   devices already joined is a separate choice. Freezing a device offers to
   revoke the keys created on it.
 - **Agent flow:**
@@ -840,7 +848,7 @@ Ask Alice for 1 hour? [Y/n]
   device's shell closure) yields to an allowance, made with owner proof of
   rank 2 or more (Touch ID on the primary). It names one device, one subject
   and one verb; the subject must be a device of the same mesh enrolled with
-  owner proof (never a key-joined device or an outsider). Its end is optional:
+  owner proof (never a temporary member or an outsider). Its end is optional:
   timed, or standing until revoked. It ends when it is revoked (by the device
   it opens or any owner proof), when its subject is frozen, or when a rank-3
   cut ends the key that made it. It is recorded in that device's history, and
@@ -1030,7 +1038,7 @@ engine:
   step) is checked against per-decision invariants. These cover:
   - freeze, including a strip check: deleting what a cut device's keys, and keys
     they added, signed changes nothing;
-  - never, owner shell, explicit-only primary devices and key-joined peers;
+  - never, owner shell, explicit-only primary devices and temporary members;
   - no chaining, cascade, fail-closed;
   - grant witnesses, including route prefixes;
   - revoke (a strip check);

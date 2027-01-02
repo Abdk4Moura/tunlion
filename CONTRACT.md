@@ -1485,7 +1485,7 @@ device's local settings or switches.
 - A8 **Exposure.** Outsiders reach only published services and granted verbs,
   and route nothing. Inside the mesh any listening port is
   reachable by devices enrolled with owner proof, unless the device chose
-  "only what I expose", the default on primary devices; key-joined devices reach
+  "only what I expose", the default on primary devices; temporary members reach
   only what grants name. The stateful per-peer inbound filter enforces this: a
   foreign source passes only as the return of a flow we opened through that
   peer, or a related ICMP/ICMPv6 error embedding such a flow; all our interface
@@ -1516,8 +1516,9 @@ device's local settings or switches.
   carrying the served-session marker before any prompt (the same accident
   guard). The token is printed once, in that command's result. Use counts are settled by when the
   judging device first held each redemption, then by recorder time.
-  Key-joined devices are explicit-only peers and never count as hearing
-  from the mesh. An ephemeral membership ends on the device's departure, or
+  Temporary members (a key's class knob set to temporary) are explicit-only
+  peers and never count as hearing from the mesh; a device an own key admits
+  is one of the owner's devices like any other. An ephemeral membership ends on the device's departure, or
   after 30 minutes unheard. A `Left` is a member's claim about another device
   and is advisory: it counts only at a device that has not heard the lease since
   the record's time and has itself gone the window without hearing it, by its
@@ -1575,7 +1576,7 @@ device's local settings or switches.
   closes, for both ends, every link whose peer its engine no longer counts
   (not only peers a Freeze or Remove names). A device whose own objects no
   longer enrol it still links with a device whose engine enrols it and which
-  its own engine enrols. Key-joined devices are not auto-meshed. Model:
+  its own engine enrols. Temporary members are not auto-meshed. Model:
   `proofs/fleet_automesh_model.py` (mutants `one-sided`, `sweep-named-only`,
   `self-lapsed-refuses`).
 

@@ -15,6 +15,19 @@ release build failed and nothing was published under it.
 
 ## [0.9.11] - 2027-01-02
 
+### Changes
+- One join key, with knobs: `tunlion join-key create` makes each device that
+  joins one of your own devices (`--own-devices`) or a temporary member, and
+  a group is optional (`--group`). Uses, expiry and, for temporary members,
+  `--ephemeral` work the same either way. Making the key is your approval:
+  nothing is asked at the join. A device is never treated differently for
+  having joined with a key. Keys made before keep what they were.
+- `tunlion expose <port> --peer mine` is reachable by your own devices only,
+  however each one joined, never by a temporary member.
+- The desktop app lists temporary members with the temporary
+  devices, and "Let someone in" makes a join key with an optional group for
+  either kind of device.
+
 ### Fixes
 - Windows: "Let someone in" in the desktop app sends the pairing offer
   again. In 0.9.10 the other device waited and then reported that the
@@ -438,8 +451,8 @@ release build failed and nothing was published under it.
 ### Known issues
 - A phone you just paired from the desktop window is listed under "Show N
   offline" until you turn tunlion on in the phone app.
-- A device that joined with a group join key may not be offered as an exit
-  node; devices added as your own devices work.
+- A temporary member (a device a join key admitted as temporary) may not be
+  offered as an exit node; your own devices work, however they joined.
 
 ## [0.9.9] - 2026-12-27
 

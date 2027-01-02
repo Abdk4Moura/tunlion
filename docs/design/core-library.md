@@ -332,15 +332,14 @@ refused (`Usage`, "that is not a join key") before anything is sent; a device
 that already holds a mesh is refused (`Refused`). The result is the same
 `JoinResult` as an invitation join, with `ceiling` the key's groups,
 `expires` the membership's end (0 when it has none) and `joining_line` always
-`None`: a join key alone never makes this device one of an
-owner's own devices. Blocking; call it off the UI thread.
+`None`. Blocking; call it off the UI thread.
 
-A group key makes a temporary member and nothing more: there is no ask to
-become one of the owner's devices. The way to an own device is an owned key
-(`tunlion join-key create --own-devices --name NAME`): the token is joined the
-same way, and the device becomes one of the owner's devices under the signed
-name with no owner at the screen. (The earlier `join_as`, `join_approval`,
-`join_asks` and `answer_join_ask` are gone.)
+There is one join key type; what the device becomes is the key's class knob,
+set when the owner made it: one of the owner's own devices
+(`tunlion join-key create --own-devices`) or a temporary member. A group is
+optional either way. There is no ask at the join: the key is the owner's
+approval. (The earlier `join_as`, `join_approval`, `join_asks` and
+`answer_join_ask` are gone.)
 
 There is no second question on the joining side: `answer_owner`, `pending_owner_consent`, `OwnerAnswer` and `PendingOwnerConsent` are gone, and so is `JoinResult.owner_consent` (replaced by the information line `joining_line`).
 
