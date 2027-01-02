@@ -306,6 +306,10 @@ mod imp {
         /// The reply is the last thing on the socket: read in chunks within
         /// `wait`.
         Final { max: usize, wait: Duration },
+        /// The first line only, a `held` line included: for a question that
+        /// wants the daemon's answer now and no answer later (a forward's
+        /// probe), the hold itself is the answer.
+        First { max: usize },
     }
 
     /// The words of a daemon's "no": `err`, `error` (a sentence or the CLI's
@@ -356,6 +360,7 @@ mod imp {
                     .await
                     .map_err(|_| NoAnswer::TimedOut)?
                     .map_err(|_| NoAnswer::Mismatch)?,
+                Read::First { max } => read_line(&mut s, max).await.map_err(|_| NoAnswer::Mismatch)?,
             };
             let v: Value = serde_json::from_str(&reply).map_err(|_| NoAnswer::Mismatch)?;
             Ok((s, v))
@@ -431,9 +436,26 @@ mod imp {
         /// One probe open of `peer`:`rport` through the daemon's warm link,
         /// closed at once: answered (the peer accepted), refused (the peer's
         /// or the daemon's no), or no answer.
+        ///
+        /// A daemon that holds the open (the peer's link is in flight) has no
+        /// answer now: that is "no link yet", said with the hold's words, and
+        /// the probe does not wait for the hold's deadline. The forward then
+        /// listens and opens the link on its first connection, whose own open
+        /// is held as any other.
         pub async fn forward_probe(&self, peer: &str, rport: u16) -> DaemonReply<(), DaemonNo> {
-            // Dropping the socket closes the bridged stream.
-            self.try_open_reason(peer, rport).await.map(|_sock| ())
+            if reuse_disabled() {
+                return DaemonReply::NoAnswer(NoAnswer::NotUsed);
+            }
+            let req = json!({ "op": "open", "peer": peer, "rport": rport });
+            // Dropping the socket closes the bridged stream, or ends the hold.
+            match self.exchange(&req, Read::First { max: 4096 }).await {
+                Err(why) => DaemonReply::NoAnswer(why),
+                Ok((_, v)) if v.get("held").is_some() => {
+                    DaemonReply::Refused(DaemonNo::NoLink(v["held"].as_str().unwrap_or("its link is in flight").to_string()))
+                }
+                Ok((_, v)) if v["ok"].as_bool() == Some(true) => DaemonReply::Answered(()),
+                Ok((_, v)) => DaemonReply::Refused(DaemonNo::from_reply(&v)),
+            }
         }
 
         /// Open a PTY shell on `peer` THROUGH a local daemon's warm link.
