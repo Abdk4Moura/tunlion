@@ -60,21 +60,6 @@ pub(crate) fn key_expiry(raw: &str, now: u64) -> Result<u64> {
     }
 }
 
-/// How long a key for one of your own devices lives when `--expires` is not
-/// given, and the longest it may: it makes an owner device, so it is short.
-pub(crate) const OWNED_DEFAULT_EXPIRES: &str = "1h";
-pub(crate) const OWNED_MAX_SECS: u64 = 7 * 86_400;
-
-/// When an owned key made at `now` stops admitting: `--expires`, else 1h, and
-/// never more than 7 days out. Pure.
-pub(crate) fn owned_expiry(raw: Option<&str>, now: u64) -> Result<u64> {
-    let end = key_expiry(raw.unwrap_or(OWNED_DEFAULT_EXPIRES), now)?;
-    if end > now.saturating_add(OWNED_MAX_SECS) {
-        bail_usage!("--expires {}: a key for your own devices lasts at most 7d", raw.unwrap_or_default());
-    }
-    Ok(end)
-}
-
 /// The name an owned key gives the device that joins with it, bound when the
 /// owner signs the key: a usable label, and, when a device of the mesh holds it
 /// now (`taken`), the one line the name rule says of a held name. Never
@@ -122,6 +107,7 @@ fn summary_json(k: &AuthKeySummary) -> Value {
     json!({
         "key_id": k.key_id,
         "groups": k.groups,
+        "class": if k.own { "own" } else { "temporary" },
         "owned": k.owned,
         "uses": k.uses,
         "used": k.used,
@@ -197,6 +183,17 @@ pub(crate) fn key_reason(groups: &[String], uses: Option<u64>, expires: u64, eph
     format!("{KEY_REASON} for {}: {who}{temporary}, until {until}", names.join(", "))
 }
 
+/// What the owner approves when signing the one join key: its class first
+/// (the knob every device that joins takes), then its other knobs. Pure but
+/// for the local time zone.
+pub(crate) fn key_prompt(groups: &[String], uses: Option<u64>, expires: u64, ephemeral: bool, own: bool, name: Option<&str>) -> String {
+    match (own, name) {
+        (true, Some(name)) => owned_key_reason(name, expires),
+        (true, None) => format!("{} (each one of your own devices)", key_reason(groups, uses, expires, ephemeral)),
+        (false, _) => key_reason(groups, uses, expires, ephemeral),
+    }
+}
+
 /// `join-key create` without a terminal, where this device holds no Touch ID key.
 pub(crate) const KEY_NEEDS_TOUCH_ID: &str = "refused: without a terminal, a join key is made only with Touch ID or your Mac password, through a key this device does not hold; run `tunlion join-key create` at its terminal, or pass --phrase-file -";
 
@@ -218,7 +215,8 @@ pub(crate) const GROUP_QUESTION: &str =
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn key_create_cmd(
     groups: Vec<String>,
-    own: Option<String>,
+    own: bool,
+    name: Option<String>,
     uses: Option<u64>,
     reusable: bool,
     expires: Option<String>,
@@ -231,16 +229,16 @@ pub(crate) async fn key_create_cmd(
     crate::lockdown_off::served_refusal(crate::consent::remote_session(), KEY_SERVED)?;
     // From the main menu (or typed bare) at a terminal: offer a group, which
     // is optional (Enter: none). Without a terminal, no --group is no group.
-    let groups = if own.is_none() && groups.is_empty() && !json_output && interactive_allowed() {
+    let groups = if groups.is_empty() && !json_output && interactive_allowed() {
         let g = crate::prompt_line(GROUP_QUESTION)?;
         let g = g.trim();
         if g.is_empty() { Vec::new() } else { vec![g.to_string()] }
     } else {
         groups
     };
-    // An owned key is made for one named device of the owner's; any other
-    // key's devices may go into groups, or into none.
-    let owned_name = match &own {
+    // ONE join key, its knobs: own devices or temporary (`own`), uses,
+    // expiry, groups (optional), and for a single-use own key a name.
+    let owned_name = match &name {
         Some(raw) => {
             let taken = crate::device_names::taken_names_here().into_iter().collect();
             let (name, held) = owned_key_name(raw, &taken)?;
@@ -251,13 +249,14 @@ pub(crate) async fn key_create_cmd(
         }
         None => None,
     };
-    let groups = if owned_name.is_some() { Vec::new() } else { key_groups(&groups)? };
-    let uses = if owned_name.is_some() { Some(1) } else { key_uses(uses, reusable)? };
+    let groups = key_groups(&groups)?;
+    let uses = key_uses(uses, reusable)?;
+    if owned_name.is_some() && uses != Some(1) {
+        bail_usage!("--name names the one device a single-use key admits; leave it out for a key of several uses");
+    }
     let now = now_utc_secs();
-    let expires_at = match owned_name {
-        Some(_) => owned_expiry(expires.as_deref(), now)?,
-        None => key_expiry(expires.as_deref().unwrap_or(DEFAULT_EXPIRES), now)?,
-    };
+    // Expiry is a knob like the others: the same rule for every key.
+    let expires_at = key_expiry(expires.as_deref().unwrap_or(DEFAULT_EXPIRES), now)?;
     if auth.challenge {
         bail_usage!(
             "join-key create cannot print a passkey challenge ahead of time (the record carries a key made at signing); confirm interactively, or pass --phrase-file or --assertion-file"
@@ -285,21 +284,15 @@ pub(crate) async fn key_create_cmd(
     group_ids.sort();
     group_ids.dedup();
     let makes = words.makes.take();
-    let object = match &owned_name {
-        Some(name) => Object::OwnedKey {
-            key_id: token.key_id,
-            public: token.public_key()?,
-            name: name.clone(),
-            expires: expires_at,
-        },
-        None => Object::AuthKey {
-            key_id: token.key_id,
-            public: token.public_key()?,
-            groups: group_ids,
-            uses,
-            expires: expires_at,
-            ephemeral,
-        },
+    let object = Object::AuthKey {
+        key_id: token.key_id,
+        public: token.public_key()?,
+        groups: group_ids,
+        uses,
+        expires: expires_at,
+        ephemeral,
+        own,
+        name: owned_name.clone(),
     };
     let object = if makes.is_empty() {
         object
@@ -343,10 +336,7 @@ pub(crate) async fn key_create_cmd(
         if crate::owner_proof::offered_touchid_key(&config_dir, &ps, self_dev.as_ref(), &verifier).is_none() {
             return Err(err(ExitKind::Denied, KEY_NEEDS_TOUCH_ID));
         }
-        let reason = match &owned_name {
-            Some(name) => owned_key_reason(name, expires_at),
-            None => key_reason(&groups, uses, expires_at, ephemeral),
-        };
+        let reason = key_prompt(&groups, uses, expires_at, ephemeral, own, owned_name.as_deref());
         let signed = crate::touchid::sign_object_for(&config_dir, object, &verifier, &reason, &crate::consent::os_unlock()?)
             .map_err(|e| err(ExitKind::Denied, format!("refused: no join key was made: {e}")))?;
         (signed, None)
@@ -367,6 +357,7 @@ pub(crate) async fn key_create_cmd(
             "key_id": key_id,
             "token": tlk.as_str(),
             "groups": groups,
+            "class": if own { "own" } else { "temporary" },
             "owned": owned_name,
             "uses": uses,
             "expires": expires_at,
@@ -377,9 +368,10 @@ pub(crate) async fn key_create_cmd(
         ui::say(&format!(
             "{} Join key {key_id} for {} ({}, expires {}{})",
             ui::paint(ui::Tone::Ok, "ok"),
-            match &owned_name {
-                Some(name) => format!("your own device {name}"),
-                None => groups.join(", "),
+            match (&owned_name, own) {
+                (Some(name), _) => format!("your own device {name}"),
+                (None, true) => with_groups("your own devices", &groups),
+                (None, false) => with_groups("temporary members", &groups),
             },
             match uses {
                 Some(n) => format!("{n} use{}", if n == 1 { "" } else { "s" }),
@@ -394,6 +386,11 @@ pub(crate) async fn key_create_cmd(
         crate::outln!("{}", tlk.as_str());
     }
     Ok(())
+}
+
+/// A key's class with its groups, if any: "temporary members in ci". Pure.
+fn with_groups(class: &str, groups: &[String]) -> String {
+    if groups.is_empty() { class.to_string() } else { format!("{class} in {}", groups.join(", ")) }
 }
 
 /// `tunlion join-keys`.
@@ -418,9 +415,10 @@ pub(crate) fn keys_cmd(json_output: bool) -> Result<()> {
             "{}  {:<9} {}  {}  expires {}{}",
             k.key_id,
             state_text(k),
-            match &k.owned {
-                Some(name) => format!("own device {name}"),
-                None => k.groups.join(","),
+            match (&k.owned, k.own) {
+                (Some(name), _) => format!("own device {name}"),
+                (None, true) => with_groups("own devices", &k.groups),
+                (None, false) => with_groups("temporary", &k.groups),
             },
             uses_text(k),
             crate::ask_window::end_text(k.expires),
@@ -681,28 +679,24 @@ mod owned_key_tests {
         crate::Cli::try_parse_from(std::iter::once("tunlion").chain(words.iter().copied())).is_ok()
     }
 
-    /// The choice at creation is explicit and exclusive: `--own-devices` takes
-    /// a name and none of the group-key flags (single use, no ephemeral, no
-    /// count), and `--name` means nothing without it.
+    /// ONE join key, its class a knob (owner, 2027-01-02): `--own-devices`
+    /// takes every other knob a key has (a group, uses, reusable, expiry);
+    /// only `--ephemeral` (ending on `down`) is a temporary member's, and
+    /// `--name` means nothing without `--own-devices`.
     #[test]
-    fn an_owned_key_is_its_own_choice_with_none_of_the_group_flags() {
-        assert!(parses(&["join-key", "create", "--own-devices", "--name", "build-2"]));
+    fn own_devices_is_a_knob_on_the_one_key() {
+        assert!(parses(&["join-key", "create", "--own-devices"]), "an own key needs no name");
         assert!(parses(&["join-key", "create", "--own-devices", "--name", "build-2", "--expires", "2h"]));
+        assert!(parses(&["join-key", "create", "--own-devices", "--group", "servers", "--reusable"]));
+        assert!(parses(&["join-key", "create", "--own-devices", "--uses", "3"]));
         assert!(parses(&["join-key", "create", "--group", "ci", "--reusable"]));
-        assert!(!parses(&["join-key", "create", "--own-devices"]), "the name is bound at creation");
+        assert!(parses(&["join-key", "create"]), "a group is optional");
         assert!(!parses(&["join-key", "create", "--name", "build-2"]));
-        for refused in [["--group", "ci"], ["--uses", "3"], ["--reusable", ""], ["--ephemeral", ""]] {
-            let mut w = vec!["join-key", "create", "--own-devices", "--name", "build-2"];
-            w.extend(refused.iter().filter(|x| !x.is_empty()));
-            assert!(!parses(&w), "{refused:?} is refused with --own-devices");
-        }
+        assert!(!parses(&["join-key", "create", "--own-devices", "--ephemeral"]));
     }
 
     #[test]
-    fn an_owned_key_is_short_lived_and_named_once() {
-        assert_eq!(owned_expiry(None, 1_000).unwrap(), 1_000 + 3_600, "one hour by default");
-        assert_eq!(owned_expiry(Some("7d"), 1_000).unwrap(), 1_000 + 7 * 86_400);
-        assert!(owned_expiry(Some("8d"), 1_000).is_err(), "never more than 7 days");
+    fn an_own_key_name_is_named_once() {
         let none = std::collections::BTreeMap::new();
         assert_eq!(owned_key_name("Build 2", &none).unwrap(), ("build-2".to_string(), None));
         // ONE NAME RULE: a held name is signed as asked; the device is listed
@@ -796,6 +790,8 @@ mod tests {
                 uses: None,
                 expires: u64::MAX / 2,
                 ephemeral: false,
+                own: false,
+                name: None,
             }))
             .unwrap();
         }
@@ -856,6 +852,15 @@ mod tests {
         assert_eq!(key_expiry("2027-03-15", now).unwrap(), 1_805_068_800);
         assert!(key_expiry("2020-01-01", now).is_err());
         assert!(key_expiry("soon", now).is_err());
+    }
+
+    /// ONE join key type: `join-key create` makes only the `AuthKey` with
+    /// its class knob, never the legacy owned key kind.
+    #[test]
+    fn join_key_create_makes_one_key_type() {
+        let src = tunlion_source_scan::production(&tunlion_source_scan::source!("auth_keys.rs"));
+        assert!(!src.contains("Object::OwnedKey"), "the legacy owned key kind is read, never made");
+        assert!(src.contains("own,\n        name: owned_name.clone(),"), "the class is the key's knob");
     }
 
     /// A group is an optional choice at the join, never a kind of device

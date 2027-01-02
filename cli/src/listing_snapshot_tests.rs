@@ -78,6 +78,8 @@ pub(crate) fn fixture_with(
         uses: None,
         expires: now + 86_400,
         ephemeral: true,
+        own: false,
+        name: None,
     }))
     .unwrap();
     for n in 0..2u64 {

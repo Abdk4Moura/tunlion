@@ -74,6 +74,8 @@ fn authkey(id: &str, uses: Option<u32>, expires: i64, ephemeral: bool) -> Object
         expires,
         ephemeral,
         public: format!("pub-{id}"),
+        own: false,
+        name: None,
         signer: cred("pk1"),
     }
 }
@@ -405,7 +407,18 @@ fn a_departure_record_about_one_device_changes_nothing_about_another() {
 // ---- OWNEDKEY and WITNESS, as `proofs/access_model.py::ownedkey_check` ----
 
 fn ownedkey(id: &str, name: &str) -> Object {
-    Object::OwnedKey { key_id: id.into(), name: name.into(), expires: 10, public: format!("pub-{id}"), signer: cred("pk1") }
+    // The one join key with its own knob set: one use, no group, a name.
+    Object::AuthKey {
+        key_id: id.into(),
+        groups: vec![],
+        uses: Some(1),
+        expires: 10,
+        ephemeral: false,
+        public: format!("pub-{id}"),
+        own: true,
+        name: Some(name.into()),
+        signer: cred("pk1"),
+    }
 }
 
 /// The model's `ownedkey_check`: every subset of redemptions (one key's, a
@@ -515,4 +528,47 @@ fn the_own_mesh_grantee_is_the_devices_chosen_as_own_whatever_the_join_method() 
     assert!(!e.decide("pop", "ci1", &ask).0, "a temporary member is never mine");
     let all = share(Grantee::All);
     assert!(Engine::new(&all, &local, &w, 5).decide("pop", "ci1", &ask).0, "everyone covers the temporary member: mine is not everyone");
+}
+
+/// GUARD (owner, 2027-01-02: "one join key, with different knobs"): a device
+/// a join key admits is of the class the key's knob says, own or temporary,
+/// whatever else the key carries (uses, groups, ephemeral), and the own mesh
+/// (`mine`) selects it exactly when it is own. The class is never read from
+/// the credential's kind: the engine knows one key type (the source guard
+/// `one_join_key_guard` holds that).
+#[test]
+fn the_class_of_a_key_joined_device_is_the_keys_knob_never_its_kind() {
+    let w = world();
+    for own in [false, true] {
+        for uses in [Some(1), None] {
+            for groups in [vec![], vec!["ci".to_string()]] {
+                for ephemeral in [false, true] {
+                    if own && ephemeral {
+                        continue; // refused when the key is made: an own device does not end on `down`
+                    }
+                    let (mut objs, local) = genesis();
+                    objs.push(Object::AuthKey {
+                        key_id: "k".into(),
+                        groups: groups.clone(),
+                        uses,
+                        expires: FOREVER,
+                        ephemeral,
+                        public: "pub-k".into(),
+                        own,
+                        name: None,
+                        signer: cred("pk1"),
+                    });
+                    objs.push(redeem("k", &("ci1", 1, 1, true, "dvps")));
+                    let e = Engine::new(&objs, &local, &w, 5);
+                    let case = format!("own={own} uses={uses:?} groups={groups:?} ephemeral={ephemeral}");
+                    assert!(e.in_mesh("ci1"), "{case}: admitted");
+                    assert_eq!(e.owner_enrolled("ci1"), own, "{case}: the class is the knob");
+                    assert_eq!(e.members(tunlion_access::Selector::Mesh("M")).contains("ci1"), own, "{case}: mine is the own devices");
+                    assert_eq!(e.groups("ci1").into_iter().collect::<Vec<_>>(), groups, "{case}: a group is an optional extra");
+                    // A file send is allowed by default, as for any device.
+                    assert!(e.decide("pop", "ci1", &Ask::Use(Verb::Files)).0, "{case}: files by default");
+                }
+            }
+        }
+    }
 }

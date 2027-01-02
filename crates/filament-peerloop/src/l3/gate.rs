@@ -1337,6 +1337,8 @@ mod tests {
                         uses: Some(1),
                         expires: 100_000,
                         ephemeral: false,
+                        own: false,
+                        name: None,
                     },
                 ),
                 &v,

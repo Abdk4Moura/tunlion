@@ -57,7 +57,7 @@ internal fun LetInScreen(onPath: (LetInPath) -> Unit) {
 internal fun LetInPathScreen(core: TunlionCore, path: LetInPath, onCode: (CoreInviteKind, Long?) -> Unit, onRequests: () -> Unit) {
     val tl = LocalTl.current
     var group by rememberSaveable { mutableStateOf("") }
-    var temporary by rememberSaveable { mutableStateOf(false) }
+    var temporary by rememberSaveable { mutableStateOf(true) }
     var many by rememberSaveable { mutableStateOf(false) }
     var length by rememberSaveable { mutableIntStateOf(letInDefaultLength(path).toInt()) }
     var waiting by remember { mutableIntStateOf(0) }
@@ -66,9 +66,9 @@ internal fun LetInPathScreen(core: TunlionCore, path: LetInPath, onCode: (CoreIn
     Text(LetInStrings.name(path), style = TlType.title, color = tl.ink, modifier = Modifier.semantics { heading() })
     when (path) {
         LetInPath.NOBODY -> {
-            TlField(group, { group = it.take(64) }, "Group the devices join", mono = true, placeholder = "ci")
+            TlField(group, { group = it.take(64) }, "Group (optional)", mono = true, placeholder = "none")
             Choices("How many devices", listOf(false to "One device", true to "Any number"), many) { many = it }
-            Choices("Each device stays", listOf(false to "Until removed", true to "Removed when it ends"), temporary) { temporary = it }
+            Choices("Each device is", listOf(true to "Temporary", false to "One of my devices"), temporary) { temporary = it }
             Choices("Devices can join for", lengths, length) { length = it }
         }
         LetInPath.PERSON -> {

@@ -582,7 +582,7 @@ pub fn held_groups(store: &Store, me: Option<&DeviceKey>, local: &LocalState, cl
 pub fn open_key_groups(store: &Store, me: Option<&DeviceKey>, local: &LocalState, clock_now: u64) -> BTreeMap<GroupId, Vec<String>> {
     let open: BTreeSet<String> = crate::authkey_access::list_auth_keys(store, me, local, clock_now)
         .into_iter()
-        .filter(|k| k.owned.is_none() && k.open_for_joins())
+        .filter(|k| k.open_for_joins())
         .map(|k| k.key_id)
         .collect();
     let mut out: BTreeMap<GroupId, Vec<String>> = BTreeMap::new();

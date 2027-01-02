@@ -265,6 +265,9 @@ fn object(v: &Value) -> Option<Object> {
             expires: time(&a[4]),
             ephemeral: a[5].as_bool().unwrap(),
             public: st(&a[6]),
+            // The model's own key is the 10-tuple: own and name before the signer.
+            own: a.len() == 10 && a[7].as_bool() == Some(true),
+            name: if a.len() == 10 { a[8].as_str().map(String::from) } else { None },
             signer: signer(last),
         },
         "redeem" => Object::Redeem {

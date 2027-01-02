@@ -454,9 +454,14 @@ def in_prefix(addr, prefix):
 #   ("revoke", grant_obj, s)   ("never", who, verb, on, s)   selectors on both sides
 #   selectors: ("dev", d) ("group", g) ("all",) ("default",) ("pattern", p) ("mesh", m)
 #   ("exception", T, S, verb, until, s)        an allowance: rank 2 or more; until None stands until revoked
-#   ("authkey", kid, groups, uses, expires, ephemeral, pub, s)
-#   ("ownedkey", kid, name, expires, pub, s)   a key that admits ONE device as an
-#                                              owner device under `name` (OWNEDKEY)
+#   ("authkey", kid, groups, uses, expires, ephemeral, pub, s)   a temporary key
+#   ("authkey", kid, groups, uses, expires, ephemeral, pub, own, name, s)
+#                                              THE one join key with its class knob:
+#                                              own (True) makes each device it admits
+#                                              one of the owner's own (OWNEDKEY);
+#                                              name (or None) the name it is given
+#   ("ownedkey", kid, name, expires, pub, s)   legacy: read as the own key
+#                                              (own, 1 use, no group, the name)
 #   ("redeem", kid, dev, nonce, at, proof, recorder)   proof = "sig:"+pub
 #   ("keyrevoke", kid, at, s)
 #   ("batch", items, digest, s)
@@ -849,34 +854,19 @@ class Engine:
         return memo
 
     def _owned_key_admits(self):
-        """{device: name} admitted by owned keys: the earliest valid redemption
-        of each key (by first sight, then recorder time, then device: exactly one
-        device per key), proved by the key's secret, witnessed by a directly
-        enrolled device, before the key's expiry and revocation. The name is the
-        one the owner signed in the key."""
+        """{device: name} admitted by own keys (the one join key with its own
+        knob set): each device the key admits by the one admission rule
+        (`key_admitted`), under the name the owner signed in the key, else
+        the device's own."""
         out = {}
-        for k in self.of("ownedkey"):
-            _, kid, name, expires, pub, ks = k
-            if not self.cred_ok(ks):
+        for key in self.join_keys():
+            kid, groups, uses, expires, ephemeral, pub, own, name, ks = key
+            if not own:
                 continue
-            revoked_at = min([x[2] for x in self.of("keyrevoke") if x[1] == kid and self.cred_ok(x[-1])],
-                             default=FOREVER * 10)
-            valid = []
             for r in self.of("redeem"):
-                _, rkid, dev, nonce, at, proof, rec = r
-                if rkid != kid:
-                    continue
-                if proof != "sig:" + pub and MUTANT != "owned-unvalidated":
-                    continue
-                if self.direct_enrolled_until(rec) <= self.now and MUTANT != "owned-any-recorder":
-                    continue
-                if (at >= expires or at >= revoked_at) and MUTANT != "owned-no-expiry":
-                    continue
-                valid.append((self.sight.get((kid, dev), FOREVER * 10), at, dev))
-            if not valid:
-                continue
-            for _, _, dev in (sorted(valid) if MUTANT == "owned-many" else sorted(valid)[:1]):
-                out[dev] = name if MUTANT != "owned-own-name" else dev
+                dev = r[2]
+                if r[1] == kid and self.key_admitted(key, dev) is not None:
+                    out[dev] = name if MUTANT != "owned-own-name" else dev   # a later key's name wins
         return out
 
     def owned_name(self, d):
@@ -899,43 +889,78 @@ class Engine:
         """Enrolled with owner proof (not by key), live, not cut."""
         return self.owner_enrolled_until(d) > self.now
 
+    def join_keys(self):
+        """Every join key as (kid, groups, uses, expires, ephemeral, pub, own,
+        name, signer): ONE key type, its class a knob. A temporary key's
+        8-tuple reads as own=False; a legacy owned key as the own key it was
+        (one use, no group, the signed name). Memoized."""
+        memo = getattr(self, "_keys_memo", None)
+        if memo is None:
+            memo = []
+            for k in self.objs:                 # in the store's order, both spellings
+                if k[0] == "authkey" and len(k) == 8:
+                    _, kid, groups, uses, expires, ephemeral, pub, ks = k
+                    memo.append((kid, groups, uses, expires, ephemeral, pub, False, None, ks))
+                elif k[0] == "authkey":
+                    _, kid, groups, uses, expires, ephemeral, pub, own, name, ks = k
+                    memo.append((kid, groups, uses, expires, ephemeral, pub, bool(own), name, ks))
+                elif k[0] == "ownedkey":
+                    _, kid, name, expires, pub, ks = k
+                    memo.append((kid, (), 1, expires, False, pub, True, name, ks))
+            self._keys_memo = memo
+        return memo
+
+    def key_admitted(self, key, d):
+        """(d's first redemption time, the valid redemptions) when `key`
+        admits d, else None: ONE rule for every key, own or temporary. A
+        redemption counts when it is proved by the key's secret, recorded by a
+        directly enrolled device, before the key's expiry and revocation; uses
+        are settled by first sight here, then recorder time: a device is
+        admitted when fewer than `uses` distinct devices came strictly earlier
+        (ties both admitted)."""
+        kid, groups, uses, expires, ephemeral, pub, own, name, ks = key
+        if not self.cred_ok(ks):
+            return None
+        m = lambda tmp, owned: MUTANT == (owned if own else tmp)
+        revoked_at = min([x[2] for x in self.of("keyrevoke") if x[1] == kid and self.cred_ok(x[-1])],
+                         default=FOREVER * 10)
+        valid = []
+        for r in self.of("redeem"):
+            _, rkid, dev, nonce, at, proof, rec = r
+            if rkid != kid:
+                continue
+            if proof != "sig:" + pub and not m("unvalidated-key", "owned-unvalidated"):
+                continue
+            if self.direct_enrolled_until(rec) <= self.now and not m("any-recorder", "owned-any-recorder"):
+                continue
+            if (at >= expires or at >= revoked_at) and not m("key-no-expiry", "owned-no-expiry"):
+                continue
+            valid.append((at, dev, rec))
+        firsts = {}
+        for at, dev, _ in sorted(valid):
+            firsts.setdefault(dev, at)
+        if d not in firsts:
+            return None
+        if uses is not None and not (own and MUTANT == "owned-many"):
+            order = {x: (0 if MUTANT == "uses-by-recorder-time" else self.sight.get((kid, x), FOREVER * 10), t)
+                     for x, t in firsts.items()}
+            earlier = len({x for x in firsts if order[x] < order[d]})
+            if MUTANT == "uses-by-name":
+                earlier = len([x for x in sorted(firsts) if x < d])
+            if earlier >= uses:
+                return None
+        return firsts, valid
+
     def key_join(self, d):
-        """(until, groups) for a device admitted by an auth key, or None."""
+        """(until, groups) for a device a join key admitted (own or
+        temporary: the groups are the key's either way), or None."""
         best = None
-        for k in self.of("authkey"):
-            _, kid, groups, uses, expires, ephemeral, pub, ks = k
-            if not self.cred_ok(ks):
+        for key in self.join_keys():
+            kid, groups, uses, expires, ephemeral, pub, own, name, ks = key
+            got = self.key_admitted(key, d)
+            if got is None:
                 continue
-            revoked_at = min([x[2] for x in self.of("keyrevoke") if x[1] == kid and self.cred_ok(x[-1])],
-                             default=FOREVER * 10)
-            valid = []
-            for r in self.of("redeem"):
-                _, rkid, dev, nonce, at, proof, rec = r
-                if rkid != kid:
-                    continue
-                if proof != "sig:" + pub and MUTANT != "unvalidated-key":
-                    continue
-                if self.direct_enrolled_until(rec) <= self.now and MUTANT != "any-recorder":
-                    continue
-                if (at >= expires or at >= revoked_at) and MUTANT != "key-no-expiry":
-                    continue
-                valid.append((at, dev, rec))
-            # settle uses by first sight here, then recorder time: a device is
-            # admitted when fewer than `uses` distinct devices came strictly
-            # earlier (ties both admitted)
-            firsts = {}
-            for at, dev, _ in sorted(valid):
-                firsts.setdefault(dev, at)
-            if d not in firsts:
-                continue
-            if uses is not None:
-                order = {x: (0 if MUTANT == "uses-by-recorder-time" else self.sight.get((kid, x), FOREVER * 10), t)
-                         for x, t in firsts.items()}
-                earlier = len({x for x in firsts if order[x] < order[d]})
-                if MUTANT == "uses-by-name":
-                    earlier = len([x for x in sorted(firsts) if x < d])
-                if earlier >= uses:
-                    continue
+            firsts, valid = got
             # A redemption counts while its recorder stays owner-enrolled, so
             # the admission lasts no longer than the first of d's recorders
             # does (a lower bound: the earliest recorder lapsing can only move

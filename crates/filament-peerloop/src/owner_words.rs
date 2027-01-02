@@ -315,12 +315,15 @@ pub fn sentence(o: &Object, names: &Names, now: u64, tz: &FixedOffset) -> String
         }
         Object::Link { petname, until: u, .. } => format!("Link the mesh {petname}, {}", until(*u)),
         Object::Mesh { until: u, .. } => format!("Set up your mesh, {}", until(*u)),
-        Object::AuthKey { groups, expires, .. } => {
-            format!(
-                "Make a join key for groups {}, {}",
-                groups.iter().map(|g| names.group(g)).collect::<Vec<_>>().join(", "),
-                until(Some(*expires))
-            )
+        Object::AuthKey { groups, expires, own, name, .. } => {
+            let class = match (own, name) {
+                (true, Some(n)) => format!("your own device {n}"),
+                (true, None) => "your own devices".to_string(),
+                (false, _) => "temporary members".to_string(),
+            };
+            let groups: Vec<String> = groups.iter().map(|g| names.group(g)).collect();
+            let within = if groups.is_empty() { String::new() } else { format!(" in groups {}", groups.join(", ")) };
+            format!("Make a join key for {class}{within}, {}", until(Some(*expires)))
         }
         Object::OwnedKey { name, expires, .. } => {
             format!("Make a join key for your own device {name}, {}", until(Some(*expires)))
@@ -458,9 +461,11 @@ pub fn describe_object_raw(obj: &Object) -> String {
             let end = until.map_or_else(|| "until revoked".to_string(), |t| format!("until {t}"));
             format!("allow {v} on {} for {} {end}", short_dev(device), short_dev(subject))
         }
-        Object::AuthKey { key_id, groups, uses, expires, ephemeral, .. } => format!(
-            "create join key {} (groups [{}], uses {:?}, expires {expires}, ephemeral={ephemeral})",
+        Object::AuthKey { key_id, groups, uses, expires, ephemeral, own, name, .. } => format!(
+            "create join key {} ({}{}, groups [{}], uses {:?}, expires {expires}, ephemeral={ephemeral})",
             hex::encode(key_id),
+            if *own { "own devices" } else { "temporary members" },
+            name.as_deref().map(|n| format!(" named {n}")).unwrap_or_default(),
             groups.iter().map(crate::access_store::group_id).collect::<Vec<_>>().join(","),
             uses
         ),

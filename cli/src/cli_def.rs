@@ -290,10 +290,9 @@ pub(crate) enum Cmd {
     },
     /// Create or revoke join keys: any device may join with one (your own
     /// laptop, a server, a CI runner), with `tunlion up --join-key-file
-    /// <file>`. What it joins as is chosen when the key is made, never read
-    /// from how it joined: `--own-devices --name NAME` makes it one of your
-    /// own devices; any other key makes it a temporary member. A group is
-    /// optional (`--group`).
+    /// <file>`. What it joins as is the key's knob, set when the key is made:
+    /// `--own-devices` makes each one of your own devices, otherwise each is
+    /// a temporary member. A group is optional (`--group`).
     ///
     ///   tunlion join-key create --expires 1d
     ///   tunlion join-key create --group laptops --expires 1d
@@ -1537,13 +1536,14 @@ pub(crate) enum KeyAction {
         /// the devices that join either way.
         #[arg(long = "group", value_name = "NAME")]
         groups: Vec<String>,
-        /// Make the key for ONE OF YOUR OWN devices instead of a group: the
-        /// device that joins with it becomes one of your devices (it lists and
-        /// reaches everything yours do), named NAME, with no owner online at
-        /// 3 a.m. Single use, shown once, 1h by default (7d at most).
-        #[arg(long = "own-devices", conflicts_with_all = ["groups", "uses", "reusable", "ephemeral"], requires = "name")]
+        /// The key's class knob: each device that joins with it becomes one of
+        /// YOUR OWN devices (it lists and reaches everything yours do), with no
+        /// owner online at 3 a.m.: making the key is your approval. Without it,
+        /// each device joins as a temporary member. Groups, uses and expiry
+        /// work the same either way.
+        #[arg(long = "own-devices", conflicts_with = "ephemeral")]
         own_devices: bool,
-        /// The name the device that joins is given (with --own-devices).
+        /// The name the one device a single-use own key admits is given.
         #[arg(long, value_name = "NAME", requires = "own_devices")]
         name: Option<String>,
         /// How many devices may join with it (default 1).
@@ -1553,7 +1553,7 @@ pub(crate) enum KeyAction {
         #[arg(long)]
         reusable: bool,
         /// When it stops admitting: a duration (30d, 12h) or a UTC date
-        /// (2026-12-31). Default 90d (1h with --own-devices).
+        /// (2026-12-31). Default 90d.
         #[arg(long, value_name = "WHEN")]
         expires: Option<String>,
         /// A joined device's membership ends on `tunlion down`, or after 30

@@ -349,9 +349,9 @@ fn enrol_prompt_title(dev: &[u8; 32], name: Option<&str>) -> String {
 /// [`touch_reason`] with the enrolled device's name already looked up.
 fn touch_reason_named(obj: &Object, name: Option<&str>) -> String {
     match obj {
-        Object::AuthKey { groups, uses, expires, ephemeral, .. } => {
+        Object::AuthKey { groups, uses, expires, ephemeral, own, name: key_name, .. } => {
             let names: Vec<String> = groups.iter().map(crate::access_target::group_label).collect();
-            crate::auth_keys::key_reason(&names, *uses, *expires, *ephemeral)
+            crate::auth_keys::key_prompt(&names, *uses, *expires, *ephemeral, *own, key_name.as_deref())
         }
         Object::OwnedKey { name, expires, .. } => crate::auth_keys::owned_key_reason(name, *expires),
         // An enrolment's prompt names the device in words, never key digits.
@@ -4130,7 +4130,7 @@ mod tests {
     #[test]
     fn every_touch_id_prompt_names_the_action() {
         crate::access_target::put_group_label(tunlion_objects::test_group("ci"), "ci");
-        let key = Object::AuthKey { key_id: [1; 8], public: [2; 32], groups: vec![tunlion_objects::test_group("ci")], uses: None, expires: 1_800_000_000, ephemeral: false };
+        let key = Object::AuthKey { key_id: [1; 8], public: [2; 32], groups: vec![tunlion_objects::test_group("ci")], uses: None, expires: 1_800_000_000, ephemeral: false, own: false, name: None };
         let r = touch_reason(&key);
         assert!(r.starts_with("make a join key for ci: any number of devices, until "), "{r}");
         let enrol = Object::Enrol { device: [3; 32], until: None, name: None };

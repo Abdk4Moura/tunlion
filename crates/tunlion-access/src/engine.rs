@@ -153,7 +153,7 @@ pub struct Engine<'a> {
     admissions: std::sync::OnceLock<Vec<(usize, Option<Admissions>)>>,
     /// The devices owned keys admitted, each with the name its key's signer
     /// wrote and that key's ID ([`Engine::owned_key_admits`]).
-    owned: std::sync::OnceLock<BTreeMap<Id, (Id, Id)>>,
+    owned: std::sync::OnceLock<BTreeMap<Id, (Option<Id>, Id)>>,
     /// Every device's groups ([`crate::selector`]), computed on first use from
     /// the finished engine.
     membership: std::sync::OnceLock<Membership>,
@@ -770,41 +770,26 @@ impl<'a> Engine<'a> {
         e.into_iter().max().map_or(0, |e| e.min(self.mesh_until))
     }
 
-    /// The device each owned key admitted, with the name its signer wrote
-    /// (OWNEDKEY): one device per key, the earliest valid redemption (by first
-    /// sight here, then recorder time, then device), proved by the key's
-    /// secret, witnessed by a directly enrolled device, strictly before the
-    /// key's expiry and before it was revoked. A key revoked before any
-    /// redemption admits nobody; a device cut afterwards stays cut and does
-    /// not free the key's one use.
-    pub fn owned_key_admits(&self) -> &BTreeMap<Id, (Id, Id)> {
+    /// The devices each own key admitted (OWNEDKEY), with the name its
+    /// signer wrote, if any, and the key's ID. ONE join key type: an own key
+    /// is an `AuthKey` with its `own` knob set, and which devices it admits is
+    /// the one admission rule every key follows ([`Engine::key_redemptions`]:
+    /// proved by the key's secret, witnessed by a directly enrolled device,
+    /// before expiry and revocation, uses by first sight). A key revoked
+    /// before any redemption admits nobody; a device cut afterwards stays cut
+    /// and does not free its use.
+    pub fn owned_key_admits(&self) -> &BTreeMap<Id, (Option<Id>, Id)> {
         self.owned.get_or_init(|| {
             let mut out = BTreeMap::new();
-            for k in &self.objs {
-                let Object::OwnedKey { key_id, name, expires, public, signer } = k else { continue };
-                if !self.cred_ok(signer) {
-                    continue;
-                }
-                let revoked_at = self.key_revoked_at(key_id);
-                let first = self
-                    .objs
-                    .iter()
-                    .filter_map(|r| match r {
-                        Object::Redeem { key_id: rkid, device, at, signed_by, recorder, .. }
-                            if rkid == key_id
-                                && signed_by.as_ref() == Some(public)
-                                && self.direct_enrolled_until(recorder) > self.now
-                                && *at < *expires
-                                && *at < revoked_at =>
-                        {
-                            let sight = self.world.first_sight.get(&(key_id.clone(), device.clone())).copied().unwrap_or(Time::MAX);
-                            Some((sight, *at, device.clone()))
-                        }
-                        _ => None,
-                    })
-                    .min();
-                if let Some((_, _, device)) = first {
-                    out.insert(device, (name.clone(), key_id.clone()));
+            for (i, adm) in self.all_key_admissions() {
+                let Object::AuthKey { key_id, own: true, name, .. } = &self.objs[*i] else { continue };
+                let Some(adm) = adm else { continue };
+                for (device, _, admitted, _) in adm {
+                    // In the store's order: a device two own keys admitted
+                    // goes by the later one's name.
+                    if *admitted {
+                        out.insert(device.clone(), (name.clone(), key_id.clone()));
+                    }
                 }
             }
             out
@@ -814,7 +799,7 @@ impl<'a> Engine<'a> {
     /// The name the owner signed in the owned key that admitted `d`, if one did
     /// and `d` is not cut.
     pub fn owned_name(&self, d: &str) -> Option<&Id> {
-        self.device_ok(d).then(|| self.owned_key_admits().get(d).map(|(n, _)| n)).flatten()
+        self.device_ok(d).then(|| self.owned_key_admits().get(d).and_then(|(n, _)| n.as_ref())).flatten()
     }
 
     /// The device an owned key admitted, if any (cut or not: the key's one use

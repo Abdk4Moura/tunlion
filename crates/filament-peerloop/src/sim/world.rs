@@ -1177,6 +1177,8 @@ impl NodeState {
                     expires: SIM_NOW + 24 * 3600,
                     ephemeral: false,
                     groups: Vec::new(),
+                    own: false,
+                    name: None,
                 })?;
             }
             drop(owner);

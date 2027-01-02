@@ -123,6 +123,8 @@ fn objects_built_here_match_the_reference_bytes() {
         uses: Some(1),
         expires: now + 30 * 86_400,
         ephemeral: true,
+        own: false,
+        name: None,
     };
     assert_eq!(sign(authkey, 1).encode(), by_name("authkey"));
     let okey_id: KeyId = unhex(d["ownedkey"]["key_id"].as_str().unwrap());

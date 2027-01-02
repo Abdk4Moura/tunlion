@@ -665,6 +665,9 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
                 uses,
                 expires,
                 ephemeral,
+                // The model's own key is the 10-tuple: own and name before the signer.
+                own: a.len() == 10 && a[7].as_bool() == Some(true),
+                name: if a.len() == 10 { a[8].as_str().map(String::from) } else { None },
             }
         }
         "redeem" => {

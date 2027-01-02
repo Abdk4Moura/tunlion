@@ -548,6 +548,8 @@ mod tests {
         let kr = item(6, Object::KeyRevoke { key_id: [6; 8], at: 1 });
         let ak = item(8, Object::AuthKey {
             key_id: [8; 8], public: [8; 32], groups: vec![tunlion_objects::test_group("ci")], uses: None, expires: 9, ephemeral: false,
+            own: false,
+            name: None,
         });
         let rn = item(9, Object::Rename { device: [1; 32], name: "x1-r1".into(), at: 1 });
         let own = item(10, Object::Enrol { device: gone, until: None, name: None });

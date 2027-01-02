@@ -67,9 +67,10 @@ pub fn own_plan(name: &str, join: OwnJoin) -> Plan {
 /// `--expires`).
 pub const KEY_LENGTHS: [(&str, &str); 4] = [("1 day", "1d"), ("7 days", "7d"), ("30 days", "30d"), ("90 days", "90d")];
 
-/// `join-key create`. `group`: optional ("" is none). `temporary`: each
-/// device is removed when it ends (`--ephemeral`). `reusable`: any number of
-/// devices (else one).
+/// `join-key create`. `group`: optional ("" is none). `temporary`: the
+/// key's class knob, each device a temporary member removed when it ends
+/// (`--ephemeral`), else each one of your own devices (`--own-devices`).
+/// `reusable`: any number of devices (else one).
 pub fn key_argv(group: &str, temporary: bool, reusable: bool, expires: &str) -> Vec<String> {
     let mut a: Vec<String> = vec!["join-key".into(), "create".into()];
     if !group.is_empty() {
@@ -79,9 +80,7 @@ pub fn key_argv(group: &str, temporary: bool, reusable: bool, expires: &str) -> 
     if reusable {
         a.push("--reusable".into());
     }
-    if temporary {
-        a.push("--ephemeral".into());
-    }
+    a.push(if temporary { "--ephemeral" } else { "--own-devices" }.into());
     a.push("--json".into());
     a
 }
@@ -95,10 +94,14 @@ pub fn key_plan(group: &str, temporary: bool, many: bool, len: i32) -> Plan {
     }
     let l = usize::try_from(len).ok().and_then(|i| KEY_LENGTHS.get(i)).unwrap_or(&KEY_LENGTHS[2]);
     let who = if many { "Any number of devices" } else { "One device" };
-    let stay = if temporary { "each is removed when it ends" } else { "each stays until you remove it" };
+    let (class, stay) = if temporary {
+        ("as a temporary member", "each is removed when it ends")
+    } else {
+        ("as one of your own devices", "each stays until you remove it")
+    };
     Plan {
         line: format!(
-            "{who} can join{} with this key for {}, as a temporary member; {stay}. It can send files, nothing more, unless you grant it. The key is shown once.",
+            "{who} can join{} with this key for {}, {class}; {stay}. The key is shown once.",
             if g.is_empty() { String::new() } else { format!(" group {g}") },
             l.0
         ),

@@ -1880,6 +1880,8 @@ mod tests {
             uses: None,
             expires: now + 86_400,
             ephemeral: true,
+            own: false,
+            name: None,
         }))
         .unwrap();
         let mut admitter = AdmitterState::default();

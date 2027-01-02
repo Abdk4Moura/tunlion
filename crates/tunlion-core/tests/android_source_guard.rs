@@ -114,7 +114,7 @@ fn android_renders_the_core_and_decides_nothing() {
 /// Kotlin source fails here.
 const ONE_HOME: &[(&str, &[&str])] = &[
     ("internet traffic would go out through", &["cli/src/request_words.rs"]),
-    ("can join group {g} with this key", &["cli/src/let_in.rs"]),
+    ("can join{} with this key", &["cli/src/let_in.rs"]),
     ("The code works once, for 10 minutes", &["cli/src/let_in.rs"]),
     ("No, keep off", &["crates/tunlion-core/src/phone_net.rs"]),
     // A person's lengths, the phone's included.

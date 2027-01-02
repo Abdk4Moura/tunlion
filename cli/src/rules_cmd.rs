@@ -1003,7 +1003,7 @@ mod tests {
             );
         }
         assert_eq!(refused(&m, &words, "servers", &["dovm".into()]), "delete takes no devices: it takes every member out of the group");
-        m.add(Object::AuthKey { key_id: [7; 8], public: [8; 32], groups: vec![gid("laptops")], uses: None, expires: NOW + 3600, ephemeral: false });
+        m.add(Object::AuthKey { key_id: [7; 8], public: [8; 32], groups: vec![gid("laptops")], uses: None, expires: NOW + 3600, ephemeral: false, own: false, name: None });
         assert_eq!(
             refused(&m, &words, "laptops", &[]),
             "join key 0707070707070707 still admits new devices into laptops: revoke it first (`tunlion join-key revoke 0707070707070707`), then delete the group"

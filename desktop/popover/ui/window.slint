@@ -1584,8 +1584,8 @@ export component AppWindow inherits Window {
     in property <string> capture-line;
     // Make a code's who: 0 a device of mine, 1 a person.
     in-out property <int> make-kind;
-    // Make a join key: how long each device stays (0 until it ends,
-    // temporary; 1 until you remove it), its group, how many devices (0 any number, 1 one), and how
+    // Make a join key: its class knob (0 each device a temporary member,
+    // removed when it ends; 1 each one of my devices), its optional group, how many devices (0 any number, 1 one), and how
     // long it admits devices (an index into key-lens).
     in-out property <int> key-kind;
     in-out property <string> key-group: "";
@@ -2796,15 +2796,15 @@ export component AppWindow inherits Window {
                                             VerticalLayout {
                                                 spacing: 6px;
                                                 Text {
-                                                    text: "Each device stays".to-uppercase();
+                                                    text: "Each device is".to-uppercase();
                                                     font-size: TypeSize.label;
                                                     font-weight: 600;
                                                     color: Theme.sub;
                                                 }
                                                 Segments {
-                                                    items: ["Until it ends", "Until you remove it"];
+                                                    items: ["Temporary", "One of my devices"];
                                                     picked <=> root.key-kind;
-                                                    spoken: "How long each device stays";
+                                                    spoken: "What each device that joins is";
                                                 }
                                             }
                                             HorizontalLayout {

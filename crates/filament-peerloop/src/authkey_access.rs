@@ -368,8 +368,10 @@ pub struct AuthKeySummary {
     pub devices: Vec<String>,
     pub expires: u64,
     pub ephemeral: bool,
-    /// The name the owner signed for the device this key admits as an owner
-    /// device; `None` for a key that admits group members.
+    /// The key's class knob: the devices it admits are the owner's own
+    /// (`true`) or temporary members.
+    pub own: bool,
+    /// The name the owner signed for the device an own key admits, if any.
     pub owned: Option<String>,
     pub revoked: bool,
     /// When a live credential revoked it, if one did.
@@ -423,16 +425,21 @@ fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64) -> Vec<AuthKeySu
     let mut out = Vec::new();
     let group_names = crate::access_store::group_display_names(store, engine);
     for (s, o) in store.items_of_kind(Kind::AuthKey) {
-        let Object::AuthKey { key_id, groups, uses, expires, ephemeral, public } = o else {
+        let Object::AuthKey { key_id, groups, uses, expires, ephemeral, public, own, name } = o else {
             continue;
         };
         let kid = key_id_str(key_id);
         let creator_id = cred_id(&s.signer);
         let signer_live = engine.cred_ok(&tunlion_access::Signer::Credential(creator_id.clone()));
         let admitted = engine.key_admitted(&kid).unwrap_or_default();
+        // Still in the mesh by this key: its own devices while they are the
+        // owner's, its temporary members while their admission lasts.
         let mut devices: Vec<String> = admitted
             .iter()
-            .filter(|(d, _)| engine.key_until(d).is_some_and(|until| until > now as i64) && engine.device_ok(d))
+            .filter(|(d, _)| {
+                engine.device_ok(d)
+                    && if *own { engine.owner_enrolled(d) } else { engine.key_until(d).is_some_and(|until| until > now as i64) }
+            })
             .map(|(d, _)| d.clone())
             .collect();
         devices.sort();
@@ -451,7 +458,8 @@ fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64) -> Vec<AuthKeySu
             devices,
             expires: *expires,
             ephemeral: *ephemeral,
-            owned: None,
+            own: *own,
+            owned: name.clone().filter(|_| *own),
             revoked: revoked_at <= now as i64,
             revoked_at: (revoked_at != tunlion_access::FOREVER).then(|| revoked_at.max(0) as u64),
             used_up_at,
@@ -461,7 +469,8 @@ fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64) -> Vec<AuthKeySu
             created_on: engine.holder_of(&creator_id),
         });
     }
-    // Owned keys: one use, no groups; the admitted device is the engine's.
+    // Legacy owned keys (made before the one key had its `own` knob): read
+    // as the own key they are, one use, no group, the signed name.
     for (s, o) in store.items_of_kind(Kind::OwnedKey) {
         let Object::OwnedKey { key_id, public, name, expires } = o else { continue };
         let kid = key_id_str(key_id);
@@ -478,6 +487,7 @@ fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64) -> Vec<AuthKeySu
             devices: admitted.filter(|d| engine.owner_enrolled(d)).into_iter().collect(),
             expires: *expires,
             ephemeral: false,
+            own: true,
             owned: Some(name.clone()),
             revoked: revoked_at <= now as i64,
             revoked_at: (revoked_at != tunlion_access::FOREVER).then(|| revoked_at.max(0) as u64),
@@ -643,7 +653,7 @@ pub fn owned_enrols_due(
     local_device: Option<&DeviceKey>,
     local_state: &LocalState,
     clock_now: u64,
-) -> Vec<(DeviceKey, String)> {
+) -> Vec<(DeviceKey, Option<String>)> {
     with_engine(store, local_device, local_state, clock_now, |e, _| {
         e.owned_key_admits()
             .iter()
@@ -670,8 +680,9 @@ pub fn enrol_owned_devices(
     let given = crate::access_store::owner_given_names(ps.store(), local_device, ps.local_state(), clock_now);
     let mut done = Vec::new();
     for (device, key_name) in due {
-        let name = given.get(&device).cloned().unwrap_or(key_name);
-        let enrol = Object::Enrol { device, until: None, name: Some(name) };
+        // A key with no name: the name the device goes by here, if any.
+        let name = given.get(&device).cloned().or(key_name);
+        let enrol = Object::Enrol { device, until: None, name };
         if ps.insert_signed(&Signed::sign(enrol, signer.clone(), &sign)).is_ok() {
             done.push(device);
         }
@@ -708,16 +719,17 @@ pub fn owned_enrol_line(device: &DeviceKey) -> String {
     format!("enrolled {}, which joined with an owned key", &device_id(device)[..16])
 }
 
-/// What a redemption of `device` made it, now: a group member (its groups), or
-/// one of the owner's devices (no groups, `true`), or nothing.
+/// What a redemption of `device` made it, now: its groups (any, or none), and
+/// whether it is one of the owner's own devices (the key's `own` knob) or a
+/// temporary member; or nothing. The class is the key's knob, read through
+/// the engine's own admissions, never the key's groups.
 fn admitted_by_key(store: &Store, e: &Engine<'_>, device: &str, now: u64) -> Option<(BTreeSet<String>, bool)> {
     let names = crate::access_store::group_display_names(store, e);
-    if e.owned_name(device).is_some() && e.owner_enrolled_until(device) > now as i64 {
-        return Some((BTreeSet::new(), true));
+    let groups = || e.groups(device).iter().map(|g| crate::access_store::group_display_hex(&names, g)).collect();
+    if e.owned_key_admits().contains_key(device) && e.owner_enrolled_until(device) > now as i64 {
+        return Some((groups(), true));
     }
-    e.key_until(device)
-        .filter(|until| *until > now as i64 && e.device_ok(device))
-        .map(|_| (e.groups(device).iter().map(|g| crate::access_store::group_display_hex(&names, g)).collect(), false))
+    e.key_until(device).filter(|until| *until > now as i64 && e.device_ok(device)).map(|_| (groups(), false))
 }
 
 fn key_refusal(
@@ -1566,6 +1578,8 @@ mod tests {
                     uses,
                     expires,
                     ephemeral,
+                    own: false,
+                    name: None,
                 },
             );
             (tok, rec)
@@ -1631,6 +1645,56 @@ mod tests {
         assert!(AuthKeyToken::parse(&tampered).map_or(true, |t| !t.made_in(&root)));
     }
 
+    /// ONE join key, its class a knob (owner, 2027-01-02): a reusable key
+    /// with `own` set and a group admits each device that joins as one of
+    /// the owner's own devices, in the key's group, through the same
+    /// handshake a temporary key uses; a temporary key of the same shape
+    /// admits temporary members. The class is the knob, never the kind.
+    #[test]
+    fn the_one_join_key_admits_own_or_temporary_by_its_knob() {
+        for own in [true, false] {
+            let (adm_kp, adm) = gen_ed25519();
+            let mesh = Mesh::new(&[adm]);
+            let tok = AuthKeyToken::generate(&mesh.root).unwrap();
+            let rec = sign_phrase(
+                &mesh.phrase,
+                Object::AuthKey {
+                    key_id: tok.key_id,
+                    public: tok.public_key().unwrap(),
+                    groups: vec![tunlion_objects::test_group("servers")],
+                    uses: None,
+                    expires: 10_000,
+                    ephemeral: false,
+                    own,
+                    name: None,
+                },
+            );
+            let d_adm = TempDir::new(&format!("onekey-adm-{own}"));
+            let mut ps = mesh.store(&d_adm.0);
+            ps.insert_signed(&rec).unwrap();
+            let listed = list_auth_keys(ps.store(), Some(&adm), ps.local_state(), 1000);
+            assert_eq!((listed.len(), listed[0].own, listed[0].uses), (1, own, None));
+            let mut state = AdmitterState::default();
+            for (i, tag) in ["a", "b"].iter().enumerate() {
+                let (j_kp, j) = gen_ed25519();
+                let (ack, root) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&j_kp, &j), &format!("p{tag}"), 1000 + i as u64);
+                assert_eq!(ack["type"], AUTHKEY_ACK_TYPE, "{ack}");
+                assert_eq!(ack["groups"].as_array().map(Vec::len), Some(1), "the key's group, own or not: {ack}");
+                let d_j = TempDir::new(&format!("onekey-j{tag}-{own}"));
+                apply_redeem_ack(&d_j.0, &j, &root.unwrap(), &ack, 1001 + i as u64).unwrap();
+                let js = PersistentAccessStore::open(&d_j.0).unwrap();
+                with_engine(js.store(), Some(&j), js.local_state(), 1002 + i as u64, |e, _| {
+                    let me = device_id(&j);
+                    assert!(e.in_mesh(&me), "own={own}: a member");
+                    assert_eq!(e.owner_enrolled(&me), own, "own={own}: the class is the key's knob, in its own view");
+                });
+                with_engine(ps.store(), Some(&adm), ps.local_state(), 1002 + i as u64, |e, _| {
+                    assert_eq!(e.owner_enrolled(&device_id(&j)), own, "own={own}: and in the admitter's");
+                });
+            }
+        }
+    }
+
     /// OWNEDKEY through the whole handshake: the member that admits needs no
     /// owner key (only its own Enrol), the joiner ends up one of the owner's
     /// devices under the name the key carries, a second redeemer is refused,
@@ -1686,7 +1750,7 @@ mod tests {
         let _ = j2_kp;
         // An owner device that sees it signs the Enrol itself: this device,
         // the key's name, no end, once.
-        assert_eq!(owned_enrols_due(ps.store(), Some(&adm), ps.local_state(), 1003), vec![(j1, "build-2".to_string())]);
+        assert_eq!(owned_enrols_due(ps.store(), Some(&adm), ps.local_state(), 1003), vec![(j1, Some("build-2".to_string()))]);
         let sk = mesh.phrase.signing_key();
         let done = enrol_owned_devices(&mut ps, Some(&adm), sk.public_key(), |m| sk.sign(m).to_vec(), 1003);
         assert_eq!(done, vec![j1]);
@@ -1852,6 +1916,8 @@ mod tests {
             uses: Some(1),
             expires: 10_000,
             ephemeral: true,
+            own: false,
+            name: None,
         };
         let batch = Object::Batch {
             items: vec![
@@ -2026,6 +2092,8 @@ mod tests {
                 uses: None,
                 expires: 20_000,
                 ephemeral: false,
+                own: false,
+                name: None,
             },
         );
         let d = TempDir::new("imp");
@@ -2645,6 +2713,8 @@ mod tests {
                 uses: None,
                 expires: 20_000,
                 ephemeral: false,
+                own: false,
+                name: None,
             },
         );
         ps.insert_signed(&copy).unwrap();

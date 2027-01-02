@@ -194,12 +194,14 @@ pub enum Object {
         ephemeral: bool,
         /// The public key derived from the key's secret.
         public: Id,
+        /// THE class knob: each device the key admits is one of the owner's
+        /// own devices (`true`) or a temporary member (`false`). The owner
+        /// chose it when signing the key; the key is the approval.
+        own: bool,
+        /// The name an own device is given, when the owner signed one.
+        name: Option<Id>,
         signer: Signer,
     },
-    /// A key that admits ONE device as an owner device under `name`: the owner
-    /// chose that, and the name, when it signed the key. Membership is derived
-    /// from this object and a redemption proof, with no owner online.
-    OwnedKey { key_id: Id, name: Id, expires: Time, public: Id, signer: Signer },
     /// A redemption. `signed_by` is the public key the joiner's signature
     /// verified against, `None` when it verified against nothing.
     Redeem { key_id: Id, device: Id, nonce: u64, at: Time, signed_by: Option<Id>, recorder: Id },
@@ -233,7 +235,6 @@ impl Object {
             | Object::Revoke { signer, .. }
             | Object::Never { signer, .. }
             | Object::AuthKey { signer, .. }
-            | Object::OwnedKey { signer, .. }
             | Object::KeyRevoke { signer, .. }
             | Object::Batch { signer, .. } => *signer = s,
             Object::Freeze(f) => f.signer = s,

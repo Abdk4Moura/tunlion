@@ -164,10 +164,11 @@ mod tests {
 
     #[test]
     fn a_group_name_a_shell_would_read_is_quoted() {
+        // Not temporary: the key's class knob says one of your own devices.
         let p = let_in_plan(LetInForm { group: "a;rm".into(), length: 2, ..form(LetInPath::Nobody) });
-        assert_eq!(command(&p), "tunlion join-key create '--group=a;rm' --expires=30d");
+        assert_eq!(command(&p), "tunlion join-key create '--group=a;rm' --expires=30d --own-devices");
         let p = let_in_plan(LetInForm { group: "a'b".into(), length: 2, ..form(LetInPath::Nobody) });
-        assert_eq!(command(&p), r"tunlion join-key create '--group=a'\''b' --expires=30d");
+        assert_eq!(command(&p), r"tunlion join-key create '--group=a'\''b' --expires=30d --own-devices");
     }
 
     #[test]

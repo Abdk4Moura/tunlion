@@ -346,7 +346,7 @@ impl Words<'_, '_> {
                 let d = self.name(device);
                 plain(format!("Remove {d}"), self.final_lines(&d))
             }
-            Object::AuthKey { groups, uses, expires, .. } => {
+            Object::AuthKey { groups, uses, expires, own, name, .. } => {
                 // Every group as signed, or no card: a group is never dropped
                 // or rewritten while it stays in the signed object.
                 // Each group by the one clean name this store settles for it,
@@ -364,8 +364,18 @@ impl Words<'_, '_> {
                     None => "reusable".to_string(),
                 };
                 let shown: Vec<String> = named.iter().map(|g| isolate(g)).collect();
-                // A key may put its devices in no group: a group is optional.
-                let who = if shown.is_empty() { "For devices in no group".to_string() } else { format!("For {}", shown.join(", ")) };
+                // The class the key gives is its knob, said first: the owner
+                // approves it here, once, for every device that joins with it.
+                // A group is optional.
+                let class = match (own, name) {
+                    // The name as signed, or no card: it is the name the
+                    // joining device is given.
+                    (true, Some(n)) if !shows_as_signed(n) => return Err(NotShown::Unsupported),
+                    (true, Some(n)) => format!("For one of your own devices, named {}", isolate(n)),
+                    (true, None) => "For your own devices".to_string(),
+                    (false, _) => "For temporary members".to_string(),
+                };
+                let who = if shown.is_empty() { class } else { format!("{class} in {}", shown.join(", ")) };
                 let line = format!("{who}, {uses}, until {}", self.end(*expires)?);
                 Shown { title: "Make a join key".to_string(), detail: vec![line.clone()], warn: None, scope: Some(line) }
             }
@@ -608,12 +618,14 @@ mod tests {
                 uses: Some(1),
                 expires: THU_1535,
                 ephemeral: false,
+                own: false,
+                name: None,
             };
             // A group is signed by its id: the card names it by the name this
             // store settles for it, else by that id, and never shows words
             // the signed object does not hold.
             let shown = card(&ask(k)).expect("a key shows by its groups' ids").detail.join(" ");
-            assert!(shown.starts_with("For group "), "{shown}");
+            assert!(shown.starts_with("For temporary members in group "), "{shown}");
             assert!(label.is_empty() || !shown.contains(label), "group {label:?}: {shown}");
         }
         // A plain label still shows, word for word.
@@ -638,7 +650,7 @@ mod tests {
     fn table2() -> Vec<(&'static str, Signed, Result<AskCardText, NotShown>)> {
         // A group this store has no name for shows by its id, as signed.
         let short = |n: &str| crate::access_store::group_id(&tunlion_objects::test_group(n))[..8].to_string();
-        let key_line = format!("For group {}, group {}, 1 use, until Thu 10 Dec 15:35", short("build"), short("ci"));
+        let key_line = format!("For temporary members in group {}, group {}, 1 use, until Thu 10 Dec 15:35", short("build"), short("ci"));
         let freeze_until = "This is final: to use \"Mac mini\" (44444444) again, you add it back as a new device.";
         vec![
             (
@@ -706,14 +718,27 @@ mod tests {
                     uses: Some(1),
                     expires: THU_1535,
                     ephemeral: false,
+                    own: false,
+                    name: None,
                 }),
                 golden("Make a join key", &[&key_line], None),
             ),
             (
                 // A group is optional: a key with none is still shown.
                 "authkey in no group",
-                ask(Object::AuthKey { key_id: [1; 8], public: [2; 32], groups: vec![], uses: Some(1), expires: THU_1535, ephemeral: false }),
-                golden("Make a join key", &["For devices in no group, 1 use, until Thu 10 Dec 15:35"], None),
+                ask(Object::AuthKey { key_id: [1; 8], public: [2; 32], groups: vec![], uses: Some(1), expires: THU_1535, ephemeral: false, own: false, name: None }),
+                golden("Make a join key", &["For temporary members, 1 use, until Thu 10 Dec 15:35"], None),
+            ),
+            (
+                // The class is the key's knob, shown to the owner who signs it.
+                "own key",
+                ask(Object::AuthKey { key_id: [1; 8], public: [2; 32], groups: vec![], uses: None, expires: THU_1535, ephemeral: false, own: true, name: None }),
+                golden("Make a join key", &["For your own devices, reusable, until Thu 10 Dec 15:35"], None),
+            ),
+            (
+                "own key with a name",
+                ask(Object::AuthKey { key_id: [1; 8], public: [2; 32], groups: vec![], uses: Some(1), expires: THU_1535, ephemeral: false, own: true, name: Some("build-2".into()) }),
+                golden("Make a join key", &["For one of your own devices, named build-2, 1 use, until Thu 10 Dec 15:35"], None),
             ),
             (
                 "batch of two",

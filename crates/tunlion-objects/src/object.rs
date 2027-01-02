@@ -326,10 +326,18 @@ pub enum Object {
         uses: Option<u64>,
         expires: Time,
         ephemeral: bool,
+        /// The key's class knob: each device that joins with it is one of the
+        /// owner's own devices (`true`) or a temporary member (`false`). The
+        /// owner chose it when signing the key: the key is the approval.
+        /// Encoded only when true.
+        own: bool,
+        /// The name an own device is given (single use only); `None`: the
+        /// name it says it has.
+        name: Option<String>,
     },
-    /// A key that admits ONE device as an owner device under `name`. The owner
-    /// signs it when the key is made, so the choice (own devices, not a group)
-    /// and the name are bound then; redeeming it needs no owner online.
+    /// LEGACY, read and never made: a single-use own key with a name, from
+    /// before the one join key had an `own` knob. The access engine reads it
+    /// as exactly that `AuthKey` (own, one use, no group, the name).
     OwnedKey {
         key_id: KeyId,
         /// The Ed25519 public key derived from the key's secret.
@@ -517,13 +525,15 @@ impl Object {
                 .put("subject", bytes(subject))
                 .put("verb", text(verb.name()))
                 .opt("until", until.map(uint)),
-            Object::AuthKey { key_id, public, groups, uses, expires, ephemeral } => m
+            Object::AuthKey { key_id, public, groups, uses, expires, ephemeral, own, name } => m
                 .put("key_id", bytes(key_id))
                 .put("public", bytes(public))
                 .put("groups", Value::Array(groups.iter().map(|g| bytes(g)).collect()))
                 .opt("uses", uses.map(uint))
                 .put("expires", uint(*expires))
-                .put("ephemeral", Value::Bool(*ephemeral)),
+                .put("ephemeral", Value::Bool(*ephemeral))
+                .opt("own", own.then_some(Value::Bool(true)))
+                .opt("name", name.as_deref().map(text)),
             Object::OwnedKey { key_id, public, name, expires } => m
                 .put("key_id", bytes(key_id))
                 .put("public", bytes(public))
@@ -682,6 +692,13 @@ impl Object {
                     Value::Bool(b) => *b,
                     _ => return Err(Refusal::Malformed),
                 },
+                // Canonical: present only as true.
+                own: match f.get("own") {
+                    None => false,
+                    Some(Value::Bool(true)) => true,
+                    Some(_) => return Err(Refusal::Malformed),
+                },
+                name: f.opt("name", get_text)?,
             },
             Kind::OwnedKey => Object::OwnedKey {
                 key_id: arr(f.req("key_id")?)?,
@@ -1089,6 +1106,36 @@ fn lockdown_off(v: &Value) -> Result<AskPayload, Refusal> {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// One join key, its knobs in the signed body: the class (own or
+    /// temporary), the optional name, uses, expiry, optional groups. A key
+    /// made before the knobs existed (no "own", no "name") reads as a
+    /// temporary key, byte for byte; "own" is stored only as true.
+    #[test]
+    fn the_one_join_key_carries_its_class_as_a_knob() {
+        let k = |own: bool, name: Option<&str>, groups: Vec<GroupId>| Object::AuthKey {
+            key_id: [1; 8],
+            public: [2; 32],
+            groups,
+            uses: None,
+            expires: 9,
+            ephemeral: false,
+            own,
+            name: name.map(str::to_string),
+        };
+        for key in [k(true, Some("build-2"), vec![]), k(true, None, vec![[7; 16]]), k(false, None, vec![]), k(false, None, vec![[7; 16]])] {
+            assert_eq!(Object::from_body(Kind::AuthKey, &key.body()), Ok(key.clone()), "{key:?}");
+        }
+        let Value::Map(m) = k(false, None, vec![]).body() else { panic!() };
+        assert!(m.iter().all(|(f, _)| f != "own" && f != "name"), "a temporary key's body is the body it always had");
+        let Value::Map(mut m) = k(true, None, vec![]).body() else { panic!() };
+        for (f, v) in m.iter_mut() {
+            if f == "own" {
+                *v = Value::Bool(false);
+            }
+        }
+        assert_eq!(Object::from_body(Kind::AuthKey, &Value::Map(m)), Err(Refusal::Malformed), "own is stored only as true");
+    }
 
     /// Rules are stored as structure: each selector kind round-trips through
     /// its body as its kind and its name or pattern, and nothing else.

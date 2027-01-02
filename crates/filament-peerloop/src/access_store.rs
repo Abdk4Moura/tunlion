@@ -1414,7 +1414,7 @@ fn convert_object(
         Object::Exception { device, subject, verb, until } => {
             Some(AccessObject::Exception(convert_allowance(device, subject, *verb, *until, signer)))
         }
-        Object::AuthKey { key_id, groups, uses, expires, ephemeral, public } => {
+        Object::AuthKey { key_id, groups, uses, expires, ephemeral, public, own, name } => {
             for g in groups {
                 device_groups.insert(group_id(g));
             }
@@ -1425,14 +1425,22 @@ fn convert_object(
                 expires: to_time(Some(*expires)),
                 ephemeral: *ephemeral,
                 public: hash_id(public),
+                own: *own,
+                name: name.clone(),
                 signer,
             })
         }
-        Object::OwnedKey { key_id, public, name, expires } => Some(AccessObject::OwnedKey {
+        // A legacy owned key is the one join key with its own knob set: one
+        // use, no group, the signed name. The engine knows one key type.
+        Object::OwnedKey { key_id, public, name, expires } => Some(AccessObject::AuthKey {
             key_id: key_id_str(key_id),
-            name: name.clone(),
+            groups: Vec::new(),
+            uses: Some(1),
             expires: to_time(Some(*expires)),
+            ephemeral: false,
             public: hash_id(public),
+            own: true,
+            name: Some(name.clone()),
             signer,
         }),
         Object::Redeem { key_id, device, nonce, at, proof } => {
@@ -8857,6 +8865,8 @@ mod tests {
                     uses: Some(1),
                     expires: 10_000,
                     ephemeral: false,
+                    own: false,
+                    name: None,
                 },
             ))
             .unwrap();
@@ -9286,7 +9296,7 @@ mod tests {
             sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
             sign_phrase(&phrase, Object::Enrol { device: dev(0), until: None, name: None }),
             sign_phrase(&phrase, Object::Enrol { device: dev(1), until: None, name: None }),
-            sign_phrase(&phrase, Object::AuthKey { key_id: grp_id, public: grp_pub, groups: vec![tunlion_objects::test_group("g")], uses: None, expires: 10_000, ephemeral: false }),
+            sign_phrase(&phrase, Object::AuthKey { key_id: grp_id, public: grp_pub, groups: vec![tunlion_objects::test_group("g")], uses: None, expires: 10_000, ephemeral: false, own: false, name: None }),
             sign_phrase(&phrase, Object::OwnedKey { key_id: own_id, public: own_pub, name: "owned".into(), expires: 10_000 }),
             redeem(&grp_kp, grp_id, dev(2)),
             redeem(&own_kp, own_id, dev(3)),
@@ -9717,7 +9727,7 @@ mod tests {
             Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } },
         );
         let key = |key_id, public, group: &str| {
-            sign_phrase(&phrase, Object::AuthKey { key_id, public, uses: None, expires: 10_000, ephemeral: false, groups: vec![tunlion_objects::test_group(group)] })
+            sign_phrase(&phrase, Object::AuthKey { key_id, public, uses: None, expires: 10_000, ephemeral: false, groups: vec![tunlion_objects::test_group(group)], own: false, name: None })
         };
         let redeem = |kp: &Ed25519KeyPair, key_id: KeyId, device: DeviceKey| {
             let proof: [u8; 64] = kp.sign(&redeem_bytes(&key_id, &device, 1, 50)).as_ref().try_into().unwrap();
@@ -9762,7 +9772,7 @@ mod tests {
         );
         let mesh = sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None });
         let key = |key_id, public| {
-            sign_phrase(&phrase, Object::AuthKey { key_id, public, uses: None, expires: 10_000, ephemeral: false, groups: vec![tunlion_objects::test_group("g")] })
+            sign_phrase(&phrase, Object::AuthKey { key_id, public, uses: None, expires: 10_000, ephemeral: false, groups: vec![tunlion_objects::test_group("g")], own: false, name: None })
         };
         let redeem = |kp: &Ed25519KeyPair, key_id: KeyId, device: DeviceKey| {
             let proof: [u8; 64] = kp.sign(&redeem_bytes(&key_id, &device, 1, 50)).as_ref().try_into().unwrap();
@@ -9830,7 +9840,7 @@ mod tests {
         // b joined with a group key, admitted by c: a key member.
         let (gk_kp, gk_pub) = gen_ed25519();
         let gk_id: KeyId = [0x51; 8];
-        let group_key = sign_phrase(&phrase, Object::AuthKey { key_id: gk_id, public: gk_pub, groups: vec![tunlion_objects::test_group("g")], uses: None, expires: 10_000, ephemeral: false });
+        let group_key = sign_phrase(&phrase, Object::AuthKey { key_id: gk_id, public: gk_pub, groups: vec![tunlion_objects::test_group("g")], uses: None, expires: 10_000, ephemeral: false, own: false, name: None });
         let proof: [u8; 64] = gk_kp.sign(&redeem_bytes(&gk_id, &b_dev, 1, 50)).as_ref().try_into().unwrap();
         let joined = sign_ed(&_c_kp, Object::Redeem { key_id: gk_id, device: b_dev, nonce: 1, at: 50, proof });
         let open = |tag: &str| {
@@ -10177,7 +10187,7 @@ mod tests {
         // says never advances A's last_heard.
         let (gk_kp, gk_pub) = gen_ed25519();
         let gk_id: KeyId = [0x52; 8];
-        a.insert_signed(&sign_phrase(&phrase, Object::AuthKey { key_id: gk_id, public: gk_pub, groups: vec![tunlion_objects::test_group("g")], uses: None, expires: 10_000, ephemeral: false }))
+        a.insert_signed(&sign_phrase(&phrase, Object::AuthKey { key_id: gk_id, public: gk_pub, groups: vec![tunlion_objects::test_group("g")], uses: None, expires: 10_000, ephemeral: false, own: false, name: None }))
             .unwrap();
         let proof: [u8; 64] = gk_kp.sign(&redeem_bytes(&gk_id, &c_dev, 1, 50)).as_ref().try_into().unwrap();
         a.insert_signed(&sign_ed(&a_kp, Object::Redeem { key_id: gk_id, device: c_dev, nonce: 1, at: 50, proof })).unwrap();
@@ -11251,7 +11261,7 @@ mod tests {
                 cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(okmac_pub), label: "mac".into(), held_on: Some(mac) },
             }),
             sign_ed(&okmac_kp, Object::AuthKey {
-                key_id, public: ak_pub, uses: None, expires: 10_000, ephemeral: false, groups: vec![tunlion_objects::test_group("ci")],
+                key_id, public: ak_pub, uses: None, expires: 10_000, ephemeral: false, groups: vec![tunlion_objects::test_group("ci")], own: false, name: None
             }),
         ] {
             ps.insert_signed(&o).unwrap();
@@ -11334,7 +11344,7 @@ mod tests {
                 cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(okmac_pub), label: "mac".into(), held_on: Some(mac) },
             }),
             sign_ed(&okmac_kp, Object::AuthKey {
-                key_id, public: ak_pub, uses: None, expires: 10_000, ephemeral: false, groups: vec![tunlion_objects::test_group("ci")],
+                key_id, public: ak_pub, uses: None, expires: 10_000, ephemeral: false, groups: vec![tunlion_objects::test_group("ci")], own: false, name: None
             }),
         ] {
             ps2.insert_signed(&o).unwrap();
@@ -11387,7 +11397,7 @@ mod tests {
             // the guest's enrolment ends at 60; the clock below is 100
             sign_phrase(&phrase, Object::Enrol { device: guest, until: Some(60), name: None }),
             sign_phrase(&phrase, Object::AuthKey {
-                key_id, public: ak_pub, uses: None, expires: 10_000, ephemeral: false, groups: vec![tunlion_objects::test_group("ci")],
+                key_id, public: ak_pub, uses: None, expires: 10_000, ephemeral: false, groups: vec![tunlion_objects::test_group("ci")], own: false, name: None
             }),
         ] {
             ps.insert_signed(&o).unwrap();
@@ -12062,7 +12072,7 @@ mod tests {
             sign_phrase(&phrase, Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None } }),
             sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
             sign_phrase(&phrase, Object::Enrol { device: a_dev, until: None, name: None }),
-            sign_phrase(&phrase, Object::AuthKey { key_id, public: ak_pub, uses: Some(5), expires: 10_000, ephemeral: true, groups: Vec::new() }),
+            sign_phrase(&phrase, Object::AuthKey { key_id, public: ak_pub, uses: Some(5), expires: 10_000, ephemeral: true, groups: Vec::new(), own: false, name: None }),
         ] {
             st.insert(&raw.encode(), &OwnerVerifier::tunlion()).unwrap();
         }
@@ -12846,6 +12856,8 @@ mod tests {
                     expires: 10_000,
                     ephemeral: true,
                     groups: Vec::new(),
+                    own: false,
+                    name: None,
                 },
             )
             .encode(),

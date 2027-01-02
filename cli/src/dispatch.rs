@@ -602,7 +602,8 @@ pub(crate) async fn async_main() -> Result<()> {
             crate::cli_def::KeyAction::Create { groups, own_devices, name, uses, reusable, expires, ephemeral, auth } => {
                 crate::auth_keys::key_create_cmd(
                     groups,
-                    own_devices.then_some(name.unwrap_or_default()),
+                    own_devices,
+                    name,
                     uses,
                     reusable,
                     expires,

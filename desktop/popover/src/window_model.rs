@@ -2755,7 +2755,8 @@ mod tests {
         // No key name is a row: they are only in their group (P6).
         let all: Vec<String> = [&sb.own, &sb.own_off, &sb.temp].into_iter().chain(sb.others.iter().map(|(_, r)| r)).flat_map(|r| names(r)).collect();
         assert!(all.iter().all(|n| n.len() < 20), "{all:?}");
-        assert_eq!(sb.order(false, false), ["mini", "studio", "group:l:servers", "jane-laptop", "phone", "devbox"]);
+        // A temporary member's group is never in the order of your own devices.
+        assert_eq!(sb.order(false, false), ["mini", "studio", "jane-laptop", "phone", "devbox"]);
         assert_eq!(sb.order(true, true).len(), 9);
         // The filter reaches a group by its group name.
         assert_eq!(names(&sidebar(&fleet_json(), "ci", 4600).temp), ["2 runners"]);
@@ -3619,16 +3620,18 @@ mod tests {
     fn a_device_with_nobody_at_it_is_a_join_key_with_an_optional_group() {
         let p = key_plan(" ci ", true, false, 2);
         assert_eq!(p.argv.unwrap(), ["join-key", "create", "--group=ci", "--expires=30d", "--ephemeral", "--json"]);
-        assert_eq!(p.line, "One device can join group ci with this key for 30 days, as a temporary member; each is removed when it ends. It can send files, nothing more, unless you grant it. The key is shown once.");
+        assert_eq!(p.line, "One device can join group ci with this key for 30 days, as a temporary member; each is removed when it ends. The key is shown once.");
+        // The class is the key's knob: one of your own devices, with no
+        // person at it (making the key is the approval).
         let p = key_plan("servers", false, true, 0);
-        assert_eq!(p.argv.unwrap(), ["join-key", "create", "--group=servers", "--expires=1d", "--reusable", "--json"]);
-        assert!(p.line.starts_with("Any number of devices can join group servers with this key for 1 day, as a temporary member; each stays until you remove it."), "{}", p.line);
-        let p = key_plan("", false, false, 0);
-        assert_eq!(p.argv.unwrap(), ["join-key", "create", "--expires=1d", "--json"]);
+        assert_eq!(p.argv.unwrap(), ["join-key", "create", "--group=servers", "--expires=1d", "--reusable", "--own-devices", "--json"]);
+        assert!(p.line.starts_with("Any number of devices can join group servers with this key for 1 day, as one of your own devices; each stays until you remove it."), "{}", p.line);
+        let p = key_plan("", true, false, 0);
+        assert_eq!(p.argv.unwrap(), ["join-key", "create", "--expires=1d", "--ephemeral", "--json"]);
         assert!(p.line.starts_with("One device can join with this key for 1 day, as a temporary member;"), "{}", p.line);
         for (i, (label, len)) in KEY_LENGTHS.iter().enumerate() {
             let p = key_plan("ci", false, false, i as i32);
-            assert!(p.line.contains(&format!(" for {label};")) && p.argv.unwrap().contains(&format!("--expires={len}")));
+            assert!(p.line.contains(&format!(" for {label},")) && p.argv.unwrap().contains(&format!("--expires={len}")), "{}", p.line);
         }
         assert_eq!(key_plan("a b", false, false, 0).argv, None);
         assert_eq!(key_plan("-x", false, false, 0).argv, None);

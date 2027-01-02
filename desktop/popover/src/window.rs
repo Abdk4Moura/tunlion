@@ -2093,7 +2093,7 @@ pub(crate) fn key_line(k: &bridge::join_key::JoinKey, many: bool, now: u64) -> S
 fn make_key(c: &Ctx) {
     let Some(ui) = c.ui.upgrade() else { return };
     let group = ui.get_key_group().trim().to_string();
-    if group.is_empty() || c.st.borrow().join_key.is_some() {
+    if c.st.borrow().join_key.is_some() {
         return;
     }
     let many = ui.get_key_many() == 0;
