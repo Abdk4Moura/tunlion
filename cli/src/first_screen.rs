@@ -190,11 +190,10 @@ pub(crate) const HOME_CLOSED: u8 = 100;
 /// terminal, and `TUNLION_HOME_LOOP=0` turns it off. Returns `None` when this
 /// process should just carry on as normal.
 pub(crate) fn maybe_run_home_loop() -> Option<std::process::ExitCode> {
-    use std::io::IsTerminal;
     if std::env::args_os().len() != 1
         || std::env::var_os(HOME_CHILD_ENV).is_some()
         || std::env::var("TUNLION_HOME_LOOP").is_ok_and(|v| v == "0")
-        || !std::io::stdin().is_terminal()
+        || !crate::platform::stdin_is_terminal()
         || !crate::platform::console_is_ours()
     {
         return None;

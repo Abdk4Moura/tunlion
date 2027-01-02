@@ -47,7 +47,6 @@ fn write_root_file(am_root: bool, path: &str, content: &str) -> bool {
 /// place; non-root without a terminal does not prompt.
 #[cfg(target_os = "linux")]
 pub(crate) fn ensure_resolved_polkit_rule_for(user: &str) -> bool {
-    use std::io::IsTerminal as _;
     let path = crate::platform::POLKIT_RESOLVED_RULE_PATH;
     let want = crate::platform::polkit_resolved_rule(user);
     if std::fs::read_to_string(path).ok().as_deref() == Some(want.as_str()) {
@@ -57,7 +56,7 @@ pub(crate) fn ensure_resolved_polkit_rule_for(user: &str) -> bool {
         return false;
     }
     let am_root = unsafe { libc::geteuid() } == 0;
-    if !am_root && !std::io::stdin().is_terminal() {
+    if !am_root && !crate::platform::stdin_is_terminal() {
         return false;
     }
     if !write_root_file(am_root, path, &want) {

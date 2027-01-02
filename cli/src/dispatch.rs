@@ -343,7 +343,7 @@ pub(crate) async fn async_main() -> Result<()> {
         }
         return Err(crate::exit_codes::exit_with(2));
     }
-    if argv.len() == 1 && std::io::stdin().is_terminal() {
+    if argv.len() == 1 && crate::platform::stdin_is_terminal() {
         let device_count = read_verbs::device_count().await;
         // Say the state in words. "PAUSED" on a fresh install read as an error
         // when it only meant "not running in the background", which is normal.
@@ -507,7 +507,7 @@ pub(crate) async fn async_main() -> Result<()> {
     };
     // Record the global --no-interactive opt-out before any command runs (the
     // gate also honors TUNLION_NONINTERACTIVE and a non-TTY stdin).
-    if cli.interactive && !std::io::stdin().is_terminal() {
+    if cli.interactive && !crate::platform::stdin_is_terminal() {
         crate::bail_usage!("--interactive requires a terminal; remove it or provide every required option");
     }
     if cli.interactive && crate::opts_out_of_prompts(&cli) {

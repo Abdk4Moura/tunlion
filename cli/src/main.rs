@@ -609,7 +609,7 @@ pub struct UiCapability {
 
 impl UiCapability {
     pub(crate) fn from_cli(cli: &Cli) -> Self {
-        let interactive = std::io::stdin().is_terminal()
+        let interactive = crate::platform::stdin_is_terminal()
             && !opts_out_of_prompts(cli)
             && std::env::var_os("TUNLION_NONINTERACTIVE").is_none();
         let color = match cli.color.as_deref() {
@@ -627,7 +627,7 @@ impl UiCapability {
             // Enter. On a TTY read a single key with crossterm (raw mode); bare
             // Enter takes the capitalised default (N). Scripts/pipes keep the
             // line-reading path below, so `echo y | tunlion ...` is unchanged.
-            if std::io::stdin().is_terminal() {
+            if crate::platform::stdin_is_terminal() {
                 use crossterm::event::{read, Event, KeyCode, KeyEvent, KeyModifiers};
                 use std::io::Write as _;
                 eprint!("{action} [y/N] ");
@@ -2008,6 +2008,8 @@ fn main() -> std::process::ExitCode {
 
 fn main_inner() -> std::process::ExitCode {
     filament_peerloop::test_latmark("exec cli-start");
+    // What stdin is, recorded before anything reads it (platform::note_stdin).
+    crate::platform::note_stdin();
     // The owner's authority here counts this Mac's Touch ID key only while
     // this program can sign with it (the helper it pins, ready).
     filament_peerloop::owner_authority::register_passkey_signer(crate::owner_proof::touchid_signs);
@@ -2054,7 +2056,7 @@ fn main_inner() -> std::process::ExitCode {
     // A bare launch at a terminal is the menu, and the menu leads straight into
     // network actions (and pre-connects signaling while it waits for a key), so
     // it needs worker threads. Bare and non-interactive stays the light tour.
-    let menu = first.is_none() && std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let menu = first.is_none() && crate::platform::stdin_is_terminal();
     let light = is_light_command(first.as_deref()) && !menu;
     // Every command that opens connections (the daemon `up` under launchd or
     // systemd, foreground serving, exec and shell) raises its soft open-file

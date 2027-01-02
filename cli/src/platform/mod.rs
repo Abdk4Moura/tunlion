@@ -39,7 +39,7 @@ mod helper_serves;
 pub(crate) mod touchid;
 /// Catching SIGINT and SIGTERM for an open ask; whether stdin is a pipe.
 mod interrupts;
-pub(crate) use interrupts::{InterruptCatch, catch_interrupts, stdin_is_held_pipe};
+pub(crate) use interrupts::{InterruptCatch, catch_interrupts, note_stdin, stdin_is_held_pipe, stdin_is_terminal};
 /// The roaming key helper process (security keys and phones), Linux and macOS.
 pub(crate) mod fido;
 #[cfg(test)]

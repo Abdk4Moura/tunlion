@@ -1191,7 +1191,6 @@ pub(crate) fn line_clear(rows: usize) -> String {
 /// comment); anything else reads one cooked line, and end of input cancels:
 /// a closed stdin is not a person pressing Enter.
 pub(crate) fn read_line(prompt: &str, opts: LineOpts<'_>) -> std::io::Result<LineAnswer> {
-    use std::io::IsTerminal as _;
     // Lines before the last are printed once; only the last one is redrawn.
     let (head, prompt) = match prompt.rfind('\n') {
         Some(at) => (&prompt[..=at], &prompt[at + 1..]),
@@ -1199,7 +1198,7 @@ pub(crate) fn read_line(prompt: &str, opts: LineOpts<'_>) -> std::io::Result<Lin
     };
     let mut err = std::io::stderr();
     write!(err, "{head}")?;
-    if !std::io::stdin().is_terminal() {
+    if !crate::platform::stdin_is_terminal() {
         write!(err, "{prompt}")?;
         err.flush()?;
         let mut line = String::new();

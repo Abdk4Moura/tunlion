@@ -3075,12 +3075,11 @@ fn start_panel(
     view: &crate::forward_view::ForwardView,
     header: String,
 ) -> Option<tokio::sync::mpsc::UnboundedReceiver<PanelKey>> {
-    use std::io::IsTerminal;
     panel_term::install_panic_hook();
     // Every stderr write goes through one writer thread from here, so a
     // paused terminal never blocks a lock holder (and so never a signal path).
     crate::ui::queue_stderr();
-    let keys = std::io::stdin().is_terminal();
+    let keys = crate::platform::stdin_is_terminal();
     {
         let v = view.clone();
         tokio::spawn(async move {

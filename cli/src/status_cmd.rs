@@ -1365,7 +1365,7 @@ pub(crate) fn window_reason(
 /// count: "no end" is only ever granted by a person or by `--for never`.
 fn approve_can_confirm() -> bool {
     use std::io::IsTerminal;
-    std::io::stdin().is_terminal()
+    crate::platform::stdin_is_terminal()
         && std::io::stderr().is_terminal()
         && !crate::NO_INTERACTIVE.load(std::sync::atomic::Ordering::Relaxed)
         && std::env::var_os("TUNLION_NONINTERACTIVE").is_none()
