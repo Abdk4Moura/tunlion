@@ -174,13 +174,14 @@ pub(crate) fn standing_refusal(name: &str, standing: filament_peerloop::access_s
 
 /// Why an invitation cannot be made under `name`: a device of this mesh
 /// already goes by it, so the new device would share its name. Says how the
-/// device is in (a group key, or the owner's own) and the way forward. Pure.
+/// device is (one of the owner's own, or a temporary member) and the way
+/// forward. Pure.
 pub(crate) fn name_in_use_by_a_member(name: &str, by_owner_key: bool) -> String {
     if by_owner_key {
         format!("{name} is already one of your devices; give the new device another name")
     } else {
         format!(
-            "{name} is already in your mesh through a group key; to make it your device, run `tunlion add --for device` here and `tunlion join <code>` on {name}"
+            "{name} is already in your mesh as a temporary member; to make it one of your devices, run `tunlion add --for device` here and `tunlion join <code>` on {name}"
         )
     }
 }

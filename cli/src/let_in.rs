@@ -67,10 +67,15 @@ pub fn own_plan(name: &str, join: OwnJoin) -> Plan {
 /// `--expires`).
 pub const KEY_LENGTHS: [(&str, &str); 4] = [("1 day", "1d"), ("7 days", "7d"), ("30 days", "30d"), ("90 days", "90d")];
 
-/// `join-key create`. `temporary`: each device is removed when it ends
-/// (`--ephemeral`). `reusable`: any number of devices (else one).
+/// `join-key create`. `group`: optional ("" is none). `temporary`: each
+/// device is removed when it ends (`--ephemeral`). `reusable`: any number of
+/// devices (else one).
 pub fn key_argv(group: &str, temporary: bool, reusable: bool, expires: &str) -> Vec<String> {
-    let mut a: Vec<String> = vec!["join-key".into(), "create".into(), format!("--group={group}"), format!("--expires={expires}")];
+    let mut a: Vec<String> = vec!["join-key".into(), "create".into()];
+    if !group.is_empty() {
+        a.push(format!("--group={group}"));
+    }
+    a.push(format!("--expires={expires}"));
     if reusable {
         a.push("--reusable".into());
     }
@@ -81,17 +86,22 @@ pub fn key_argv(group: &str, temporary: bool, reusable: bool, expires: &str) -> 
     a
 }
 
-/// My own device, nobody at it: a join key.
+/// A device with nobody at it: a join key. The group is optional (owner,
+/// 2027-01-02: a group is a choice, never what makes a device what it is).
 pub fn key_plan(group: &str, temporary: bool, many: bool, len: i32) -> Plan {
     let g = group.trim();
-    if g.is_empty() || g.len() > 64 || g.chars().any(char::is_whitespace) || g.starts_with('-') {
-        return Plan { line: "Name the group the devices join: one word, such as ci.".into(), argv: None };
+    if g.len() > 64 || g.chars().any(char::is_whitespace) || g.starts_with('-') {
+        return Plan { line: "A group is one word, such as ci, or none.".into(), argv: None };
     }
     let l = usize::try_from(len).ok().and_then(|i| KEY_LENGTHS.get(i)).unwrap_or(&KEY_LENGTHS[2]);
     let who = if many { "Any number of devices" } else { "One device" };
     let stay = if temporary { "each is removed when it ends" } else { "each stays until you remove it" };
     Plan {
-        line: format!("{who} can join group {g} with this key for {}; {stay}. It can send files, nothing more, unless you grant it. The key is shown once.", l.0),
+        line: format!(
+            "{who} can join{} with this key for {}, as a temporary member; {stay}. It can send files, nothing more, unless you grant it. The key is shown once.",
+            if g.is_empty() { String::new() } else { format!(" group {g}") },
+            l.0
+        ),
         argv: Some(key_argv(g, temporary, many, l.1)),
     }
 }

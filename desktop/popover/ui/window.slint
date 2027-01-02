@@ -1588,7 +1588,7 @@ export component AppWindow inherits Window {
     // temporary; 1 until you remove it), its group, how many devices (0 any number, 1 one), and how
     // long it admits devices (an index into key-lens).
     in-out property <int> key-kind;
-    in-out property <string> key-group: "ci";
+    in-out property <string> key-group: "";
     in-out property <int> key-many;
     in-out property <int> key-len: 1;
     in property <[string]> key-lens: ["1 day", "7 days", "30 days", "90 days"];
@@ -2275,7 +2275,7 @@ export component AppWindow inherits Window {
                                         // Make a join key only where your owner key is.
                                         for it[i] in [
                                             { title: "My own new device, someone at it", sub: "A short code you type on the new device.", shown: true },
-                                            { title: "My own device, nobody at it", sub: "A join key for a server or a CI runner.", shown: root.fleet-here },
+                                            { title: "A device with nobody at it", sub: "A join key. Any device can join with it, as a temporary member.", shown: root.fleet-here },
                                             { title: "Another person", sub: "What they may do on " + root.this-lower + ", and for how long.", shown: true },
                                             { title: "Someone asks later", sub: root.waiting > 0 ? root.waiting + " waiting under Requests." : "Their ask waits under Requests.", shown: true },
                                         ]: PathCard {
@@ -2296,7 +2296,7 @@ export component AppWindow inherits Window {
                                         spacing: Space.s12;
                                         alignment: start;
                                         Text {
-                                            text: lp.path == 0 ? "Pair your own new device" : lp.path == 1 ? "Join key for a server or CI" : lp.path == 2 ? "Another person" : "Someone asks later";
+                                            text: lp.path == 0 ? "Pair your own new device" : lp.path == 1 ? "Join key" : lp.path == 2 ? "Another person" : "Someone asks later";
                                             font-size: TypeSize.title;
                                             font-weight: 650;
                                             color: Theme.ink;
@@ -2812,7 +2812,7 @@ export component AppWindow inherits Window {
                                                 VerticalLayout {
                                                     spacing: 6px;
                                                     Text {
-                                                        text: "Group".to-uppercase();
+                                                        text: "Group (optional)".to-uppercase();
                                                         font-size: TypeSize.label;
                                                         font-weight: 600;
                                                         color: Theme.sub;
@@ -2820,8 +2820,8 @@ export component AppWindow inherits Window {
                                                     TextField {
                                                         width: 160px;
                                                         text <=> root.key-group;
-                                                        placeholder: "ci";
-                                                        spoken: "The group the devices join";
+                                                        placeholder: "none";
+                                                        spoken: "The group the devices join, optional";
                                                     }
                                                 }
                                                 VerticalLayout {
@@ -2989,7 +2989,7 @@ export component AppWindow inherits Window {
                                                     text: root.phone-ok ? "Ask your phone" : "Make key";
                                                     icon: Icons.touch;
                                                     kind: ButtonKind.primary;
-                                                    enabled: root.key-group != "" && root.key-can-make;
+                                                    enabled: root.key-can-make;
                                                     spoken: root.key-can-make ? "Make the join key. " + root.key-way : "Make the join key, not available here";
                                                     clicked => {
                                                         root.make-key();

@@ -138,10 +138,11 @@ pub fn section_of(f: &SectionFacts) -> Option<Section> {
 /// What a device's detail rows say. Pure data.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DetailFacts {
-    /// Its section; None for a member through a join key with no record.
+    /// Its section; None for a temporary member with no record.
     pub section: Option<Section>,
-    /// A member through a join key.
-    pub through_join_key: bool,
+    /// A temporary member: a member of the mesh that nobody chose as one of
+    /// the owner's own devices (the class, never how it joined).
+    pub temporary_member: bool,
     /// The named groups it is in.
     pub groups: Vec<String>,
     /// What the invitation that admitted it allows (a delegated device).
@@ -187,8 +188,8 @@ impl DetailRow {
 /// client renders these and adds none. Pure.
 pub fn detail_rows(f: &DetailFacts) -> Vec<DetailRow> {
     let mut rows = Vec::new();
-    let joined = match (f.through_join_key, f.section) {
-        (true, _) => Some("Through a join key"),
+    let joined = match (f.temporary_member, f.section) {
+        (true, _) => Some("Temporary member"),
         (false, Some(Section::Fleet)) => Some("Your device"),
         (false, Some(Section::Ephemeral)) => Some("Your device, for a while (ends when it leaves)"),
         (false, Some(Section::NeedsReview)) => Some("Paired, not yet one of your devices"),
@@ -287,8 +288,8 @@ mod tests {
         let frozen = detail_rows(&DetailFacts { section: Some(Section::Fleet), state: Some("frozen".into()), ..Default::default() });
         assert_eq!(frozen, [DetailRow::says("Joined", "Your device"), DetailRow::says("State", "Frozen by your owner")]);
         assert!(detail_rows(&DetailFacts::default()).is_empty(), "nothing known, nothing said");
-        let key = detail_rows(&DetailFacts { through_join_key: true, groups: vec!["ci".into()], ..Default::default() });
-        assert_eq!(key, [DetailRow::says("Joined", "Through a join key"), DetailRow::says("Groups", "ci")]);
+        let key = detail_rows(&DetailFacts { temporary_member: true, groups: vec!["ci".into()], ..Default::default() });
+        assert_eq!(key, [DetailRow::says("Joined", "Temporary member"), DetailRow::says("Groups", "ci")]);
         // When its access ends, and what became of the last change: a time the
         // client writes in its own words; "on its way" said once.
         let timed = detail_rows(&DetailFacts {

@@ -404,11 +404,17 @@ pub fn devices(v: &Value) -> Vec<Device> {
     out
 }
 
-/// One of your own devices (enrolled in your fleet, on its roster, for a
-/// while, or through a join key), rather than a person: people are listed
-/// apart, with a person mark.
+/// Not a person's device: one of your own (enrolled in your fleet, on its
+/// roster, for a while) or a temporary member. People are listed apart, with
+/// a person mark. Which of them are your own is [`is_own`].
 pub fn is_mine(d: &Device) -> bool {
-    is_key_member(d) || section(d).is_some_and(|s| s.is_own())
+    is_key_member(d) || is_own(d)
+}
+
+/// One of your own devices: the section the CLI filed it under says so. A
+/// temporary member is never one, however it joined (owner, 2027-01-02).
+pub fn is_own(d: &Device) -> bool {
+    !is_key_member(d) && section(d).is_some_and(|s| s.is_own())
 }
 
 /// The section the CLI filed `d` under (its `tier` word), by the one shared
@@ -424,8 +430,8 @@ pub fn is_frozen(d: &Device) -> bool {
     d.state == "frozen"
 }
 
-/// A device that joined through a join key and has no record here: known
-/// by its key name only (P6), so it is listed in its group, not by name.
+/// A temporary member with no record here (the CLI's `KEY` tier): known by
+/// its key name only (P6), so it is listed in its group, not by name.
 pub fn is_key_member(d: &Device) -> bool {
     d.tier == "KEY"
 }
@@ -538,7 +544,8 @@ impl Sidebar {
     }
 }
 
-/// A group of join-key members (3.5): temporary or lasting, and its groups.
+/// A group of temporary members (3.5): ending on `down` or lasting, and its
+/// groups. Never one of your own devices.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyGroup {
     pub key: String,
@@ -574,7 +581,7 @@ impl KeyGroup {
         }
     }
 
-    /// "7 of 8 online · group ci · through a join key".
+    /// "7 of 8 online · group ci · temporary".
     pub fn detail(&self) -> String {
         let (k, n) = self.counted();
         let k = k.unwrap_or(0);
@@ -586,7 +593,7 @@ impl KeyGroup {
         if !g.is_empty() {
             parts.push(g);
         }
-        parts.push("through a join key".into());
+        parts.push("temporary".into());
         parts.join(" · ")
     }
 
@@ -621,8 +628,8 @@ impl KeyGroup {
     }
 }
 
-/// The join-key members grouped by (temporary, sorted groups), sorted by
-/// their group words.
+/// The temporary members grouped by (ending on `down`, sorted groups),
+/// sorted by their group words.
 pub fn key_groups(devs: &[Device]) -> Vec<KeyGroup> {
     let mut out: Vec<KeyGroup> = vec![];
     for d in devs.iter().filter(|d| is_key_member(d)) {
@@ -707,12 +714,9 @@ pub fn sidebar(devs: &[Device], filter: &str, now: u64) -> Sidebar {
         if !(hit(&g.label()) || g.groups.iter().any(|x| hit(x)) || g.members.iter().any(|m| hit(&m.shown()))) {
             continue;
         }
-        let r = g.row();
-        match (g.temporary, r.online) {
-            (true, _) => sb.temp.push(r),
-            (false, 0) => sb.own_off.push(r),
-            (false, _) => sb.own.push(r),
-        }
+        // Temporary members, however long they last: never among your own
+        // devices (the class is the choice at the join, not the key).
+        sb.temp.push(g.row());
     }
     sb
 }
@@ -1189,15 +1193,16 @@ pub fn here_lines(devs: &[Device], here: &str, own_view: Option<&Value>, now: u6
         .iter()
         .map(|c| {
             let holders: Vec<&Device> = devs.iter().filter(|d| d.caps.iter().any(|x| x == c)).collect();
-            // Your devices are named as a group when every one of them holds it.
-            let mine: Vec<&Device> = devs.iter().filter(|d| is_mine(d)).collect();
+            // Your devices are named as a group when every one of them holds
+            // it: your own, never a temporary member.
+            let mine: Vec<&Device> = devs.iter().filter(|d| is_own(d)).collect();
             let all_mine = !mine.is_empty() && mine.iter().all(|d| d.caps.iter().any(|x| x == c));
             let mut names: Vec<String> = vec![];
             let mut chips = vec![];
             if all_mine {
                 names.push("your devices".into());
             }
-            for d in holders.iter().filter(|d| !(all_mine && is_mine(d))) {
+            for d in holders.iter().filter(|d| !(all_mine && is_own(d))) {
                 names.push(d.shown());
                 if let Some(t) = cap_end(d, c).filter(|t| *t > now && *t - now < 86_400) {
                     chips.push((d.shown(), when_word(t, now)));
@@ -2733,9 +2738,11 @@ mod tests {
     fn the_sidebar_is_the_devices_view() {
         let sb = sidebar(&fleet_json(), "", 4600);
         let names = |r: &[SideRow]| r.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&sb.own), ["mini", "studio", "1 device"]);
+        // The lasting member in group servers is temporary, not one of your
+        // devices: a join key made it a member, nobody chose it as your own.
+        assert_eq!(names(&sb.own), ["mini", "studio"]);
         assert_eq!(names(&sb.own_off), ["laptop"]);
-        assert_eq!(names(&sb.temp), ["guest-box", "2 runners"]);
+        assert_eq!(names(&sb.temp), ["guest-box", "2 runners", "1 device"]);
         let others: Vec<(&str, Vec<String>)> = sb.others.iter().map(|(h, rows)| (h.as_str(), names(rows))).collect();
         assert_eq!(others, [("People", vec!["jane-laptop".to_string()]), ("Paired", vec!["phone".to_string()]), ("Needs review", vec!["devbox".to_string()])]);
         let studio = &sb.own[1];
@@ -2744,7 +2751,7 @@ mod tests {
         assert_eq!(sb.own_off[0].right, "1 hour ago");
         let runners = &sb.temp[1];
         assert_eq!((runners.kind, runners.right.as_str(), runners.key.as_str()), (2, "1 of 2 online", "group:t:ci"));
-        assert!(runners.spoken.contains("group ci · through a join key"));
+        assert!(runners.spoken.contains("group ci · temporary"));
         // No key name is a row: they are only in their group (P6).
         let all: Vec<String> = [&sb.own, &sb.own_off, &sb.temp].into_iter().chain(sb.others.iter().map(|(_, r)| r)).flat_map(|r| names(r)).collect();
         assert!(all.iter().all(|n| n.len() < 20), "{all:?}");
@@ -3605,22 +3612,26 @@ mod tests {
         assert_eq!(fleet(Some(&owner), None, None, "This Mac").own_refused.as_deref(), Some(refused));
     }
 
-    /// My own device, nobody at it: the join key's argv and sentence from
-    /// one call, for every choice; no group, no key.
+    /// A device with nobody at it: the join key's argv and sentence from
+    /// one call, for every choice. The group is optional; a malformed one
+    /// makes no key.
     #[test]
-    fn my_own_device_with_nobody_at_it_is_a_join_key() {
+    fn a_device_with_nobody_at_it_is_a_join_key_with_an_optional_group() {
         let p = key_plan(" ci ", true, false, 2);
         assert_eq!(p.argv.unwrap(), ["join-key", "create", "--group=ci", "--expires=30d", "--ephemeral", "--json"]);
-        assert_eq!(p.line, "One device can join group ci with this key for 30 days; each is removed when it ends. It can send files, nothing more, unless you grant it. The key is shown once.");
+        assert_eq!(p.line, "One device can join group ci with this key for 30 days, as a temporary member; each is removed when it ends. It can send files, nothing more, unless you grant it. The key is shown once.");
         let p = key_plan("servers", false, true, 0);
         assert_eq!(p.argv.unwrap(), ["join-key", "create", "--group=servers", "--expires=1d", "--reusable", "--json"]);
-        assert!(p.line.starts_with("Any number of devices can join group servers with this key for 1 day; each stays until you remove it."), "{}", p.line);
+        assert!(p.line.starts_with("Any number of devices can join group servers with this key for 1 day, as a temporary member; each stays until you remove it."), "{}", p.line);
+        let p = key_plan("", false, false, 0);
+        assert_eq!(p.argv.unwrap(), ["join-key", "create", "--expires=1d", "--json"]);
+        assert!(p.line.starts_with("One device can join with this key for 1 day, as a temporary member;"), "{}", p.line);
         for (i, (label, len)) in KEY_LENGTHS.iter().enumerate() {
             let p = key_plan("ci", false, false, i as i32);
             assert!(p.line.contains(&format!(" for {label};")) && p.argv.unwrap().contains(&format!("--expires={len}")));
         }
-        assert_eq!(key_plan("", false, false, 0).argv, None);
         assert_eq!(key_plan("a b", false, false, 0).argv, None);
+        assert_eq!(key_plan("-x", false, false, 0).argv, None);
     }
 
     /// The open list shows only what the CLI lists and can end: this

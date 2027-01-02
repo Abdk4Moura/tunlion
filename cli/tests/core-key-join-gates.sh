@@ -224,7 +224,7 @@ fi
 
 # ------------------------- K15 the owner shows a key member by its own name
 # A CLI joiner named runner (`tunlion --name-as runner up --join-key-file`): the
-# owner's `devices` shows it as runner in the KEY-JOINED block, never its key
+# owner's `devices` shows it as runner in the TEMPORARY MEMBERS block, never its key
 # name, and `devices --json` names it runner with its key name in `keyName`.
 DR="$WORK/runner"; mkdir -p "$DR"; printf 'server %s\n' "$SERVER" >"$DR/config"
 KEYJSON6=$(timeout 45 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" \
@@ -241,8 +241,8 @@ for _ in $(seq 1 60); do
   grep -qE '^ +runner +online' <<<"$LIST15" && break
   sleep 1
 done
-echo "## owner devices: $(sed -n '/KEY-JOINED/,$p' <<<"$LIST15")"
-if grep -qE '^ +runner +online' <<<"$LIST15" && ! grep -qE '^ +[0-9a-f]{20}' <<<"$(sed -n '/KEY-JOINED/,$p' <<<"$LIST15")" && DEVS="$DEVS15" "$PYV" -c '
+echo "## owner devices: $(sed -n '/TEMPORARY MEMBERS/,$p' <<<"$LIST15")"
+if grep -qE '^ +runner +online' <<<"$LIST15" && ! grep -qE '^ +[0-9a-f]{20}' <<<"$(sed -n '/TEMPORARY MEMBERS/,$p' <<<"$LIST15")" && DEVS="$DEVS15" "$PYV" -c '
 import json, os, re, sys
 rows = [r for r in json.loads(os.environ["DEVS"])["data"]["devices"] if r.get("tier") == "KEY" and r.get("name") == "runner"]
 sys.exit(0 if len(rows) == 1 and re.fullmatch("[0-9a-f]{20}", rows[0]["keyName"]) and rows[0]["key"].startswith(rows[0]["keyName"]) else 1)'; then
@@ -253,11 +253,11 @@ else
 fi
 
 # ---------------- K16 a name a member already goes by is not given to an invitation
-# runner is in the mesh through a group key (K15). `add --for device --name
+# runner is in the mesh as a temporary member (K15). `add --for device --name
 # runner` would make a second device of that name: refused, with the way to make
 # the member the owner's own device.
 REFUSE16=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" add --for device --name runner 2>&1 </dev/null); rc16=$?
-if [ "$rc16" = 2 ] && grep -qF "runner is already in your mesh through a group key" <<<"$REFUSE16" \
+if [ "$rc16" = 2 ] && grep -qF "runner is already in your mesh as a temporary member" <<<"$REFUSE16" \
    && grep -qF "tunlion join <code>" <<<"$REFUSE16"; then
   ok "K16: a name a group-key member already goes by is refused for a new invitation, with the way forward"
 else

@@ -602,8 +602,8 @@ pub(crate) fn key_members_text(rows: &[Value], w: usize) -> String {
     use crate::fleet_ui::devices::{name_cell, status_cell};
     let mut out = vec![format!(
         "  {}  {}",
-        ui::paint(ui::Tone::Bold, "KEY-JOINED"),
-        ui::paint(ui::Tone::Dim, "members through a join key")
+        ui::paint(ui::Tone::Bold, "TEMPORARY MEMBERS"),
+        ui::paint(ui::Tone::Dim, "members of your mesh that are not one of your devices")
     )];
     // One line per group; the group's numbers are the rows' own
     // (`stamp_group_counts`), read here and never counted again.
@@ -657,7 +657,7 @@ pub(crate) fn key_member_row(
         "name": name,
         "tier": "KEY",
         "details": details_json(&crate::device_section::DetailFacts {
-            through_join_key: true,
+            temporary_member: true,
             groups: m.groups.clone(),
             ..Default::default()
         }),

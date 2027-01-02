@@ -111,10 +111,10 @@ pub(crate) fn identity_fields(membership: Option<&(SelfMembership, String)>) -> 
     if let Some(word) = role.word() {
         return (json!(role.fingerprint()), json!(word));
     }
-    // Joined with a join key: no owner key, no certificate. The device belongs
+    // A temporary member: no owner key, no certificate. The device belongs
     // to a mesh, not to an owner fingerprint it holds.
     match membership {
-        Some((SelfMembership::Key(_), _)) => (Value::Null, json!("key-joined")),
+        Some((SelfMembership::Key(_), _)) => (Value::Null, json!("temporary-member")),
         // Enrolled by the owner: it names its owner, and is a member.
         Some((SelfMembership::Owner { .. }, _)) => match crate::auth_keys::store_owner_key() {
             Some(owner) => (json!(owner_fingerprint(&owner)), json!("member")),
@@ -185,7 +185,7 @@ pub(crate) fn id_key_member_view(
             "name": name,
             "configured": true,
             "identity": Value::Null,
-            "role": "key-joined",
+            "role": "temporary-member",
             "membership": membership_json(m),
         });
         return Some(serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -816,17 +816,17 @@ mod status_exit_tests {
         assert_eq!(super::departed_error(serde_json::Value::Null, Some(5)), serde_json::Value::Null);
     }
 
-    /// A device that joined with a join key is a member: status says by
+    /// A temporary member is a member: status says by
     /// what, in which mesh, with which key and groups; its own key is named.
     #[test]
     fn a_name_a_member_holds_is_not_given_to_an_invitation() {
         let group = crate::device_names::name_in_use_by_a_member("dev-c", false);
         assert_eq!(
             group,
-            "dev-c is already in your mesh through a group key; to make it your device, run `tunlion add --for device` here and `tunlion join <code>` on dev-c"
+            "dev-c is already in your mesh as a temporary member; to make it one of your devices, run `tunlion add --for device` here and `tunlion join <code>` on dev-c"
         );
         assert!(crate::device_names::name_in_use_by_a_member("dev-c", true).contains("already one of your devices"));
-        // A group-key member has no owner-given name: its link's name counts.
+        // A temporary member has no owner-given name: its link's name counts.
         let warm = serde_json::json!({"links": [{"name": "0404", "said": "dev-c", "key": hex::encode([4u8; 32])}, {"name": "x"}]});
         let links = filament_peerloop::warm_view::WarmView::parse(&warm).as_known();
         let given = std::collections::HashMap::new();
@@ -909,7 +909,7 @@ mod status_exit_tests {
         let v: serde_json::Value =
             serde_json::from_str(&super::id_key_member_view(Some(&m), None, None, "box", true).unwrap()).unwrap();
         assert_eq!(v["ok"], serde_json::json!(true));
-        assert_eq!(v["role"], serde_json::json!("key-joined"));
+        assert_eq!(v["role"], serde_json::json!("temporary-member"));
         assert_eq!(v["identity"], serde_json::Value::Null);
         assert_eq!(v["membership"]["groups"], serde_json::json!(["ci"]));
         assert_eq!(v["membership"]["ephemeral"], serde_json::json!(true));

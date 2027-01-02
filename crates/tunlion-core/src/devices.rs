@@ -728,7 +728,7 @@ fn project_with(
         delivery: profile.delivery.clone(),
         details: crate::device_section::detail_rows(&crate::device_section::DetailFacts {
             section,
-            through_join_key: member_key.is_some() && !key.as_ref().is_some_and(enrolled),
+            temporary_member: member_key.is_some() && !key.as_ref().is_some_and(enrolled),
             invitation_allows: filament_peerloop::recv::store::delegated_ceiling(record).unwrap_or_default(),
             on_its_way: [&send, &receive, &terminal, &folder]
                 .into_iter()

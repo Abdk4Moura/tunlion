@@ -22,13 +22,13 @@ internal object LetInStrings {
     const val SUB = "Pick who is joining. Each page says what will happen before anything is made."
     fun name(path: LetInPath) = when (path) {
         LetInPath.OWN_DEVICE -> "My own new device, someone at it"
-        LetInPath.NOBODY -> "My own device, nobody at it"
+        LetInPath.NOBODY -> "A device with nobody at it"
         LetInPath.PERSON -> "Another person"
         LetInPath.LATER -> "Someone asks for access later"
     }
     fun sub(path: LetInPath) = when (path) {
         LetInPath.OWN_DEVICE -> "A short code you type on the new device."
-        LetInPath.NOBODY -> "A join key for a server or a CI runner."
+        LetInPath.NOBODY -> "A join key. Any device can join with it, as a temporary member."
         LetInPath.PERSON -> "What they may do on this phone, and for how long."
         LetInPath.LATER -> "Nothing to make now: their request comes to you."
     }

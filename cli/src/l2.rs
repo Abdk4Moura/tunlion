@@ -570,7 +570,7 @@ pub(crate) fn key_member_unreachable(
         );
     }
     format!(
-        "'{peer}' is a member of this mesh without a pairing here (one of your devices, or a device that joined with a join key): it is reached over the link this device's daemon holds with it, and {cause}. Check that `tunlion up` runs here and on '{peer}' (`tunlion status`, `tunlion devices`)",
+        "'{peer}' is a member of this mesh without a pairing here (one of your devices, or a temporary member): it is reached over the link this device's daemon holds with it, and {cause}. Check that `tunlion up` runs here and on '{peer}' (`tunlion status`, `tunlion devices`)",
         peer = peer.shown()
     )
 }
