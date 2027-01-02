@@ -735,7 +735,7 @@ class LocalMesh:
             self._mark_iter()
             # The probe's own service: `expose --peer mine` is a snapshot (F30
             # OPEN), so the oracle re-grants it to the members it lists now.
-            self._expose_to_peers(up, st)
+            self._expose_to_peers(up)
             names, members, listed = {}, set(), {}
             for v in up:
                 if not m.believes_member(st, v):
@@ -969,17 +969,12 @@ class LocalMesh:
                 print(f"  {label}: {l}", file=sys.stderr)
         sys.stderr.flush()
 
-    def _expose_to_peers(self, up, st):
+    def _expose_to_peers(self, up):
         """Each device offers its port to the devices it lists now, by name.
-        Idempotent. Not between a device that joined with a group key and any
-        other: the model gives such a pair no reach, as no grant was made, and
-        an expose here would be that grant (the userspace lane's by-name probe
-        would then measure the driver's own expose, not the product)."""
+        Idempotent."""
         for l in up:
             d = self.devs[l]
-            if m.joined_as(st, l) == m.GROUP:
-                continue
-            peers = [self._name_seen(d, o) for o in up if o != l and m.joined_as(st, o) != m.GROUP]
+            peers = [self._name_seen(d, o) for o in up if o != l]
             peers = [p for p in peers if p]
             if peers:
                 self.run(d, ["expose", str(d.port), "--peer", ",".join(peers)], timeout=30)
