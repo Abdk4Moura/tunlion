@@ -351,9 +351,6 @@ impl Words<'_, '_> {
                 // or rewritten while it stays in the signed object.
                 // Each group by the one clean name this store settles for it,
                 // else by its id as signed: never a guess, never dropped.
-                if groups.is_empty() {
-                    return Err(NotShown::Unsupported);
-                }
                 let labels = crate::access_store::group_labels(self.view.store, &|_| true);
                 let named: Vec<String> = groups
                     .iter()
@@ -367,7 +364,9 @@ impl Words<'_, '_> {
                     None => "reusable".to_string(),
                 };
                 let shown: Vec<String> = named.iter().map(|g| isolate(g)).collect();
-                let line = format!("For {}, {uses}, until {}", shown.join(", "), self.end(*expires)?);
+                // A key may put its devices in no group: a group is optional.
+                let who = if shown.is_empty() { "For devices in no group".to_string() } else { format!("For {}", shown.join(", ")) };
+                let line = format!("{who}, {uses}, until {}", self.end(*expires)?);
                 Shown { title: "Make a join key".to_string(), detail: vec![line.clone()], warn: None, scope: Some(line) }
             }
             Object::OwnedKey { name, expires, .. } => {
@@ -709,6 +708,12 @@ mod tests {
                     ephemeral: false,
                 }),
                 golden("Make a join key", &[&key_line], None),
+            ),
+            (
+                // A group is optional: a key with none is still shown.
+                "authkey in no group",
+                ask(Object::AuthKey { key_id: [1; 8], public: [2; 32], groups: vec![], uses: Some(1), expires: THU_1535, ephemeral: false }),
+                golden("Make a join key", &["For devices in no group, 1 use, until Thu 10 Dec 15:35"], None),
             ),
             (
                 "batch of two",

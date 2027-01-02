@@ -288,12 +288,14 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         action: Option<PendingAction>,
     },
-    /// Create or revoke join keys: any device that presents one (your own
-    /// laptop, a server, a CI runner) joins your mesh into the key's groups
-    /// only (`tunlion up --join-key-file <file>`). At the join, the person
-    /// there picks One of my devices (it becomes one once you approve it; your
-    /// phone, if you have one, is asked first) or Temporary (Enter, a pipe and `--json`).
+    /// Create or revoke join keys: any device may join with one (your own
+    /// laptop, a server, a CI runner), with `tunlion up --join-key-file
+    /// <file>`. What it joins as is chosen when the key is made, never read
+    /// from how it joined: `--own-devices --name NAME` makes it one of your
+    /// own devices; any other key makes it a temporary member. A group is
+    /// optional (`--group`).
     ///
+    ///   tunlion join-key create --expires 1d
     ///   tunlion join-key create --group laptops --expires 1d
     ///   tunlion join-key create --group ci --reusable --ephemeral --expires 30d
     ///   tunlion join-key revoke <key-id>
@@ -1529,9 +1531,10 @@ pub(crate) struct OwnerAuthArgs {
 pub(crate) enum KeyAction {
     /// Create a join key with owner proof. Prints its tlk_ token once.
     Create {
-        /// A group the joining devices go into (repeatable). Key-joined
-        /// devices belong to these groups, while the owner's default files
-        /// grant (`all`) also covers them.
+        /// A group the joining devices go into (repeatable, optional: with
+        /// none they are in no group). A group is what its grants give, never
+        /// a kind of device; the owner's default files grant (`all`) covers
+        /// the devices that join either way.
         #[arg(long = "group", value_name = "NAME")]
         groups: Vec<String>,
         /// Make the key for ONE OF YOUR OWN devices instead of a group: the

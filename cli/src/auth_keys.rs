@@ -100,12 +100,10 @@ pub(crate) fn owned_key_reason(name: &str, expires: u64) -> String {
     format!("{KEY_REASON} for one of your own devices, named {name}: 1 device, until {until}")
 }
 
-/// Group names a key may carry: non-empty, no whitespace, at most 64 bytes,
-/// no duplicates. Pure.
+/// Group names a key may carry: none at all (a group is an optional choice,
+/// never what makes a device what it is), else each non-empty, no
+/// whitespace, at most 64 bytes, no duplicates. Pure.
 pub(crate) fn key_groups(groups: &[String]) -> Result<Vec<String>> {
-    if groups.is_empty() {
-        bail_usage!("name at least one group with --group <name>: a key-joined device reaches only what its groups are granted");
-    }
     let mut out: Vec<String> = Vec::with_capacity(groups.len());
     for g in groups {
         let g = g.trim();
@@ -193,6 +191,9 @@ pub(crate) fn key_reason(groups: &[String], uses: Option<u64>, expires: u64, eph
         .map(|t| t.with_timezone(&chrono::Local).format("%a %-d %b %Y %H:%M").to_string())
         .unwrap_or_default();
     let temporary = if ephemeral { ", temporary devices" } else { "" };
+    if names.is_empty() {
+        return format!("{KEY_REASON}: {who}{temporary}, in no group, until {until}");
+    }
     format!("{KEY_REASON} for {}: {who}{temporary}, until {until}", names.join(", "))
 }
 
@@ -208,9 +209,10 @@ pub(crate) fn touch_id_only(auth: &OwnerAuthArgs) -> bool {
     auth.phrase_file.is_none() && auth.assertion_file.is_none() && !auth.owner_device
 }
 
-/// What `join-key create` asks at a terminal when no --group was given.
+/// What `join-key create` asks at a terminal when no --group was given. The
+/// group is optional: Enter makes the key with none.
 pub(crate) const GROUP_QUESTION: &str =
-    "  Which group does a device that joins with this key go into? (for example laptops; Enter to cancel): ";
+    "  A group for the devices that join with this key? (optional, for example laptops; Enter for none): ";
 
 /// `tunlion join-key create`.
 #[allow(clippy::too_many_arguments)]
@@ -227,21 +229,17 @@ pub(crate) async fn key_create_cmd(
     // A served shell or exec never makes a join key, on any path (an
     // accident guard on the session marker; lockdown_off::refuse_served).
     crate::lockdown_off::served_refusal(crate::consent::remote_session(), KEY_SERVED)?;
-    // From the main menu (or typed bare) at a terminal: ask for the group
-    // instead of refusing. Without a terminal, --group stays required.
+    // From the main menu (or typed bare) at a terminal: offer a group, which
+    // is optional (Enter: none). Without a terminal, no --group is no group.
     let groups = if own.is_none() && groups.is_empty() && !json_output && interactive_allowed() {
         let g = crate::prompt_line(GROUP_QUESTION)?;
         let g = g.trim();
-        if g.is_empty() {
-            ui::say("  Nothing was made.");
-            return Ok(());
-        }
-        vec![g.to_string()]
+        if g.is_empty() { Vec::new() } else { vec![g.to_string()] }
     } else {
         groups
     };
-    // ONE EXPLICIT CHOICE at creation: group members, or one of your own
-    // devices. Neither is a default, and they share no flags.
+    // An owned key is made for one named device of the owner's; any other
+    // key's devices may go into groups, or into none.
     let owned_name = match &own {
         Some(raw) => {
             let taken = crate::device_names::taken_names_here().into_iter().collect();
@@ -412,7 +410,7 @@ pub(crate) fn keys_cmd(json_output: bool) -> Result<()> {
         return Ok(());
     }
     if keys.is_empty() {
-        ui::say("No join keys. Create one with `tunlion join-key create --group <new-group>` (members of a group) or `--own-devices --name <name>` (one of your own devices).");
+        ui::say("No join keys. Create one with `tunlion join-key create` (add `--group <name>` to put the devices that join in a group) or `--own-devices --name <name>` (one of your own devices).");
         return Ok(());
     }
     for k in &keys {
@@ -639,7 +637,11 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
     .await
     .map_err(|e| err(ExitKind::Denied, format!("key join refused: {e}")))?;
     if !json_output {
-        if outcome.groups.is_empty() {
+        // What this device is comes from the store it now holds (one of the
+        // owner's devices, or a temporary member), never from the key's
+        // groups: a key may put a device in no group.
+        let own = matches!(self_membership(), Some((filament_peerloop::authkey_access::SelfMembership::Owner { .. }, _)));
+        if own {
             // An owned key: one of the owner's devices, under the name the
             // owner signed. There is nothing left to choose.
             let name = crate::device_names::given_names_here().get(&self_key).cloned().unwrap_or_default();
@@ -650,22 +652,22 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
             ));
         } else {
             ui::say(&format!(
-                "  {} joined the key's mesh (groups: {}{})",
+                "  {} joined the key's mesh as a temporary member ({}{})",
                 ui::paint(ui::Tone::Ok, "ok"),
-                outcome.groups.join(", "),
+                if outcome.groups.is_empty() { "in no group".to_string() } else { format!("groups: {}", outcome.groups.join(", ")) },
                 if outcome.ephemeral { "; ephemeral: ends on `tunlion down`" } else { "" },
             ));
-            // A group key makes a temporary member and nothing else: the one
-            // way to an own device is an owned key or `owner add`.
+            // Not one of the owner's devices: the way to one is an owned key
+            // or `owner add`.
             ui::say(&format!("  {}", ui::paint(ui::Tone::Dim, group_join_next_step())));
         }
     }
     Ok(())
 }
 
-/// What a device that joined with a group key is told about becoming one of
-/// the owner's own devices: there is no ask to file; the owner makes an owned
-/// key for it or adds it. Pure.
+/// What a temporary member is told about becoming one of the owner's own
+/// devices: there is no ask to file; the owner makes an owned key for it or
+/// adds it. Pure.
 fn group_join_next_step() -> &'static str {
     "to make this one of your own devices, the owner runs `tunlion join-key create --own-devices --name NAME` or `tunlion owner add`"
 }
@@ -752,6 +754,8 @@ mod tests {
         assert!(one.starts_with("make a join key for ci: 1 device, until "), "{one}");
         let many = key_reason(&["ci".into(), "build".into()], None, 1_800_000_000, true);
         assert!(many.starts_with("make a join key for ci, build: any number of devices, temporary devices, until "), "{many}");
+        let none = key_reason(&[], Some(1), 1_800_000_000, false);
+        assert!(none.starts_with("make a join key: 1 device, in no group, until "), "{none}");
         let five = key_reason(&["a\u{202e}b\u{200b}c\u{1b}[2J".into(), "x".repeat(40), "c".into(), "d".into(), "e".into()], Some(3), 1_800_000_000, false);
         assert!(five.contains("abc[2J") && five.contains(&format!("{}...", "x".repeat(32))) && five.contains(", 1 more: 3 devices"), "{five}");
         assert!(!five.chars().any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{200b}')), "{five:?}");
@@ -854,9 +858,11 @@ mod tests {
         assert!(key_expiry("soon", now).is_err());
     }
 
+    /// A group is an optional choice at the join, never a kind of device
+    /// (owner, 2027-01-02): a key with no group is made.
     #[test]
-    fn groups_are_required_cleaned_and_deduplicated() {
-        assert!(key_groups(&[]).is_err());
+    fn groups_are_optional_cleaned_and_deduplicated() {
+        assert_eq!(key_groups(&[]).unwrap(), Vec::<String>::new());
         assert!(key_groups(&["a b".into()]).is_err());
         assert_eq!(key_groups(&["ci".into(), "build".into(), "ci".into()]).unwrap(), vec!["build", "ci"]);
     }
