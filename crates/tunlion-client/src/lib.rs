@@ -1045,4 +1045,30 @@ mod tests {
         );
         srv.await.unwrap();
     }
+
+    /// A forward's probe asks whether the peer takes the port now; a daemon
+    /// that holds it (the peer's link is in flight) has no answer now, and
+    /// the forward must listen and say there is no link yet, not sit out the
+    /// hold's deadline first (forward-refusal gate F waited about 17 s with
+    /// nothing said). The held line is the answer: no link, with its words.
+    #[tokio::test(start_paused = true)]
+    async fn a_forward_probe_does_not_wait_out_a_hold() {
+        let p = scratch_sock("probe-held");
+        let mut listener = ControlListener::bind(&p, Access::Owner).unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let mut s = listener.accept().await.unwrap();
+            let _ = read_line(&mut s, 1 << 20).await.unwrap();
+            s.write_all(b"{\"held\":\"its link is in flight\",\"answer_within_ms\":20000}\n").await.unwrap();
+            s.flush().await.unwrap();
+            let _ = done_rx.await;
+        });
+        let started = tokio::time::Instant::now();
+        let got = Client::at(&p).forward_probe("box", 8080).await;
+        let waited = started.elapsed();
+        assert_eq!(got, DaemonReply::Refused(DaemonNo::NoLink("its link is in flight".into())));
+        assert!(waited < std::time::Duration::from_secs(1), "the probe waited out the hold: {waited:?}");
+        let _ = done_tx.send(());
+        srv.await.unwrap();
+    }
 }
