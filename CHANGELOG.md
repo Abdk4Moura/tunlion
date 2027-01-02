@@ -29,6 +29,10 @@ release build failed and nothing was published under it.
   own devices under its first name, is listed as online by your other
   devices but cannot be reached from them. This is also the case in
   0.9.10.
+- A device you forget and then add again without resetting it is not
+  made one of your own devices again: it keeps the certificate it had and
+  refuses the new one, and the owner is not left with a record of it. This
+  is also the case in 0.9.10.
 
 ## [0.9.10] - 2027-01-01
 
