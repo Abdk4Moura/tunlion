@@ -25,6 +25,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 source "$HERE/lib/backend.sh"
+source "$HERE/lib/wait_log.sh"
 
 BIN_A="${TUNLION_BIN_A:?set TUNLION_BIN_A to build A}"
 BIN_B="${TUNLION_BIN_B:?set TUNLION_BIN_B to build B}"
@@ -72,7 +73,9 @@ backend_start "$CLI_DIR/../backend" "$PYV" "$WORK/backend.log" \
   PORT=$PORT FIL_ASYNC_MODE=eventlet FIL_SELF_MONKEYPATCH=1 \
   FIL_CLAIM_LIMIT=1000000 FIL_PING_TIMEOUT=120 FIL_PING_INTERVAL=25
 pids+=("$BACKEND_PID")
-for _ in $(seq 1 30); do curl -fsS "$SERVER/api/health" >/dev/null 2>&1 && break; sleep 0.5; done
+# The backend says when it listens (eventlet's "wsgi starting up on"); wait
+# for that line, then ask it once.
+wait_log "$WORK/backend.log" 1 "wsgi starting up on" 30
 curl -fsS "$SERVER/api/health" >/dev/null || { echo "SETUP: no backend at $SERVER"; cat "$WORK/backend.log"; exit 2; }
 
 # The version refusals a step may end in, by what the step needs. The direct
