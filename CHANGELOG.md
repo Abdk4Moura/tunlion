@@ -24,6 +24,12 @@ release build failed and nothing was published under it.
   starts listening at once and reaches the device on the first
   connection. In 0.9.10 it printed nothing for up to 20 seconds first.
 
+### Known issues
+- A device that was renamed, then reset and joined again as one of your
+  own devices under its first name, is listed as online by your other
+  devices but cannot be reached from them. This is also the case in
+  0.9.10.
+
 ## [0.9.10] - 2027-01-01
 
 ### Set every device up again
