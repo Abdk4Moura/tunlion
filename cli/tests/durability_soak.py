@@ -1246,8 +1246,10 @@ class Run:
         self.note("drop: restarting initiator daemon A cleanly to clear one-shot links")
         self.daemon_a.stop(grace=10, kill_group=True)
         self.daemon_a.force_restart_setup()
-        self.daemon_a.start()
+        # Mark the logs before A starts: the fresh link can come Up before
+        # start() returns, and a mark taken after it would skip that line.
         d_before = self.daemon_snapshot()
+        self.daemon_a.start()
         self.wait_warm_links(start_from=d_before)
         state_drop = f"sd{secrets.token_hex(4)}"
         s_drop = self.new_shell("drop-a-to-b", self.cfg_a, "soak-a", "soak-b")
