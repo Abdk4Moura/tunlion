@@ -135,7 +135,9 @@ fi
 PRINTED=$(sed -n "s/.*Or its owner runs on 'boxb': \(tunlion grant [^ ]* shell\).*/\1/p" "$WORK/A.err" | head -1)
 WHERE=boxb
 if [ -z "$PRINTED" ]; then
-  PRINTED=$(sed -n "s/.*Or its owner can grant it: run here (it asks for owner proof): \(tunlion grant [^ ]* shell --on [^ ]*\).*/\1/p" "$WORK/A.err" | head -1)
+  # Worded "Or its owner can grant it with owner proof, on any of its
+  # devices: <cmd>" since a1677c9c3 (refusal::owner_grant_shell_text).
+  PRINTED=$(sed -n "s/.*Or its owner can grant it with owner proof, on any of its devices: \(tunlion grant [^ ]* shell --on [^ ]*\).*/\1/p" "$WORK/A.err" | head -1)
   WHERE=boxa
 fi
 echo "## printed grant, to run on $WHERE: '$PRINTED'"
