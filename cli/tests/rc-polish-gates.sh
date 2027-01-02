@@ -167,6 +167,12 @@ queued() { # NAME WORD [ADD ARGS...] -> prints: KEY QUEUED_LINE JOINER_PAIRED
   local name=$1 word=$2; shift 2
   local dd="$WORK/o-$name"; mkdir -p "$dd"
   env TUNLION_CONFIG_DIR="$dd" "$BIN" set name "$name" >/dev/null 2>&1
+  # The device needs its key before the script can name it. Reads never mint
+  # one (status says null until a key exists), and `set name` stopped minting
+  # one as a side effect in 39e0c0c03; the join screen is where a device
+  # states its key, so a join of a code nobody offered makes the key and
+  # joins nothing ("Nothing was joined").
+  env TUNLION_CONFIG_DIR="$dd" "$BIN" --server "$SERVER" join "unused-fixture-1" --name owner </dev/null >"$WORK/o-key-$name.log" 2>&1
   local key; key=$(env TUNLION_CONFIG_DIR="$dd" "$BIN" status --json 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin)["device"]["key"])')
   timeout 90 env TUNLION_CONFIG_DIR="$DO" "$BIN" --server "$SERVER" add --for device --name "$name" --word "$word" --expect-key "$key" "$@" </dev/null >"$WORK/o-add-$name.log" 2>&1 &
   local ap=$! code=""
