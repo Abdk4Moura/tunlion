@@ -122,16 +122,21 @@ fn the_primary_with_no_os_prompt_offers_a_terminal() {
     assert!(!g.get_said().contains("Waiting for your primary device"), "the primary was told to wait for itself: {}", g.get_said());
     assert_eq!(g.get_said().as_str(), tunlion_desktop_common::grants::NO_PROMPT_HERE);
     assert!(g.get_confirm_here());
+    // The terminal is its own process. Its log is a fifo: reading it waits
+    // for the terminal to open it and returns what it wrote once it closes.
+    let log = dir.join("term.log");
+    let _ = std::fs::remove_file(&log);
+    assert!(std::process::Command::new("mkfifo").arg(&log).status().unwrap().success(), "mkfifo");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::fs::read_to_string(&log));
+    });
     let approve = btn(&ui, "Approve in a terminal");
     approve.invoke_accessible_default_action();
-    // The terminal is its own process: wait for it on the clock.
-    for _ in 0..500 {
-        if std::fs::read_to_string(dir.join("term.log")).is_ok_and(|t| !t.is_empty()) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let ran = std::fs::read_to_string(dir.join("term.log")).unwrap();
+    let ran = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the terminal never ran in 30 s")
+        .unwrap();
     assert!(ran.contains("pending") && ran.contains("confirm"), "the terminal runs the CLI's own command: {ran}");
     assert!(!g.get_confirm_here(), "the offer stays after it was taken");
     assert_eq!(g.get_said().as_str(), "Approve the change in the terminal that opened.");

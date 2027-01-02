@@ -30,7 +30,7 @@ use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_tunlion");
@@ -91,10 +91,18 @@ impl Owner {
     }
 }
 
-/// tunlion in a pty, its whole output kept.
+/// What the pty's reader thread has read, and whether the pty has closed.
+#[derive(Default)]
+struct Seen {
+    bytes: Vec<u8>,
+    closed: bool,
+}
+
+/// tunlion in a pty, its whole output kept. The reader thread signals `out`'s
+/// condvar on every read and when the pty closes, so a wait is on that event.
 struct Term {
     writer: Box<dyn Write + Send>,
-    out: Arc<Mutex<Vec<u8>>>,
+    out: Arc<(Mutex<Seen>, Condvar)>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     _master: Box<dyn portable_pty::MasterPty + Send>,
 }
@@ -116,7 +124,7 @@ impl Term {
         }
         let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
-        let out = Arc::new(Mutex::new(Vec::new()));
+        let out = Arc::new((Mutex::new(Seen::default()), Condvar::new()));
         let mut reader = pair.master.try_clone_reader().unwrap();
         let sink = Arc::clone(&out);
         std::thread::spawn(move || {
@@ -125,8 +133,11 @@ impl Term {
                 if n == 0 {
                     break;
                 }
-                sink.lock().unwrap().extend_from_slice(&buf[..n]);
+                sink.0.lock().unwrap().bytes.extend_from_slice(&buf[..n]);
+                sink.1.notify_all();
             }
+            sink.0.lock().unwrap().closed = true;
+            sink.1.notify_all();
         });
         let writer = pair.master.take_writer().unwrap();
         Term { writer, out, child, _master: pair.master }
@@ -136,30 +147,34 @@ impl Term {
         Term::spawn(o, CommandBuilder::new("/bin/sh"), &["-c", script], env)
     }
     fn text(&self) -> String {
-        strip(&String::from_utf8_lossy(&self.out.lock().unwrap()))
+        strip(&String::from_utf8_lossy(&self.out.0.lock().unwrap().bytes))
+    }
+    /// Wait, up to `secs`, until `ready` holds of what was read so far.
+    fn wait_seen(&self, secs: u64, ready: impl Fn(&Seen) -> bool) -> bool {
+        let until = Instant::now() + Duration::from_secs(secs);
+        let (lock, cv) = &*self.out;
+        let mut seen = lock.lock().unwrap();
+        while !ready(&seen) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            seen = cv.wait_timeout(seen, left).unwrap().0;
+        }
+        true
     }
     fn wait_for(&self, needle: &str, secs: u64) -> bool {
-        let until = Instant::now() + Duration::from_secs(secs);
-        while Instant::now() < until {
-            if self.text().contains(needle) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        false
+        self.wait_seen(secs, |s| strip(&String::from_utf8_lossy(&s.bytes)).contains(needle))
     }
     fn send(&mut self, s: &str) {
         self.writer.write_all(s.as_bytes()).unwrap();
         self.writer.flush().unwrap();
     }
+    /// The exit code, once the pty closed (so all its output was read), or
+    /// `None` when it did not close within `secs` (the process is killed).
     fn exit(&mut self, secs: u64) -> Option<u32> {
-        let until = Instant::now() + Duration::from_secs(secs);
-        while Instant::now() < until {
-            if let Ok(Some(st)) = self.child.try_wait() {
-                std::thread::sleep(Duration::from_millis(100));
-                return Some(st.exit_code());
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        if self.wait_seen(secs, |s| s.closed) {
+            return self.child.wait().ok().map(|st| st.exit_code());
         }
         let _ = self.child.kill();
         None
