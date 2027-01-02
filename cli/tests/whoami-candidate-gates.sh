@@ -71,8 +71,8 @@
 #                      asserted address for REAL and falls back, naming exactly
 #                      that address. The dial is real: TUNLION_DIRECT_ONLY_PUBLIC
 #                      strips the candidate set down to the adopted whoami address
-#                      (published by the injector as TEST-NET, which can never
-#                      answer), and the wire observable proves packets actually
+#                      (published by the injector as $LIE_IP, reserved, which can
+#                      never answer), and the wire observable proves packets actually
 #                      went there - this is NOT a simulated stand-in. The old
 #                      TUNLION_DIRECT_TEST_BLOCK substitute is retired from this
 #                      role (it skips the dial, so its "never answered" was false
@@ -81,7 +81,7 @@
 #                      server-asserted candidate PRESENT prints NO attribution.
 #                      The test-block arm runs with -v so the fallback itself is
 #                      evidenced ("DIRECT-FALLBACK" is a debug line), yet
-#                      "falling back to relay" must be absent: the race never
+#                      the attribution ("so the link uses the relay") must be absent: the race never
 #                      dialed anything (zero packets on the wire), so it has not
 #                      established that the server-asserted address failed. An
 #                      attribution that fires on presence alone blames a cause it
@@ -135,8 +135,16 @@ PYV="${TUNLION_TEST_VENV:-python3}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/wt-whoami.XXXXXX")"
 DA="$WORK/owner"
 
-# TEST-NET-3 (RFC 5737). Routable-looking, documentation-only, never ours.
-LIE_IP="203.0.113.7"
+# An address no host answers from and that is never ours, which the product
+# still counts as a public address (relay_cause::is_public): 240.0.0.0/4 is
+# reserved (RFC 1112), so nothing upstream routes it back, yet Linux sends to
+# it. A documentation range (TEST-NET-3, 203.0.113.0/24) is NOT usable here:
+# is_public excludes documentation ranges since 0c01680c3, so the relay
+# fallback never names one, and gate C would prove nothing.
+LIE_IP="240.0.0.7"
+# The relay-fallback attribution as render::relay_cause_line words it (both
+# forms: an address on the peer's interface, and one the server asserted).
+ATTR_RE="so the link uses the relay"
 
 . "$HERE/lib/fixture.sh"
 trap 'fixture_cleanup' EXIT
@@ -356,7 +364,7 @@ say "whoami gate C (the non-negotiable: the relay fallback names the cause)"
 NEG_N=$(cat "$WORK/truthful-alpha.log" "$WORK/truthful-bravo.log" \
             "$WORK/lying-alpha.log" "$WORK/lying-bravo.log" 2>/dev/null \
        | sed "s|$WORK||g" \
-       | grep -c "falling back to relay" || true)
+       | grep -c "$ATTR_RE" || true)
 echo "## fallback-attribution lines in the truthful+lying arms (want 0): $NEG_N"
 if [ "$NEG_N" = "0" ]; then
   ok "gateC-silence: no fallback attribution where the direct path worked"
@@ -367,8 +375,8 @@ ARM_EXTRA=""
 
 # C-attribution (POSITIVE, a REAL dial): TUNLION_DIRECT_ONLY_PUBLIC strips every
 # candidate but the server-asserted one, which the injector publishes as
-# TEST-NET (203.0.113.7) - routable-looking, never answerable. Both sides'
-# races therefore DIAL 203.0.113.7 for real (UDP leaves the box, tcpdump proves
+# $LIE_IP - counted public, never answerable. Both sides'
+# races therefore DIAL $LIE_IP for real (UDP leaves the box, tcpdump proves
 # it) and fail for real; the fallback names exactly the address that was dialed
 # and never answered. This is the moment-of-symptom causal statement chief-ux
 # asked for: one reach, a candidate that cannot work, and an assertion on the
@@ -378,7 +386,7 @@ run_arm "$LIE_IP" attrib
 PA=$(pkts_of attrib)
 ATTRIB=$(cat "$WORK/attrib-alpha.log" "$WORK/attrib-bravo.log" 2>/dev/null \
          | sed "s|$WORK||g" \
-         | grep -i "falling back to relay" | head -3)
+         | grep "$ATTR_RE" | head -3)
 echo "## attrib arm: packets-to-$LIE_IP=$PA (the dial was REAL)"
 echo "## the fallback attribution:"
 if [ -n "$ATTRIB" ]; then echo "$ATTRIB" | sed 's/^/    /'; else echo "    (none)"; fi
@@ -408,7 +416,7 @@ run_arm "$LIE_IP" testblocked
 PN=$(pkts_of testblocked)
 NEG_ATTRIB=$(cat "$WORK/testblocked-alpha.log" "$WORK/testblocked-bravo.log" 2>/dev/null \
             | sed "s|$WORK||g" \
-            | grep -c "falling back to relay" || true)
+            | grep -c "$ATTR_RE" || true)
 NEG_FB=$(cat "$WORK/testblocked-alpha.log" "$WORK/testblocked-bravo.log" 2>/dev/null \
          | sed "s|$WORK||g" \
          | grep -c "DIRECT-FALLBACK" || true)
@@ -423,28 +431,35 @@ ARM_FLAGS=""
 
 # C-mismatch (the tighter negative): a dial DID happen, but not to the claimed
 # server-asserted address. TUNLION_DIRECT_SERVER_PUBLIC_MISMATCH makes both
-# daemons advertise addrs=[203.0.113.7:port] (only_public) yet label
+# daemons advertise addrs=[$LIE_IP:port] (only_public) yet label
 # server_public="8.8.8.8:53" - the lying-label shape a bad peer can produce.
-# The races DIAL 203.0.113.7 for real (packets on the wire), fail for real, and
-# fall back; because the claimed address was never one of the dialed candidates,
-# the fallback must print ZERO attributions. Run with -v so the fallback itself
-# is evidenced. This arm FAILS on the round-2 code (which set the flag for any
-# dial) and passes only when the flag is bound to the named address.
+# The races DIAL $LIE_IP for real (packets on the wire), fail for real, and
+# fall back; because the claimed address was never one of the dialed
+# candidates, the fallback must never name it. Since 0c01680c3 the fallback
+# names the peer's public address as relay_cause::peer_public picks it: a
+# public candidate in the peer's own addrs first, else its server_public. Here
+# that is $LIE_IP, which WAS dialed and never answered, so naming it is a true
+# sentence; naming 8.8.8.8 is the lie this arm exists to catch. Every
+# attribution line must name $LIE_IP and none may name 8.8.8.8. Run with -v so
+# a fallback without an attribution is evidenced too ("DIRECT-FALLBACK").
 ARM_EXTRA="TUNLION_DIRECT_ONLY_PUBLIC=1 TUNLION_DIRECT_SERVER_PUBLIC_MISMATCH=1"
 ARM_FLAGS="-v"
 run_arm "$LIE_IP" mismatch
 PM=$(pkts_of mismatch)
-MIS_ATTRIB=$(cat "$WORK/mismatch-alpha.log" "$WORK/mismatch-bravo.log" 2>/dev/null \
-            | sed "s|$WORK||g" \
-            | grep -c "falling back to relay" || true)
+MIS_LINES=$(cat "$WORK/mismatch-alpha.log" "$WORK/mismatch-bravo.log" 2>/dev/null \
+            | sed "s|$WORK||g" | grep "$ATTR_RE")
+MIS_ATTRIB=$(grep -c . <<<"$MIS_LINES" || true)
+MIS_CLAIM=$(grep -c "8\.8\.8\.8" <<<"$MIS_LINES" || true)
+MIS_OTHER=$(grep -vc "$LIE_IP" <<<"$MIS_LINES" || true)
+[ -z "$MIS_LINES" ] && { MIS_ATTRIB=0; MIS_OTHER=0; }
 MIS_FB=$(cat "$WORK/mismatch-alpha.log" "$WORK/mismatch-bravo.log" 2>/dev/null \
          | sed "s|$WORK||g" \
          | grep -c "DIRECT-FALLBACK" || true)
-echo "## mismatch arm: fallback-evidence=${MIS_FB}x attribution=${MIS_ATTRIB}x packets-to-$LIE_IP=$PM (dial real, named addr NOT dialed)"
-if [ "$MIS_ATTRIB" = "0" ] && [ "$MIS_FB" -gt 0 ] && [ "$PM" -gt 0 ]; then
-  ok "gateC-mismatch: a real dial that never touched the claimed address prints NO attribution about it"
+echo "## mismatch arm: fallback-evidence=${MIS_FB}x attribution=${MIS_ATTRIB}x naming-the-claim=${MIS_CLAIM}x naming-other-than-$LIE_IP=${MIS_OTHER}x packets-to-$LIE_IP=$PM (dial real, claimed addr NOT dialed)"
+if [ "$MIS_CLAIM" = "0" ] && [ "$MIS_OTHER" = "0" ] && [ $((MIS_FB + MIS_ATTRIB)) -gt 0 ] && [ "$PM" -gt 0 ]; then
+  ok "gateC-mismatch: a real dial that never touched the claimed address never names it; any attribution names only the dialed $LIE_IP"
 else
-  bad "gateC-mismatch: attribution=$MIS_ATTRIB fallback=$MIS_FB packets=$PM - the attribution is bound to the CLAIM, not to the dialed address"
+  bad "gateC-mismatch: claim-named=$MIS_CLAIM other-named=$MIS_OTHER attribution=$MIS_ATTRIB fallback=$MIS_FB packets=$PM - the attribution is bound to the CLAIM, not to the dialed address"
 fi
 ARM_EXTRA=""
 ARM_FLAGS=""
