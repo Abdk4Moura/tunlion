@@ -21,6 +21,7 @@
 //! EOF goes out as one empty frame and then we stop reading stdin but keep
 //! draining both outputs until the close arrives.
 
+use filament_peerloop::link_manager::liveness::carries;
 use crate::identity_lifecycle::respond_to_identity_challenge;
 use crate::l2;
 use crate::platform::TreeSignal;
@@ -184,7 +185,7 @@ fn settle_retryable(err: &anyhow::Error) -> bool {
 }
 
 /// Exit codes `exec` produces itself, beside the remote command's own status
-/// (docs/ui/OUTPUT.md, Exit codes). 127 and 126 are what a shell returns for
+/// (docs/contributing/output-rules.md, Exit codes). 127 and 126 are what a shell returns for
 /// a command it cannot find or cannot execute; the remote daemon refuses
 /// those before spawning, so they are produced here from its refusal. They
 /// were 4, "denied", which sent people to check permissions for a typo.
@@ -303,10 +304,7 @@ pub(crate) async fn exec_cmd(server: &str, peer: &crate::device_names::DeviceAdd
         match crate::exec_warm::try_exec(peer, &opts, &mut interrupted).await {
             // A member has no cold path: what the daemon said is the answer.
             crate::exec_warm::WarmExec::NoPath(said)
-                if !crate::l2::dials_cold(
-                    crate::device_names::pairing_of(peer.address_form()).is_some(),
-                    crate::device_names::is_key_member_only(peer.address_form()),
-                ) =>
+                if !crate::l2::dials_cold_to(peer) =>
             {
                 let (kind, text) = crate::l2::key_member_error(peer, said.as_deref()).await;
                 return Err(crate::exit_codes::err(kind, text));
@@ -580,7 +578,7 @@ async fn exec_once(
                         // The STRICT question, asked here because only this caller wants it: for the exec select,
                         // a peer that can never send again means waiting is pointless, even though the
                         // connection is otherwise usable.
-                        if mux.transport().is_dead() {
+                        if !carries(&mux.transport()) {
                             return Err(crate::identity_flow::link_died_error(&peer, "during exec (the output stream ended and the connection is closed)", ends_at));
                         }
                         // TERMINAL AND NAMED, with no timeout involved: the session's stream ended
@@ -697,7 +695,7 @@ async fn exec_once(
                     // The STRICT question, asked here because only this caller wants it: for the exec select,
                     // a peer that can never send again means waiting is pointless, even though the
                     // connection is otherwise usable.
-                    if mux.transport().is_dead() {
+                    if !carries(&mux.transport()) {
                         return Err(crate::identity_flow::link_died_error(&peer, "during exec (the connection is closed)", ends_at));
                     }
                 }

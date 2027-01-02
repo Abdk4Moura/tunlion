@@ -353,6 +353,14 @@ impl RecvLoop<'_> {
             if sibling_link && !store_owned && !mesh_vouched {
                 let hello_cert = identity::DeviceCert::from_json(&v["cert"]);
                 match (&hello_cert, owner.as_ref()) {
+                    // A self-certified certificate names no owner: a device
+                    // that joined with a group join key carries one. It is
+                    // this mesh's member once its redemption arrives, never
+                    // "another owner's device" (agent demo 2027-01-01).
+                    (Some(c), _) if !crate::recv::fleet::names_an_owner(c) => hello_cbs
+                        .iter()
+                        .find_map(|cb| fleet::proved_key(&v, cb).ok())
+                        .map(|k| (k, crate::recv::fleet::HelloProof::SelfCertified)),
                     (Some(c), Some(mine)) if cross_owner => {
                         let now_s = identity::now_secs();
                         hello_cbs.iter().find_map(|cb| fleet::other_owner_hello(&v, cb, mine, now_s).ok()).map(|k| {
@@ -397,7 +405,7 @@ impl RecvLoop<'_> {
                     Ok(ok) => Some(crate::recv::fleet::verified_hello(
                         fleet_bind::is_own_hello(&ok.device_pub, own_overlay, own_cert_key),
                         sibling_link,
-                        || super::control_links::check_peer_cut(access_cache, &ok.device_pub),
+                        || super::control_links::check_peer_cut(access_cache, &ok.device_pub).refuses(),
                         || ports.identity.device_cert_revoked(&ok.device_pub),
                         || ports.identity.sibling_admissible(&ok.device_pub, host.now_secs()),
                     )),
@@ -408,6 +416,7 @@ impl RecvLoop<'_> {
                     // is never admitted as a peer.
                     Ok(ok) if decision == Some(VerifiedHello::OwnDeviceKey) => {
                         fleet_unlisted_hellos.remove(&pid);
+                        conn.note_fleet_hello(&pid, crate::conn::HelloAdmission::Refused);
                         log.debug(&format!(
                             "fleet-hello from {pid} refused: {}",
                             fleet_bind::OWN_DEVICE_KEY
@@ -456,6 +465,7 @@ impl RecvLoop<'_> {
                             hello_cb,
                             &hex::encode(ok.device_pub)[..16],
                         );
+                        conn.note_fleet_hello(&pid, crate::conn::HelloAdmission::NotMember);
                         fleet_unlisted_hellos.insert(
                             pid.clone(),
                             DeferredControl {
@@ -475,6 +485,7 @@ impl RecvLoop<'_> {
                     // either path (`say_key_refusals`).
                     Ok(ok) if matches!(decision, Some(VerifiedHello::CutInStore | VerifiedHello::Revoked)) => {
                         fleet_unlisted_hellos.remove(&pid);
+                        conn.note_fleet_hello(&pid, crate::conn::HelloAdmission::Refused);
                         let cut_in_store = decision == Some(VerifiedHello::CutInStore);
                         log.debug(&format!(
                             "fleet-hello from {pid} refused: device revoked (device {})",
@@ -499,6 +510,7 @@ impl RecvLoop<'_> {
                     }
                     Ok(ok) => {
                         fleet_unlisted_hellos.remove(&pid);
+                        conn.note_fleet_hello(&pid, crate::conn::HelloAdmission::Member);
                         // verified_name is resolved from the PROVEN
                         // certificate key, never
                         // from the name the peer sent. A peer that could
@@ -967,7 +979,7 @@ impl RecvLoop<'_> {
                         // objects that cut it, and the device never learnt it.
                         let cut_claimant = identity::DeviceCert::from_json(&v["cert"])
                             .map(|c| c.device_pub)
-                            .filter(|k| access_cache.is_peer_cut(k));
+                            .filter(|k| access_cache.peer_standing(k).refuses());
                         if let Some(k) = cut_claimant {
                             conn.cut_link(&pid, Some((&k, v["name"].as_str().unwrap_or(""))));
                         } else {
@@ -1188,7 +1200,7 @@ impl RecvLoop<'_> {
                                     seq: ann.seq,
                                     own_device_key: fleet_bind::is_own_device(&ann.pubkey, host.overlay_pubkey().ok()),
                                     key_refused: overlay_key_refused(&ports, host.as_ref(), &ann.pubkey),
-                                    cut_in_store: super::control_links::check_peer_cut(access_cache, &ann.pubkey),
+                                    cut_in_store: super::control_links::check_peer_cut(access_cache, &ann.pubkey).refuses(),
                                     route_carries_datagrams: true,
                                     admission: crate::access_gate::OverlayAdmission::Route,
                                     seq_fresh: l3.seq_is_fresh(&ann.pubkey, ann.seq).await,
@@ -1282,6 +1294,7 @@ impl RecvLoop<'_> {
                                 );
                                 priority_lane.write("l3-announce check", move || {
                                     let paired = crate::recv::fleet::secret_is_pairing(&host.pairings(), link_secret.as_deref());
+                                    let connected = crate::mesh::route::connected_prefixes();
                                     let outcome = announce_store_check(AnnounceCheck {
                                         store: &store,
                                         identity: &identity,
@@ -1293,6 +1306,7 @@ impl RecvLoop<'_> {
                                         idev,
                                         paired,
                                         advertised: &advertised,
+                                        connected: &connected,
                                     });
                                     StoreDone::L3AnnounceChecked(L3AnnounceChecked {
                                         pid: pid2,
@@ -1407,11 +1421,14 @@ pub(in crate::recv::dispatch) struct AnnounceCheck<'a> {
     /// that pairing, not by the access store.
     pub(in crate::recv::dispatch) paired: bool,
     pub(in crate::recv::dispatch) advertised: &'a [String],
+    /// The networks this device is directly connected to, read where the
+    /// check runs (`mesh::route::connected_prefixes`).
+    pub(in crate::recv::dispatch) connected: &'a [tunlion_access::Prefix],
 }
 
 #[cfg(feature = "mesh")]
 pub(in crate::recv::dispatch) fn announce_store_check(check: AnnounceCheck<'_>) -> L3AnnounceOutcome {
-    let AnnounceCheck { store, identity, host, access_cache, anchor, who, pubkey, idev, paired, advertised } = check;
+    let AnnounceCheck { store, identity, host, access_cache, anchor, who, pubkey, idev, paired, advertised, connected } = check;
     // ONE notion of "one of ours", of its kind: an owner's device may have an
     // overlay route; a member that joined with a group key is a member (no
     // refusal) and has none; a link that proves nothing else (no pair secret)
@@ -1473,32 +1490,17 @@ pub(in crate::recv::dispatch) fn announce_store_check(check: AnnounceCheck<'_>) 
             }
         }
     }
-    let accept = host
-        .settings_get_str_for("accept-routes", Some(who))
-        .map(|v| v == "on" || v == "true")
-        .unwrap_or(false);
     // Every prefix in ONE wait for the store. A busy store is no answer:
     // the routes installed stay as they are, and the next announce decides.
-    let grants = match crate::access_gate::routes_via(host.as_ref(), access_cache, idev, advertised) {
-        Ok(g) => g,
+    // No receiver setting takes part: the owner's grant is the proof a
+    // prefix claim lacks (`mesh::route`).
+    let ranks = match crate::access_gate::route_ranks_via(host.as_ref(), access_cache, idev, advertised) {
+        Ok(r) => r,
         Err(crate::access_gate::StoreBusy) => return L3AnnounceOutcome::Busy,
     };
-    let granted = |cidr: &str| advertised.iter().zip(&grants).any(|(c, g)| *g && c == cidr);
-    let RouteAcceptance {
-        accepted,
-        declined,
-    } = accept_advertised(
-        advertised,
-        RoutePolicy {
-            accept_routes: accept,
-            granted: &granted,
-        },
-    );
     L3AnnounceOutcome::Proceed {
-        accepted,
-        declined,
-        accept,
-        advertised_len: advertised.len(),
+        acceptance: accept_advertised(advertised, &ranks, connected),
+        advertised: advertised.to_vec(),
     }
 }
 

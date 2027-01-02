@@ -1,10 +1,11 @@
-//! End now, Extend and Undo on a person's page run the engine's object
-//! commands (`revoke NAME --json`, `grant FROM VERB --until WHEN --json`)
-//! through a fake `tunlion` that answers each way the CLI can: signed,
-//! queued for owner approval (exit 17), refused (exit 4). The window must
-//! show what happened and nothing else: a queued change is not done, a
-//! refusal is said in full, an Undo that did not bring the grant back says
-//! so, and a second press while one runs starts nothing.
+//! End now, Extend and Undo on a person's page are the CLI's actions, by the
+//! device's key (`grants end|extend|restore KEY --json`), run through a fake
+//! `tunlion` that answers each way the CLI can: done, queued for owner
+//! approval (exit 17), refused (exit 4). The window runs exactly that one
+//! command, shows the CLI's own words and nothing else: a queued change is
+//! not done, a refusal is said in full, Undo is offered only when the CLI
+//! said it can bring the grants back, and a second press while one runs
+//! starts nothing.
 //!
 //! One test in its own process: the testing platform is installed once.
 #![cfg(unix)]
@@ -20,19 +21,22 @@ use tunlion_popover as pop;
 const FAKE: &str = r#"#!/bin/sh
 d="$FAKE_DIR"
 echo "$*" >> "$d/argv.log"
-case "$1" in
-  grants) [ -f "$d/no-grants" ] && exit 2; cat "$d/grants.json" ;;
-  devices) cat "$d/devices.json" ;;
-  requests) cat "$d/requests.json" ;;
-  status) cat "$d/status.json" ;;
-  grant|revoke)
+case "$1 $2" in
+  "grants --json") [ -f "$d/no-grants" ] && exit 2; cat "$d/grants.json" ;;
+  "grants end"|"grants extend"|"grants restore")
     case "$(cat "$d/mode")" in
-      signed)
-        echo "{\"ok\":true,\"action\":\"$1\",\"summary\":\"s\",\"hash\":\"h\",\"signed_by\":\"this device\"}"
-        if [ "$1" = revoke ]; then echo '{"ok":true,"grants":[]}' > "$d/grants.json"; cp "$d/devices-after-revoke.json" "$d/devices.json"; else cp "$d/after-grant.json" "$d/grants.json"; cp "$d/devices-before.json" "$d/devices.json"; fi ;;
-      queued) echo '{"ok":true,"queued":true,"added":1,"pending":1,"needs_review":false}'; exit 17 ;;
+      done)
+        case "$2" in
+          end) cat "$d/end.json"; cp "$d/grants-after-end.json" "$d/grants.json"; cp "$d/devices-after-revoke.json" "$d/devices.json" ;;
+          extend) echo '{"ok":true,"action":"extend","device":"sam","until":1796401800,"message":"Extended sam\u0027s access to Fri 4 Dec 16:30 UTC."}' ;;
+          restore) echo '{"ok":true,"action":"restore","device":"sam","message":"sam\u0027s access here is back as it was (files)."}'; cp "$d/grants-before.json" "$d/grants.json"; cp "$d/devices-before.json" "$d/devices.json" ;;
+        esac ;;
+      queued) echo '{"ok":false,"queued":true,"error":{"code":"queued","exit":17,"message":"queued"}}'; exit 17 ;;
       denied) echo 'warning: the store is behind'; echo '{"ok":false,"error":{"code":"denied","exit":4,"message":"refused: that grant was signed by another device and needs owner proof (tunlion pending confirm)"}}'; exit 4 ;;
     esac ;;
+  devices*) cat "$d/devices.json" ;;
+  requests*) cat "$d/requests.json" ;;
+  status*) cat "$d/status.json" ;;
   *) exit 2 ;;
 esac
 "#;
@@ -53,9 +57,13 @@ fn until(what: &str, f: impl Fn() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
+/// The changes the window asked the CLI for (every line but the reads).
 fn argv(d: &Path) -> Vec<String> {
-    std::fs::read_to_string(d.join("argv.log")).unwrap_or_default().lines().filter(|l| l.starts_with("grant ") || l.starts_with("revoke ")).map(str::to_string).collect()
+    let change = |l: &&str| ["grants end ", "grants extend ", "grants restore ", "grant ", "revoke "].iter().any(|p| l.starts_with(p));
+    std::fs::read_to_string(d.join("argv.log")).unwrap_or_default().lines().filter(change).map(str::to_string).collect()
 }
+
+const SAM: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
 
 struct Fake {
     dir: PathBuf,
@@ -83,6 +91,18 @@ impl Fake {
         }
         std::fs::write(dir.join("devices-after-revoke.json"), after.to_string()).unwrap();
         std::fs::write(dir.join("devices-before.json"), v["devices"].to_string()).unwrap();
+        std::fs::write(dir.join("grants-before.json"), &grants).unwrap();
+        // The CLI's rows after End: sam's own grant here, revoked.
+        let mut after_end: serde_json::Value = serde_json::from_str(&grants).unwrap();
+        for g in after_end["grants"].as_array_mut().unwrap() {
+            if g["access"]["device"] == SAM {
+                g["state"] = "revoked".into();
+                g["counts"] = false.into();
+                g["of_device"] = SAM.into();
+                g["access"] = serde_json::Value::Null;
+            }
+        }
+        std::fs::write(dir.join("grants-after-end.json"), after_end.to_string()).unwrap();
         let exe = dir.join("tunlion");
         std::fs::write(&exe, FAKE).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -94,17 +114,18 @@ impl Fake {
         Fake { dir, grants, devices: v["devices"].to_string() }
     }
 
-    /// Reset the fake: `mode` for grant and revoke, the grants it lists, and
-    /// what a grant brings back.
-    fn arm(&self, mode: &str, after_grant_counts: bool) {
+    /// Reset the fake: `mode` for its answers, the grants it lists, and
+    /// whether its End says Undo can bring them back.
+    fn arm(&self, mode: &str, undo: bool) {
         std::fs::write(self.dir.join("mode"), mode).unwrap();
         std::fs::write(self.dir.join("grants.json"), &self.grants).unwrap();
         // The fake CLI's `devices --json` answer, not a device store: plain JSON.
         std::fs::write(self.dir.join("devices.json"), &self.devices).unwrap();
         let _ = std::fs::remove_file(self.dir.join("no-grants"));
-        let state = if after_grant_counts { ("counts", true) } else { ("revoked", false) };
-        let after = self.grants.replace("\"state\":\"counts\"", &format!("\"state\":\"{}\"", state.0)).replace("\"counts\":true", &format!("\"counts\":{}", state.1));
-        std::fs::write(self.dir.join("after-grant.json"), after).unwrap();
+        let end = serde_json::json!({"ok": true, "action": "end", "device": "sam", "key": SAM,
+            "ended": [{"grant": "5a1c000000000000000000000000000000000000000000000000000000000000", "verb": "files"}],
+            "undo": undo, "message": "Ended sam's access here (files)."});
+        std::fs::write(self.dir.join("end.json"), end.to_string()).unwrap();
         let _ = std::fs::remove_file(self.dir.join("argv.log"));
     }
 }
@@ -124,91 +145,46 @@ fn end_now_extend_and_undo_show_what_the_cli_did() {
     let fake = Fake::new();
     let sam_grant = "5a1c000000000000000000000000000000000000000000000000000000000000";
 
-    // Signed: End now revokes exactly sam's grant here, once, even pressed
-    // twice; the toast offers Undo; Undo re-grants with the end it had.
-    fake.arm("signed", true);
+    // Done: End now runs the CLI's End for sam, by key, once for a double
+    // press; the toast is the CLI's sentence and offers Undo, which it said
+    // it can do; Undo runs the CLI's restore with the grants it named.
+    fake.arm("done", true);
     let ui = sam_page();
     let end = btn(&ui, "End sam's access now");
     assert_eq!(end.accessible_enabled(), Some(true));
     end.invoke_accessible_default_action();
     end.invoke_accessible_default_action();
     until("the toast", || ui.get_toast_action() == "Undo");
-    assert_eq!(argv(&fake.dir), [format!("revoke {sam_grant} --json")], "one revoke, by name, for a double press");
-    assert_eq!(ui.get_toast().as_str(), "Ended sam's access to this Mac.");
-    // The read after the revoke shows it everywhere at once: the sidebar row
-    // and the page's line, never the old grant beside the toast.
+    assert_eq!(argv(&fake.dir), [format!("grants end {SAM} --json")], "one End, by key, for a double press");
+    assert_eq!(ui.get_toast().as_str(), "Ended sam's access here (files).", "the CLI's words");
+    // The read after it shows it everywhere at once: the sidebar row and the
+    // page's line, never the old grant beside the toast.
     let sam_row = ui.get_side().iter().map(|i| i.device).find(|d| d.name == "sam").expect("sam in the sidebar");
     assert_eq!((sam_row.line.as_str(), sam_row.chip.as_str()), ("nothing here", ""), "the sidebar still shows the grant");
     let line = ui.get_device_lines().row_data(0).unwrap();
     assert_eq!(line.caps.as_str(), "nothing", "the page still shows the grant");
-    assert!(line.extra.starts_with("ended "), "{:?}", line.extra);
+    assert_eq!(line.extra.as_str(), "ended", "the line says ended from the CLI's rows (a revoke names no time)");
     assert_eq!(ui.get_grant_line(), -1, "End now and Extend stayed for an ended grant");
     ui.invoke_toast_press();
     ui.invoke_toast_press();
-    until("Undo's answer", || ui.get_status_text().starts_with("Undone"));
-    assert_eq!(argv(&fake.dir)[1..], ["grant sam files --until 1796398200 --json".to_string()], "the same end, once");
+    until("Undo's answer", || ui.get_status_text().starts_with("sam's access here is back"));
+    assert_eq!(argv(&fake.dir)[1..], [format!("grants restore {SAM} {sam_grant} --json")], "the CLI's Undo, once");
 
-    // Undo that the CLI kept revoked (a re-grant with identical terms):
-    // said plainly, never a silent success.
-    fake.arm("signed", false);
+    // The CLI says Undo cannot bring them back: no Undo is offered.
+    fake.arm("done", false);
     let ui = sam_page();
-    btn(&ui, "End sam's access now").invoke_accessible_default_action();
-    until("the toast", || ui.get_toast_action() == "Undo");
-    ui.invoke_toast_press();
-    until("Undo's answer", || ui.get_status_text().starts_with("Undo didn't bring back"));
-
-    // A grant whose end the CLI does not say (no `until` in `grants
-    // --json`): End now still ends it, but no Undo is offered, so nothing
-    // can come back with no end. A refused Extend first brings that read in.
-    fake.arm("denied", true);
-    let mut g: serde_json::Value = serde_json::from_str(&fake.grants).unwrap();
-    for x in g["grants"].as_array_mut().unwrap() {
-        x.as_object_mut().unwrap().remove("until");
-    }
-    std::fs::write(fake.dir.join("grants.json"), g.to_string()).unwrap();
-    let ui = sam_page();
-    btn(&ui, "Extend 1 hour").invoke_accessible_default_action();
-    until("the read after the refusal", || ui.get_status().eq(&2));
-    std::fs::write(fake.dir.join("mode"), "signed").unwrap();
-    let _ = std::fs::remove_file(fake.dir.join("argv.log"));
     btn(&ui, "End sam's access now").invoke_accessible_default_action();
     until("the toast", || ui.get_toast().starts_with("Ended sam's access"));
-    assert_eq!(ui.get_toast_action().as_str(), "", "Undo offered for an end tunlion did not say");
-    ui.invoke_toast_press();
-    for _ in 0..50 {
-        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert_eq!(argv(&fake.dir), [format!("revoke {sam_grant} --json")], "nothing re-granted");
-
-    // A grant whose verb Undo cannot name (here a route): End now ends it
-    // with the rest, but no Undo is offered, as it would not come back.
-    fake.arm("denied", true);
-    let mut g: serde_json::Value = serde_json::from_str(&fake.grants).unwrap();
-    g["grants"].as_array_mut().unwrap().push(serde_json::json!({
-        "name": "6b2f000000000000000000000000000000000000000000000000000000000000",
-        "summary": "from sam may use the route lab-net on work-macbook-pro until revoked",
-        "until": null, "state": "counts", "counts": true, "signed_by_this_device": true, "signer": "device"
-    }));
-    std::fs::write(fake.dir.join("grants.json"), g.to_string()).unwrap();
-    let ui = sam_page();
-    btn(&ui, "Extend 1 hour").invoke_accessible_default_action();
-    until("the read after the refusal", || ui.get_status().eq(&2));
-    std::fs::write(fake.dir.join("mode"), "signed").unwrap();
-    let _ = std::fs::remove_file(fake.dir.join("argv.log"));
-    btn(&ui, "End sam's access now").invoke_accessible_default_action();
-    until("the toast", || ui.get_toast().starts_with("Ended sam's access"));
-    assert_eq!(ui.get_toast_action().as_str(), "", "Undo offered though the route grant would not come back");
-    assert_eq!(argv(&fake.dir).len(), 2, "both of sam's grants here ended: {:?}", argv(&fake.dir));
+    assert_eq!(ui.get_toast_action().as_str(), "", "Undo offered where the CLI said it cannot");
 
     // Queued: owner approval is needed; nothing happened, no Undo.
     fake.arm("queued", true);
     let ui = sam_page();
     btn(&ui, "End sam's access now").invoke_accessible_default_action();
     until("the queued line", || ui.get_status_text().starts_with("Waiting for your primary device to confirm"));
-    assert_eq!(ui.get_toast().as_str(), "", "a queued revoke offered Undo");
+    assert_eq!(ui.get_toast().as_str(), "", "a queued End offered Undo");
 
-    // Refused: the CLI's whole message, no toast.
+    // Refused: the CLI's whole message, no toast, nothing made up here.
     fake.arm("denied", true);
     let ui = sam_page();
     btn(&ui, "End sam's access now").invoke_accessible_default_action();
@@ -217,18 +193,12 @@ fn end_now_extend_and_undo_show_what_the_cli_did() {
     assert!(said.contains("needs owner proof (tunlion pending confirm)"), "cut off: {said}");
     assert_eq!(ui.get_toast().as_str(), "");
 
-    // Extend: a new grant an hour past the old end, then the old one
-    // revoked by name; queued stops before the revoke.
-    fake.arm("signed", true);
+    // Extend: the CLI's Extend, by key; the line is its sentence.
+    fake.arm("done", true);
     let ui = sam_page();
     btn(&ui, "Extend 1 hour").invoke_accessible_default_action();
     until("the extension", || ui.get_status_text().starts_with("Extended sam's access"));
-    assert_eq!(argv(&fake.dir), [format!("grant sam files --until {} --json", 1796398200 + 3600), format!("revoke {sam_grant} --json")]);
-    fake.arm("queued", true);
-    let ui = sam_page();
-    btn(&ui, "Extend 1 hour").invoke_accessible_default_action();
-    until("the queued line", || ui.get_status_text().starts_with("Waiting for your primary device to confirm"));
-    assert_eq!(argv(&fake.dir).len(), 1, "the old grant is kept while the new one waits");
+    assert_eq!(argv(&fake.dir), [format!("grants extend {SAM} --json")]);
 
     // A live render has the grants (#1002 is on main): End now and Extend
     // are ready there too, as the mockup draws them.

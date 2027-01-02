@@ -962,8 +962,8 @@ impl RecvDaemon for SimDaemon {
         self.inner.complete_warm_bootstrap(conn, pid, reply).await;
     }
 
-    fn reap_warm_bootstraps(&mut self) {
-        self.inner.reap_warm_bootstraps();
+    fn reap_warm_bootstraps(&mut self, tx: &tokio::sync::mpsc::UnboundedSender<filament_transport::net::Ev>) {
+        self.inner.reap_warm_bootstraps(tx);
     }
 
     fn revocation_reads(&self) -> Arc<dyn crate::recv::ports::RevocationReads> {

@@ -1,5 +1,6 @@
 //! Signaling-server events: presence, pairing, the roster, relayed signals.
 
+use crate::link_manager::liveness::carries;
 use super::*;
 
 impl RecvLoop<'_> {
@@ -123,6 +124,17 @@ impl RecvLoop<'_> {
                 }
             }
         }
+        // The devices the digest lists online have their links started here,
+        // except the owner's other devices, whose link their `known-peer`
+        // starts (fleet arm): presence waits on those until each has one.
+        let fleet = ports.identity.fleet_channel();
+        let awaits = channel_peers
+            .iter()
+            .filter(|p| !host.is_self_uid(&conn.my_uid, p["uid"].as_str()))
+            .filter(|p| fleet.is_some() && p["channel"].as_str() == fleet.as_deref())
+            .filter_map(|p| p["id"].as_str().map(str::to_string))
+            .collect();
+        conn.note_presence_heard(awaits);
         Ok(())
     }
 
@@ -628,7 +640,7 @@ impl RecvLoop<'_> {
                 .links
                 .get(&pid)
                 .and_then(|l| l.transport.as_ref())
-                .map(|t| t.is_dead())
+                .map(|t| !carries(t))
                 .unwrap_or(false);
             if fresh || link_dead {
                 log.say_folded(&format!("known device '{n}' appeared, connecting"));
@@ -717,11 +729,10 @@ impl RecvLoop<'_> {
             }
         } else if ports.identity.is_fleet_channel(v["channel"].as_str().unwrap_or("")) {
             let pid = v["id"].as_str().unwrap_or_default().to_string();
-            if !fleet_presence_allowed(true, conn.peer_is_cut_with(&pid, Some(&v))) {
+            let standing = conn.peer_standing_with(&pid, Some(&v));
+            if !fleet_presence_allowed(true, standing.refuses()) {
                 conn.file_roster_entry(&v);
-                log.debug(&format!(
-                    "fleet presence for {pid} ignored: frozen or removed in access store"
-                ));
+                log.debug(&format!("fleet presence for {pid} ignored: {standing}"));
             } else {
                 // Fleet auto-mesh: a device is present on our fleet meeting
                 // point. We hold NO pair secret for it, so this is the
@@ -897,26 +908,16 @@ impl RecvLoop<'_> {
         // rung-1: a relayed transport-offer carries the peer's direct
         // candidates, start the simultaneous-open + auth race.
         if data["type"].as_str() == Some("transport-offer") {
-            let cands: Vec<String> = data["addrs"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let srflx = data["srflx"].as_str().map(String::from);
-            // #237: peer's server-asserted candidate + protocol version
-            // (see the send-side handler; absent `proto` means older build).
-            let peer_server_public = data["server_public"].as_str().map(String::from);
-            let peer_proto = data["proto"].as_u64().unwrap_or(1).clamp(1, 255) as u8;
+            // #237: `peer_server_public` is the peer's server-asserted
+            // candidate (see the send-side handler).
+            let (cands, srflx, peer_server_public, _) = conn.wire_offer(&from, &data);
             // If we're on the code path and this peer hasn't authenticated yet,
             // buffer the transport-offer until PAKE completes. Otherwise
             // on_transport_offer would find no DirectPending (no secret) and
             // silently drop the offer, causing the QUIC race to fail.
             if recv_code_path && !*recv_pake_done {
                 recv_pending_direct
-                    .insert(from.clone(), (cands, srflx, peer_server_public, peer_proto));
+                    .insert(from.clone(), (cands, srflx, peer_server_public));
                 log.debug(&format!("buffering pre-auth transport-offer from {from}"));
                 return Ok(Step::NextPass);
             }
@@ -944,11 +945,10 @@ impl RecvLoop<'_> {
                 refuse_unrecognized_dial(&sio, &from, log.as_ref()).await;
                 return Ok(Step::NextPass);
             }
-            let peer_is_cut = conn.peer_is_cut(&from);
-            if peer_is_cut {
-                log.debug(&format!(
-                    "transport-offer from {from} ignored: frozen or removed in access store"
-                ));
+            let standing = conn.peer_standing_of(&from);
+            let peer_refused = standing.refuses();
+            if peer_refused {
+                log.debug(&format!("transport-offer from {from} ignored: {standing}"));
                 return Ok(Step::NextPass);
             }
             // Rig hook: hold a dialer's transport-offer for the stuck ladder
@@ -957,7 +957,7 @@ impl RecvLoop<'_> {
             if crate::test_hooks::hold_transport_offers() && !conn.direct_pending.contains_key(&from) {
                 conn.buffer_offer(
                     &from,
-                    (cands, srflx, peer_server_public, peer_proto, data["ch"].as_str().map(String::from)),
+                    (cands, srflx, peer_server_public, data["ch"].as_str().map(String::from)),
                 );
                 log.debug(&format!("buffering transport-offer from {from} (test hook)"));
                 return Ok(Step::NextPass);
@@ -973,7 +973,6 @@ impl RecvLoop<'_> {
                     cands,
                     srflx,
                     peer_server_public,
-                    peer_proto,
                 );
             } else {
                 // Also try to re-arm direct proactively: if we still
@@ -1027,7 +1026,7 @@ impl RecvLoop<'_> {
                         log.debug(&format!(
                             "answering re-dial transport-offer from {from} at once ('{name}')"
                         ));
-                        conn.start_direct(&from, &secret).await;
+                        conn.answer_direct(&from, &secret).await;
                         rearm_armed_nothing = !conn.direct_pending.contains_key(&from);
                     } else {
                         log.debug(&format!(
@@ -1077,7 +1076,7 @@ impl RecvLoop<'_> {
                             log.debug(&format!(
                                 "fleet: answering a one-shot dialer's transport-offer from {from}"
                             ));
-                            conn.start_direct_fleet(&from, &rv).await;
+                            conn.answer_direct_fleet(&from, &rv).await;
                         } else {
                             log.debug(&format!(
                                 "fleet: answer for {from} skipped, armed recently"
@@ -1132,7 +1131,7 @@ impl RecvLoop<'_> {
                             crate::recv::fleet::shaped_link(&conn, &from, &pairings),
                             fleet_pending.contains(&from),
                             same_device_fleet_link,
-                            peer_is_cut,
+                            peer_refused,
                             conn.my_id.as_str(),
                             from.as_str(),
                         );
@@ -1181,7 +1180,7 @@ impl RecvLoop<'_> {
                                         "answer"
                                     }
                                 ));
-                                conn.start_direct_fleet(&from, &rv).await;
+                                conn.answer_direct_fleet(&from, &rv).await;
                             } else {
                                 log.debug(&format!(
                                     "fleet: arm for {from} skipped, armed recently"
@@ -1202,7 +1201,6 @@ impl RecvLoop<'_> {
                         cands,
                         srflx,
                         peer_server_public,
-                        peer_proto,
                     );
                 } else {
                     conn.buffer_offer(
@@ -1211,7 +1209,6 @@ impl RecvLoop<'_> {
                             cands,
                             srflx,
                             peer_server_public,
-                            peer_proto,
                             data["ch"].as_str().map(String::from),
                         ),
                     );
@@ -1314,13 +1311,11 @@ impl RecvLoop<'_> {
             let mut is_abort = false;
             let mut abort_why = String::new();
             let mut peer_direct = false;
-            let mut peer_handoff = false;
             if let Some(cer) = st.recv_cers.get_mut(&from) {
                 match cer.on_signal(&data, fp_ref) {
                     PakeInbound::Consumed => {
                         secret_opt = cer.secret().cloned();
                         peer_direct = cer.peer_supports_direct();
-                        peer_handoff = cer.peer_supports_handoff();
                     }
                     PakeInbound::Abort(why) => {
                         // Tell the other side the code did not match, so it ends with
@@ -1378,7 +1373,6 @@ impl RecvLoop<'_> {
                         &from,
                         &sec,
                         crate::conn::PromoteRole::Follow,
-                        peer_handoff,
                     )
                     .await
                 } else {
@@ -1410,7 +1404,7 @@ impl RecvLoop<'_> {
                         crate::identity::resolve_peer_identity(l);
                     }
                     if let Some(dk) = conn.link(&from).and_then(|l| l.swept_key()) {
-                        if super::control_links::check_peer_cut(access_cache, &dk) {
+                        if super::control_links::check_peer_cut(access_cache, &dk).refuses() {
                             conn.cut_link(&from, None);
                             return Ok(Step::NextPass);
                         }
@@ -1436,10 +1430,10 @@ impl RecvLoop<'_> {
                 }
                 // Replay any buffered transport-offer that arrived before PAKE
                 // (now that start_direct created a DirectPending with the secret)
-                if let Some((cands, srflx, server_public, proto)) =
+                if let Some((cands, srflx, server_public)) =
                     recv_pending_direct.remove(&from)
                 {
-                    conn.on_transport_offer(&from, cands, srflx, server_public, proto);
+                    conn.on_transport_offer(&from, cands, srflx, server_public);
                 }
                 recv_pending_direct.clear();
                 // Replay any buffered file offers from this peer

@@ -301,7 +301,7 @@ impl Core {
     /// A name the owner signed for this device wins over the local one, so
     /// the device goes by the one name every other device calls it.
     pub fn device_name(&self) -> Option<String> {
-        crate::devices::signed_name_of_self(&self.dir).or_else(|| DeviceStore::open(&self.dir).device_name())
+        Core::this_device(&self.dir).chosen()
     }
 
     /// A name this device can be served under, from `hint` (the platform's
@@ -324,6 +324,30 @@ impl Core {
             Ok(key) => filament_peerloop::access_store::servable_name(&clean, &key),
             Err(_) => clean,
         }
+    }
+
+    /// The name this device goes by when nobody typed one: the name chosen
+    /// for it (signed or proposed), unless that is only its own key-derived
+    /// default (`device-557a`, left by an earlier nameless join), else
+    /// [`Self::suggest_device_name`] from `hint`, the platform's word for it
+    /// (on Android the owner-set device name, else the model).
+    pub fn default_device_name(&self, hint: String) -> String {
+        let this = Core::this_device(&self.dir);
+        let derived = this.unchosen("");
+        this.chosen()
+            .filter(|chosen| !chosen.trim().is_empty() && *chosen != derived)
+            .unwrap_or_else(|| self.suggest_device_name(hint))
+    }
+
+    /// THE name this device proposes when it introduces itself on a join (a
+    /// code, a join key, an invitation): the typed name, cleaned, else
+    /// [`Self::default_device_name`]. A blank never reaches the join, so a
+    /// join never files this device under a key suffix.
+    pub fn proposed_name(&self, typed: Option<String>, hint: String) -> String {
+        typed
+            .map(|t| sanitize_device_name(&t))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| self.default_device_name(hint))
     }
 
     /// Set the local device name under the config lock.
@@ -742,6 +766,34 @@ mod tests {
         core.set_device_name("phone".into()).unwrap();
         assert_eq!(core.device_name().as_deref(), Some("phone"));
         assert!(core.set_device_name("  ".into()).is_err());
+    }
+
+    /// One choice of the name a joining device proposes: typed (cleaned)
+    /// wins; else its chosen name, unless that is only its key-derived
+    /// default; else the suggestion from the platform's word. Never blank,
+    /// never `device-<hex>`.
+    #[test]
+    fn a_join_proposes_the_typed_name_else_the_chosen_else_the_suggestion() {
+        let root = tempfile::tempdir().unwrap();
+        let core = Core::open(root.path()).unwrap();
+        let hint = || "Ada's Pixel".to_string();
+        assert_eq!(core.proposed_name(Some(" kitchen ".into()), hint()), "kitchen");
+        let suggested = core.suggest_device_name(hint());
+        for blank in [None, Some(String::new()), Some("   ".into())] {
+            assert_eq!(core.proposed_name(blank.clone(), hint()), suggested, "{blank:?}");
+        }
+        assert_eq!(core.default_device_name(hint()), suggested);
+        assert!(!suggested.starts_with("device-"), "{suggested}");
+        // A name recorded by an earlier nameless join is not a choice.
+        let derived = Core::this_device(&core.dir).unchosen("");
+        assert!(derived.starts_with("device-"), "{derived}");
+        core.set_device_name(derived.clone()).unwrap();
+        assert_eq!(core.device_name().as_deref(), Some(derived.as_str()));
+        assert_eq!(core.proposed_name(None, hint()), suggested);
+        // A name the person chose is kept.
+        core.set_device_name("hall-phone".into()).unwrap();
+        assert_eq!(core.proposed_name(None, hint()), "hall-phone");
+        assert_eq!(core.proposed_name(Some("x".into()), hint()), "x");
     }
 
     #[test]

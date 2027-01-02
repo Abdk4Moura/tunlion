@@ -61,6 +61,8 @@ struct State {
     reapply: bool,
     /// Device names whose being served was already announced.
     served_said: BTreeSet<String>,
+    /// Who holds each v4 overlay address (`v4_owner`): what may answer `A`.
+    v4: super::v4_owner::Held,
 }
 
 /// The OS registration, as far as this daemon knows it.
@@ -160,9 +162,11 @@ const KNOWN_MAX: usize = 1024;
 
 /// The served entries: the live links' names, plus each remembered device
 /// that is a member now and that no live link clashes with. A live link
-/// always wins: a remembered entry is dropped when a live one holds its v6,
-/// its v4 (the v4 overlay is a /15, so two devices can share one) or its
-/// name (a stale same-name entry would make the live name ambiguous). A
+/// always wins: a remembered entry is dropped when a live one holds its v6
+/// or its name (a stale same-name entry would make the live name
+/// ambiguous). A shared v4 address drops nothing: it only loses its `A`
+/// record ([`a_records`]), so a key that derives another device's v4 address
+/// cannot take that device's name off the zone. A
 /// device that left the mesh, was removed or is cut is never served from
 /// memory. Pure.
 pub(crate) fn merge_known(
@@ -223,13 +227,23 @@ pub(crate) fn served_entries(
     merge_known(live, known, members)
 }
 
-/// Does a live entry hold this remembered entry's v6, v4 or name? Pure.
+/// Does a live entry hold this remembered entry's v6 or name? Pure.
 fn clashes_with_live(live: &[Entry], e: &Entry) -> bool {
-    live.iter().any(|l| {
-        l.v6 == e.v6
-            || (l.v4.is_some() && l.v4 == e.v4)
-            || dns::canonical(&l.name) == dns::canonical(&e.name)
-    })
+    live.iter().any(|l| l.v6 == e.v6 || dns::canonical(&l.name) == dns::canonical(&e.name))
+}
+
+/// Each entry keeps its v4 address only when its key holds it and no other
+/// key claims it ([`super::v4_owner::Held::answers_a`]): a name answers
+/// `AAAA` always and `A` only then. The one place a name's `A` is decided.
+/// Pure.
+pub(crate) fn a_records(entries: Vec<Entry>, held: &super::v4_owner::Held) -> Vec<Entry> {
+    entries
+        .into_iter()
+        .map(|mut e| {
+            e.v4 = e.v4.filter(|a| held.answers_a(*a, e.v6));
+            e
+        })
+        .collect()
 }
 
 /// The host's domains without our own `b.<apex>`, which a crashed daemon may
@@ -339,10 +353,11 @@ pub(crate) fn scutil_registration_matches(scutil: &str, want: &[String]) -> bool
 pub(crate) fn windows_registration_script(dev: &str) -> String {
     format!(
         "$ErrorActionPreference = 'SilentlyContinue'; \
-         Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{NRPT_COMMENT}' }} | \
+         Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{}' }} | \
          ForEach-Object {{ 'rule|' + $_.Namespace + '|' + (($_.NameServers | ForEach-Object {{ $_ -replace '%.*$', '' }}) -join ',') }}; \
          $s = (Get-DnsClient -InterfaceAlias '{dev}').ConnectionSpecificSuffix; \
-         if ($s) {{ 'suffix|' + $s }} else {{ 'suffix|' }}"
+         if ($s) {{ 'suffix|' + $s }} else {{ 'suffix|' }}",
+        nrpt_comment(dev)
     )
 }
 
@@ -459,6 +474,18 @@ impl NameService {
         self.rebuild_soon();
     }
 
+    /// Who holds each v4 overlay address now: rebuild when it changed.
+    pub(crate) fn set_v4(self: &Arc<Self>, held: super::v4_owner::Held) {
+        {
+            let Ok(mut st) = self.state.lock() else { return };
+            if st.v4 == held {
+                return;
+            }
+            st.v4 = held;
+        }
+        self.rebuild_soon();
+    }
+
     /// Remember a verified link's device and name, for offline restarts.
     pub(crate) fn remember(self: &Arc<Self>, device: [u8; 32], entry: Entry) {
         let Ok(mut st) = self.state.lock() else { return };
@@ -490,11 +517,11 @@ impl NameService {
     /// same signed labels the zone serves.
     pub(crate) fn with_known(&self, live: Vec<Entry>) -> Vec<Entry> {
         let live = signed_labels(live, &self.given_names());
-        let Ok(st) = self.state.lock() else { return live };
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let remembered: Vec<Entry> = st.merged.iter().filter(|e| !clashes_with_live(&live, e)).cloned().collect();
         let mut out = live;
         out.extend(remembered);
-        out
+        a_records(out, &st.v4)
     }
 
     fn rebuild_soon(self: &Arc<Self>) -> bool {
@@ -668,7 +695,10 @@ impl NameService {
         };
         let entries = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let merged = signed_labels(served_entries(own, &st.entries, &st.known, &members), &self.given_names());
+            let merged = a_records(
+                signed_labels(served_entries(own, &st.entries, &st.known, &members), &self.given_names()),
+                &st.v4,
+            );
             st.merged = merged.clone();
             merged
         };
@@ -920,7 +950,7 @@ fn save_known(path: &std::path::Path, known: &BTreeMap<[u8; 32], Entry>) {
 
 /// Write a state file only its owner can read or write, whatever the umask:
 /// the device names it holds are this mesh's business.
-fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
@@ -961,13 +991,9 @@ fn hosts_path() -> std::path::PathBuf {
 fn read_resolv_conf() -> (Vec<IpAddr>, Vec<String>) {
     #[cfg(windows)]
     {
-        let out = super::command("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &windows_resolver_script(crate::mesh::IFNAME)])
-            .output();
-        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        let (servers, search) = dns::resolv_conf(&text);
+        let (servers, search) = windows_resolv(crate::mesh::IFNAME);
         if !servers.is_empty() || !search.is_empty() {
-            return (servers.into_iter().filter(not_overlay).collect(), search);
+            return (servers, search);
         }
     }
     #[cfg(target_os = "linux")]
@@ -983,6 +1009,25 @@ fn read_resolv_conf() -> (Vec<IpAddr>, Vec<String>) {
         }
     }
     (Vec::new(), Vec::new())
+}
+
+/// Windows: every adapter's DNS servers and search suffixes but `dev`'s, and
+/// the NRPT namespaces that are not ours.
+#[cfg(windows)]
+fn windows_resolv(dev: &str) -> (Vec<IpAddr>, Vec<String>) {
+    let out = super::tun::windows::powershell()
+        .args(["-NoProfile", "-NonInteractive", "-Command", &windows_resolver_script(dev)])
+        .output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let (servers, search) = dns::resolv_conf(&text);
+    (servers.into_iter().filter(not_overlay).collect(), search)
+}
+
+/// The domains this Windows host resolves by itself, not counting adapter
+/// `dev` (the overlay service's own): what a `dns set` must not claim.
+#[cfg(windows)]
+pub(crate) fn host_search_domains_beside(dev: &str) -> Vec<String> {
+    windows_resolv(dev).1
 }
 
 /// Never our own responder, nor anything in the overlay.
@@ -1001,8 +1046,9 @@ pub fn windows_resolver_script(dev: &str) -> String {
          ForEach-Object {{ $_.ServerAddresses }} | ForEach-Object {{ 'nameserver ' + ($_ -replace '%.*$', '') }}; \
          $d = @((Get-DnsClientGlobalSetting).SuffixSearchList) + \
          @(Get-DnsClient | Where-Object {{ $_.InterfaceAlias -ne '{dev}' -and $_.ConnectionSpecificSuffix }} | ForEach-Object {{ $_.ConnectionSpecificSuffix }}) + \
-         @(Get-DnsClientNrptRule | Where-Object {{ $_.Comment -ne '{NRPT_COMMENT}' }} | ForEach-Object {{ $_.Namespace }} | ForEach-Object {{ $_.TrimStart('.') }}); \
-         if ($d.Count -gt 0) {{ 'search ' + ($d -join ' ') }}"
+         @(Get-DnsClientNrptRule | Where-Object {{ $_.Comment -ne '{}' }} | ForEach-Object {{ $_.Namespace }} | ForEach-Object {{ $_.TrimStart('.') }}); \
+         if ($d.Count -gt 0) {{ 'search ' + ($d -join ' ') }}",
+        nrpt_comment(dev)
     )
 }
 
@@ -1052,7 +1098,7 @@ async fn registration_readback(dev: &str, want: &[String]) -> anyhow::Result<boo
     {
         let dev = dev.to_string();
         let out = tokio::task::spawn_blocking(move || {
-            super::command("powershell")
+            super::tun::windows::powershell()
                 .args(["-NoProfile", "-NonInteractive", "-Command", &windows_registration_script(&dev)])
                 .output()
         })
@@ -1307,8 +1353,8 @@ async fn register(_dev: &str, domains: &[String]) -> Result<Applied, String> {
         Err(e) if d.len() == 2 => match super::tun::set_mesh_dns_async(&d[..1]).await {
             Ok(()) => {
                 let permanent = e
-                    .downcast_ref::<super::tun::utun_helper::Refused>()
-                    .is_some_and(super::tun::utun_helper::Refused::unknown_request);
+                    .downcast_ref::<super::tun::helper::Refused>()
+                    .is_some_and(super::tun::helper::Refused::unknown_request);
                 Ok(Applied { domains: domains[..1].to_vec(), refused: Some((domains[1].clone(), format!("{e:#}"), permanent)) })
             }
             Err(_) => Err(format!("{e:#}")),
@@ -1339,7 +1385,13 @@ async fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
 
 #[cfg(windows)]
 fn register_blocking(dev: &str, domains: &[String]) -> Result<Applied, String> {
-    let out = super::command("powershell")
+    // The overlay service's adapter: the service sets (and, when the
+    // session ends, removes) the rules.
+    if super::tun::overlay_svc::attached() {
+        let line = if domains.is_empty() { "dns clear".to_string() } else { format!("dns set {}", domains.join(" ")) };
+        return super::tun::overlay_svc::request(&line).map(|()| Applied::all(domains)).map_err(|e| format!("{e:#}"));
+    }
+    let out = super::tun::windows::powershell()
         .args(["-NoProfile", "-NonInteractive", "-Command", &nrpt_script(dev, domains)])
         .output()
         .map_err(|e| format!("powershell: {e}"))?;
@@ -1349,7 +1401,8 @@ fn register_blocking(dev: &str, domains: &[String]) -> Result<Applied, String> {
     let err = String::from_utf8_lossy(&out.stderr);
     let first = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("failed");
     Err(format!(
-        "the DNS client settings need administrator rights (the system service, `tunlion up --install --system`): {first}; names work through `tunlion shell` and the proxy meanwhile"
+        "the DNS client settings need administrator rights ({}): {first}; names work through `tunlion shell` and the proxy meanwhile",
+        crate::mesh::kernel_overlay_how(crate::mesh::OverlayPlatform::Windows)
     ))
 }
 
@@ -1359,6 +1412,11 @@ fn register_blocking(dev: &str, domains: &[String]) -> Result<Applied, String> {
 /// `tunlion uninstall`. A Linux link's settings go with the link, and the
 /// macOS helper removes its own keys when its session or it ends.
 pub fn withdraw_os_names() -> Result<(), String> {
+    // The overlay service removes its rules when the session ends.
+    #[cfg(windows)]
+    if super::tun::overlay_svc::attached() {
+        return Ok(());
+    }
     #[cfg(windows)]
     return register_blocking(crate::mesh::IFNAME, &[]).map(|_| ());
     #[cfg(target_os = "macos")]
@@ -1369,15 +1427,35 @@ pub fn withdraw_os_names() -> Result<(), String> {
     Ok(())
 }
 
-/// The NRPT rule's comment: ours are found by it and nothing else is touched.
+/// The prefix of every NRPT rule comment tunlion writes.
 pub const NRPT_COMMENT: &str = "tunlion";
+
+/// The comment on the NRPT rules registered for adapter `dev`:
+/// `tunlion:<dev>`. Each registrant (an elevated daemon, the overlay
+/// service) finds, reads back and removes only its own rules, never another
+/// adapter's. Pure.
+pub fn nrpt_comment(dev: &str) -> String {
+    format!("{NRPT_COMMENT}:{dev}")
+}
+
+/// Did tunlion write an NRPT rule with this comment (for any adapter, or
+/// the bare prefix of builds before per-adapter comments)? Pure.
+pub fn nrpt_comment_is_ours(comment: &str) -> bool {
+    comment == NRPT_COMMENT || comment.strip_prefix(NRPT_COMMENT).is_some_and(|r| r.starts_with(':') && r.len() > 1)
+}
 
 /// The PowerShell that applies `domains` (or withdraws ours, empty): one
 /// NRPT rule per domain, and `b.<first>` as the adapter's suffix. Every value
 /// in it is a validated label or a constant. Pure.
 pub fn nrpt_script(dev: &str, domains: &[String]) -> String {
+    // The adapter name is part of the script (its rules' comment, its
+    // suffix): only a name that is a DNS label reaches it.
+    if !dns::label_ok(dev) {
+        return format!("throw 'not an adapter name tunlion registers names for: {}'", dev.escape_default().to_string().replace('\'', ""));
+    }
+    let comment = nrpt_comment(dev);
     let remove = format!(
-        "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{NRPT_COMMENT}' }} | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force }}"
+        "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{comment}' }} | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force }}"
     );
     let suffix = |s: &str| {
         format!("Set-DnsClient -InterfaceAlias '{dev}' -ConnectionSpecificSuffix '{s}' -RegisterThisConnectionsAddress $false")
@@ -1389,7 +1467,7 @@ pub fn nrpt_script(dev: &str, domains: &[String]) -> String {
             domains
                 .iter()
                 .map(|m| format!(
-                    "Add-DnsClientNrptRule -Namespace '.{m}' -NameServers '{}' -Comment '{NRPT_COMMENT}' | Out-Null; ",
+                    "Add-DnsClientNrptRule -Namespace '.{m}' -NameServers '{}' -Comment '{comment}' | Out-Null; ",
                     dns::RESPONDER_V6
                 ))
                 .collect::<String>(),
@@ -1588,14 +1666,42 @@ mod tests {
         // one keeps the name; the stale one never makes it ambiguous.
         let took = vec![entry("dvps", 9)];
         assert_eq!(merge_known(&took, &known, &members), took);
-        // A live device on the remembered device's v4 (the /15 collides).
+        // A live device on the remembered device's v4 (the /15 collides):
+        // both stay named. Which of them answers `A` is `a_records`'s.
         let mut v4 = entry("other", 8);
         v4.v4 = Some(std::net::Ipv4Addr::new(198, 18, 0, 1));
         let mut k4 = BTreeMap::new();
         let mut kept = entry("dvps", 1);
         kept.v4 = Some(std::net::Ipv4Addr::new(198, 18, 0, 1));
-        k4.insert([1u8; 32], kept);
-        assert_eq!(merge_known(&[v4.clone()], &k4, &members), vec![v4]);
+        k4.insert([1u8; 32], kept.clone());
+        assert_eq!(merge_known(&[v4.clone()], &k4, &members), vec![v4, kept]);
+    }
+
+    /// A key that derives another device's v4 address takes neither its
+    /// name nor its `A` record: the names answer `AAAA` for both, and `A`
+    /// only for an address one key claims and holds.
+    #[test]
+    fn a_shared_v4_address_answers_aaaa_only_and_drops_no_name() {
+        use super::super::v4_owner::{decide, Claim, Rank};
+        let (one, two, lone) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let shared = std::net::Ipv4Addr::new(198, 18, 0, 1);
+        let alone = std::net::Ipv4Addr::new(198, 18, 0, 2);
+        let e = |name: &str, k: &[u8; 32], a| Entry { name: name.into(), v6: filament_overlay::addr_from_pubkey(k), v4: Some(a) };
+        let held = decide(&[
+            (shared, Claim { key: one, rank: Rank::Outside, first: Some(0) }),
+            (shared, Claim { key: two, rank: Rank::Outside, first: Some(1) }),
+            (alone, Claim { key: lone, rank: Rank::Outside, first: Some(2) }),
+        ]);
+        let out = a_records(vec![e("mac", &one, shared), e("laptop", &two, shared), e("pi", &lone, alone)], &held);
+        assert_eq!(out.iter().map(|e| (e.name.as_str(), e.v4)).collect::<Vec<_>>(), vec![("mac", None), ("laptop", None), ("pi", Some(alone))]);
+        // An address a key never claimed here answers no A either.
+        assert_eq!(a_records(vec![e("pi", &lone, shared)], &held)[0].v4, None);
+        // The remembered device is still served beside the live one.
+        let mut known = BTreeMap::new();
+        known.insert(one, e("mac", &one, shared));
+        let members: BTreeSet<[u8; 32]> = [one].into_iter().collect();
+        let served = merge_known(&[e("laptop", &two, shared)], &known, &members);
+        assert!(served.iter().any(|x| x.name == "mac"), "the remembered name stays: {served:?}");
     }
 
     /// The Rust functions agree with proofs/names_model.py on every case it
@@ -1834,10 +1940,18 @@ mod tests {
     #[test]
     fn the_nrpt_script_names_only_ours() {
         let s = nrpt_script("tunlion0", &["aerukz4jvp".into(), "lion".into()]);
-        assert!(s.contains("-Namespace '.aerukz4jvp' -NameServers 'fdf1:1af7:c30d::53' -Comment 'tunlion'"), "{s}");
-        assert!(s.contains("-Namespace '.lion' -NameServers 'fdf1:1af7:c30d::53' -Comment 'tunlion'"), "{s}");
+        assert!(s.contains("-Namespace '.aerukz4jvp' -NameServers 'fdf1:1af7:c30d::53' -Comment 'tunlion:tunlion0'"), "{s}");
+        assert!(s.contains("-Namespace '.lion' -NameServers 'fdf1:1af7:c30d::53' -Comment 'tunlion:tunlion0'"), "{s}");
         assert!(s.contains("-InterfaceAlias 'tunlion0' -ConnectionSpecificSuffix 'b.aerukz4jvp'"), "{s}");
-        assert!(s.contains("$_.Comment -eq 'tunlion'"), "{s}");
+        // It removes this adapter's rules only, never another registrant's
+        // (the overlay service's adapter, an elevated daemon's).
+        assert!(s.contains("$_.Comment -eq 'tunlion:tunlion0'"), "{s}");
+        assert!(!s.contains("-eq 'tunlion' "), "{s}");
+        let svc = nrpt_script("tlsvc0", &[]);
+        assert!(svc.contains("$_.Comment -eq 'tunlion:tlsvc0'") && !svc.contains("tunlion:tunlion0"), "{svc}");
+        assert!(nrpt_script("x'; Remove-Item C:\\ -Recurse; '", &[]).starts_with("throw"), "a hostile adapter name never reaches a command");
+        assert!(nrpt_comment_is_ours("tunlion") && nrpt_comment_is_ours("tunlion:tlsvc0"));
+        assert!(!nrpt_comment_is_ours("tunlion:") && !nrpt_comment_is_ours("tunlionx") && !nrpt_comment_is_ours("corp"));
         let off = nrpt_script("tunlion0", &[]);
         assert!(off.contains("Remove-DnsClientNrptRule") && !off.contains("Add-DnsClientNrptRule"), "{off}");
         assert!(off.contains("-ConnectionSpecificSuffix ''"), "{off}");
@@ -1941,7 +2055,7 @@ mod durability_tests {
         assert!(windows_registration_matches("suffix|\r\n", &[]));
         assert!(!windows_registration_matches(rb, &[]));
         let script = windows_registration_script("tunlion0");
-        assert!(script.contains("Comment -eq 'tunlion'"), "{script}");
+        assert!(script.contains("Comment -eq 'tunlion:tunlion0'"), "{script}");
         assert!(script.contains("InterfaceAlias 'tunlion0'") && script.contains("ConnectionSpecificSuffix"), "{script}");
     }
 

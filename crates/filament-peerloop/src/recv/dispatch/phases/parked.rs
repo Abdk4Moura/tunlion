@@ -308,6 +308,27 @@ impl RecvLoop<'_> {
                                 .await;
                         }
                     }
+                    // Parked only where mount is served.
+                    #[cfg(not(feature = "mount-server"))]
+                    ParkKind::Mount => {}
+                    #[cfg(feature = "mount-server")]
+                    ParkKind::Mount => {
+                        let share_root = ports.daemon.fleet_share_root();
+                        if let Some(task) = crate::recv::servers::open_mount(
+                            &ports,
+                            host.as_ref(),
+                            &mut *conn,
+                            &p.pid,
+                            &p.v,
+                            &mut *l2_muxes,
+                            &share_root,
+                            &mut *parked_opens,
+                        )
+                        .await
+                        {
+                            cleanup.tasks.push(task);
+                        }
+                    }
                     ParkKind::Forward => {
                         if let Some(task) = crate::recv::servers::open_forward(
                             &ports,

@@ -84,9 +84,11 @@ REDIS_URL = os.environ.get("FIL_REDIS_URL")
 # Allow the Vite dev server origin to open the websocket during development.
 CORS_ALLOWED_ORIGINS = os.environ.get("FIL_CORS_ORIGINS", "*")
 
-# ICE servers handed to the browser's RTCPeerConnection. STUN is enough for most
-# networks; TURN (below) is the fallback for the ~10-15% that need a relay.
-DEFAULT_ICE = [{"urls": "stun:stun.l.google.com:19302"}]
+# ICE servers handed out in /api/config: relays (TURN, below) only. No STUN:
+# which STUN server sees a device's public IP is its owner's choice (the CLI's
+# `stun` setting, Google by default, asked at setup), and the browser app adds
+# its own (frontend/src/net/app/recovery.js withBrowserStun).
+DEFAULT_ICE = []
 
 # Self-hosted coturn. We hand out *ephemeral* credentials (coturn's REST-API /
 # use-auth-secret scheme): a time-limited username + an HMAC of it, so the
@@ -166,8 +168,9 @@ def _cf_turn_fetch():
 def _cf_turn_entries(ice_servers):
     """Keep Cloudflare's TURN entries, minus its STUN and port-53 urls.
 
-    Our own STUN is already in DEFAULT_ICE, and browsers refuse or stall on
-    port 53, which Cloudflare lists for networks that only allow DNS out.
+    The server hands out no STUN (each client chooses its own), and browsers
+    refuse or stall on port 53, which Cloudflare lists for networks that only
+    allow DNS out.
     """
     out = []
     for s in ice_servers:
@@ -188,7 +191,7 @@ def _ice_servers():
             return json.loads(raw)
         except json.JSONDecodeError:
             pass
-    # Default STUN + (when configured) ephemeral self-hosted TURN.
+    # Relays only: (when configured) ephemeral self-hosted TURN + Cloudflare.
     return DEFAULT_ICE + _turn_servers() + _cf_turn_servers()
 
 
@@ -217,6 +220,6 @@ def public_config() -> dict:
         # stream-id header and SCTP's default max message size is 65535 —
         # 64 KiB + 4 overflows it. Chrome tolerates the overage between
         # browsers, but strict stacks (webrtc-rs, i.e. the CLI) reject it.
-        # See docs/cli-resilience.md C1.
+        # See docs/design/resilience-cli.md C1.
         "chunkSize": int(os.environ.get("FIL_CHUNK_SIZE", 60 * 1024)),
     }

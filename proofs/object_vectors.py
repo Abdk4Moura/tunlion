@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reference codec and golden vectors for the access objects (design section 14).
 
-docs/design-access.md section 18: "one object format in one append-only store,
+docs/design/access.md section 18: "one object format in one append-only store,
 with one verify path". The Rust crate `crates/tunlion-objects` is the
 implementation; this file is an independent second encoder whose only job is
 to produce bytes the Rust side must reproduce exactly, and refusals it must
@@ -740,7 +740,7 @@ def build():
                                    "name": obj_hash(kind, body, env["signer"]).hex()})
     return {
         "generator": "proofs/object_vectors.py",
-        "spec": "crates/tunlion-objects/src/lib.rs (format), docs/design-access.md sections 6, 14, 18",
+        "spec": "crates/tunlion-objects/src/lib.rs (format), docs/design/access.md sections 6, 14, 18",
         "signature_backend": "ed25519",
         "now": NOW,
         "seeds": "each Ed25519 key is the 32-byte seed of one repeated byte: phrase 1, passkey stand-in 2, "

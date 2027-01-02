@@ -17,6 +17,10 @@
 //!
 //! Only readers come through here. A writer opens the store itself, under
 //! the access lock, as it always did.
+//!
+//! In the daemon nothing is held here: its loop's facts are the store, and
+//! they lag the files by the moment between a write and the facts taking it,
+//! so a stamp of the files says nothing of them.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -85,6 +89,14 @@ pub(crate) fn reads_in_thread() -> u64 {
 pub(crate) fn current() -> Option<Arc<PersistentAccessStore>> {
     BOOK_READS.with(|n| n.set(n.get() + 1));
     let dir = crate::settings::config_dir();
+    // In the daemon the store is its loop's facts, which take a write only
+    // after it is on the files (the writer's `note_store_written`, or the next
+    // refresh). Held here under the files' stamp, a read in that moment kept
+    // the store from before the write for as long as the files then stood.
+    // The facts are the daemon's one store and cost no open: asked each time.
+    if let Some(held) = filament_peerloop::access_store::daemon_store(&dir) {
+        return Some(held);
+    }
     let stamp = Stamp::of(&dir, &STORE_FILES);
     {
         let book = BOOK.lock().unwrap_or_else(|p| p.into_inner());

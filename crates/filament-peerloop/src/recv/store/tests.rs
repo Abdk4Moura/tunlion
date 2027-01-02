@@ -1317,6 +1317,33 @@ mod sibling_mesh_standing {
         }
     }
 
+    /// A removed device's record does not come back: neither a write that
+    /// adds one to devices.json (a pairing, an index entry) nor the record a
+    /// proof it makes would leave (checked before the write). Another
+    /// device's record is written as ever.
+    #[test]
+    fn a_removed_devices_record_is_never_written_again() {
+        let j = joined("removed-rewrite");
+        remove_sibling(&j);
+        assert!(names(&j.store).is_empty(), "the Remove forgot the record");
+        let sib_cert = DeviceCert::certify_with(&j.owner, j.sib, now_secs(), 3600).unwrap();
+        j.store
+            .with_devices_mut(|arr| {
+                arr.push(json!({"label": "sib", "deviceCert": sib_cert.to_json(), "caps": []}));
+                arr.push(json!({"label": "sib-paired", "secret": "s", "deviceKey": hex::encode(j.sib)}));
+                arr.push(json!({"label": "other", "secret": "o", "deviceKey": hex::encode([3u8; 32])}));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(names(&j.store), vec!["other"], "a removed device's record was written again");
+        assert!(j.store.store_provisional_identity("peer-sid", &sib_cert).is_err(), "a removed device's proof leaves a record");
+        assert!(j.store.load_provisional_identity("peer-sid").is_none());
+        let other = DeviceCert::certify_with(&j.owner, [3u8; 32], now_secs(), 3600).unwrap();
+        j.store.store_provisional_identity("peer-other", &other).unwrap();
+        assert!(j.store.load_provisional_identity("peer-other").is_some());
+        let _ = std::fs::remove_dir_all(&j.root);
+    }
+
     fn remove_sibling(j: &Joined) {
         let mut ps = crate::access_store::PersistentAccessStore::open(&j.root).unwrap();
         ps.insert_signed(&sign(&j.phrase, Object::Remove { device: j.sib })).unwrap();
@@ -1424,11 +1451,14 @@ mod sibling_mesh_standing {
         let _ = std::fs::remove_dir_all(&j.root);
     }
 
+    /// Removal forgets: the Remove itself dropped the sibling's record, so
+    /// the sweep finds nothing left, and the store keeps the key out.
     #[test]
     fn a_removed_sibling_stays_revoked_after_its_record_is_swept() {
         let j = joined("removed-swept");
         remove_sibling(&j);
-        assert_eq!(j.store.devices_sweep_lapsed(now_secs()), 1);
+        assert!(!j.store.devices_records().iter().any(|r| crate::recv::store::record_label(r) == Some("sib")), "the Remove forgot the record");
+        assert_eq!(j.store.devices_sweep_lapsed(now_secs()), 0, "nothing left to sweep");
         assert!(names(&j.store).is_empty(), "a removed sibling must not stay listed");
         assert!(j.store.device_cert_revoked(&j.sib, now_secs()), "the store, not the record, keeps it out");
         assert!(!j.store.sibling_admissible(&j.sib, now_secs()));
@@ -1979,8 +2009,8 @@ mod pairing_by_key {
         let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
         let cert = |k: u8| DeviceCert::certify_with(&owner, [k; 32], 1_000, 10_000).unwrap();
         let (s1, s2) = ("ab".repeat(32), "cd".repeat(32));
-        store.devices_store_new("page", &s1, None).unwrap();
-        store.devices_store_new("other", &s2, None).unwrap();
+        store.devices_store_new("page", &s1).unwrap();
+        store.devices_store_new("other", &s2).unwrap();
         assert!(store.pairings().is_empty(), "no key proven yet");
         assert_eq!(store.pending_records().len(), 2);
         store.devices_set_remembered_cert("page", &s1, &cert(0x11)).unwrap();
@@ -2005,7 +2035,7 @@ mod pairing_by_key {
         let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
         let cert = |k: u8| DeviceCert::certify_with(&owner, [k; 32], 1_000, 10_000).unwrap();
         let secret = "ab".repeat(32);
-        store.devices_store_new("page", &secret, None).unwrap();
+        store.devices_store_new("page", &secret).unwrap();
         store.devices_set_remembered_cert("page", &secret, &cert(0x11)).unwrap();
         assert!(store.devices_set_remembered_cert("page", &secret, &cert(0x22)).is_err(), "another key knows the secret");
         assert_eq!(store.pairing_for_key(&[0x11; 32]).map(|p| p.label), Some("page".to_string()));

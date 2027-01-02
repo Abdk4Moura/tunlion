@@ -15,7 +15,7 @@
 // Return never presses the accept button (Button's rule); Space presses the
 // focused button. The rows' strings come from common::request_ux.
 import { Theme, Space, Radius, TypeSize, Control } from "tokens.slint";
-import { Button, ButtonKind, Choice, Icon, Icons, Mark, SelectList, StatusDot, Words } from "components.slint";
+import { Button, ButtonKind, Choice, FocusVisible, Icon, Icons, Mark, SelectList, StatusDot, Words } from "components.slint";
 
 export struct AskRow {
     id: int,
@@ -134,11 +134,15 @@ component SplitAccept inherits HorizontalLayout {
             enabled: root.enabled;
             mouse-cursor: pointer;
             clicked => {
+                FocusVisible.pointer();
                 cfs.focus();
                 root.choosing = !root.choosing;
             }
         }
         cfs := FocusScope {
+            focus-changed-event(why) => {
+                FocusVisible.moved(why);
+            }
             focus-on-click: false;
             enabled: root.enabled;
             key-pressed(e) => {
@@ -153,7 +157,7 @@ component SplitAccept inherits HorizontalLayout {
                 reject
             }
         }
-        if cfs.has-focus: Rectangle {
+        if FocusVisible.shown(cfs.has-focus): Rectangle {
             x: -3px;
             y: -3px;
             width: parent.width + 6px;

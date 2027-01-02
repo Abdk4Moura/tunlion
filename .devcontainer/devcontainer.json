@@ -1,11 +1,11 @@
-// Contributor container for tunlion. Usage and timings: docs/DEVCONTAINER.md.
+// Contributor container for tunlion. Usage and timings: docs/contributing/devcontainer.md.
 {
   "name": "tunlion",
   "build": {
     "dockerfile": "Dockerfile"
   },
   // A cold `cargo build --profile fuzz -p tunlion` took 9m43s on 4 cores with
-  // a container memory peak of 5.1 GB (docs/DEVCONTAINER.md). The 2-core, 8 GB
+  // a container memory peak of 5.1 GB (docs/contributing/devcontainer.md). The 2-core, 8 GB
   // machine would roughly double that build and leave little headroom for
   // rust-analyzer beside it. 4 cores / 16 GB is the smallest Codespaces machine
   // where the first build stays near ten minutes and nothing swaps.
@@ -41,7 +41,7 @@
       }
     },
     "codespaces": {
-      "openFiles": ["docs/DEVCONTAINER.md"]
+      "openFiles": ["docs/contributing/devcontainer.md"]
     }
   },
   "forwardPorts": [5173]

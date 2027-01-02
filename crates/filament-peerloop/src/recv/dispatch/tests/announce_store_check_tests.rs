@@ -222,12 +222,6 @@ impl RecvStore for SlowStore {
     fn devices_store(&self, _: &str, _: &str) -> anyhow::Result<String> {
         fail()
     }
-    fn devices_store_new(&self, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<String> {
-        fail()
-    }
-    fn device_was_introduced(&self, _: &str) -> bool {
-        false
-    }
     fn devices_sweep_lapsed(&self, _: u64) -> usize {
         0
     }
@@ -321,6 +315,7 @@ async fn a_slow_store_check_never_holds_the_announce_caller() {
                 idev: None,
                 paired: true,
                 advertised: &[],
+                connected: &[],
             },
         );
         StoreDone::L3AnnounceChecked(L3AnnounceChecked {

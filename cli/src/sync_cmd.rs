@@ -161,7 +161,7 @@ pub(crate) struct SyncOpts {
     pub json_lines: bool,
 }
 
-/// Exit codes per docs/agent-output-audit.md: 3 unknown device, 4 denied,
+/// Exit codes: 3 unknown device, 4 denied,
 /// 6 unreachable, 8 partial, 1 anything else (the taxonomy in exit_codes.rs;
 /// 5 belongs to `reach --until-direct`, so unreachable and partial moved).
 struct Fail(i32, &'static str, String);
@@ -443,7 +443,7 @@ async fn sync_inner(
     };
     // A member is reached over the link its own daemon holds, by the one member
     // stream every stream verb uses (`member_stream`); only a pairing is dialled.
-    let member = crate::device_names::is_key_member_only(peer.address_form());
+    let member = !l2::dials_cold_to(peer);
     let (t, mut rx, mux, sid, mut pipe): (
         Arc<dyn Transport>,
         Option<mpsc::UnboundedReceiver<Ev>>,
@@ -989,7 +989,7 @@ mod tests {
         std::fs::write(d.join("sub/small"), b"hello").unwrap();
         // Symlink support is CHECKED, not assumed from the platform: creating one on Windows needs
         // SeCreateSymbolicLinkPrivilege (or Developer Mode), and the arms live in platform/ because
-        // platform branching outside it has a budget of 0 (docs/architecture/PLATFORM.md).
+        // platform branching outside it has a budget of 0 (docs/design/platform-boundaries.md).
         let linked = crate::platform::symlink(Path::new("/etc/passwd"), &d.join("link")).is_ok();
         if !linked {
             crate::ui::say(

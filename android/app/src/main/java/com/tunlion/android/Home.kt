@@ -93,13 +93,26 @@ internal fun StatusHero(status: CoreStatus, phase: EnginePhase, busy: Boolean, o
     }
 }
 
-/** The exit node choice. The core lists the devices and decides the default routes. */
+/**
+ * The exit node choice. The core lists the devices it allows, the ones it
+ * refuses with why, and decides the default routes; a chosen device the core
+ * stopped allowing carries nothing, and the row says why.
+ */
 @Composable
-internal fun ExitNodeRow(current: String?, choices: List<String>, busy: Boolean, onChoose: (String?) -> Unit) {
+internal fun ExitNodeRow(
+    current: String?,
+    refusal: String?,
+    choices: List<CoreExitRow>, picked: String,
+    refused: List<CoreExitRefusal>,
+    busy: Boolean,
+    onChoose: (String) -> Unit,
+) {
     val tl = LocalTl.current
     var open by rememberSaveable { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().soft().padding(horizontal = 16.dp)) {
-        SettingRow("Exit node", current ?: "Off", detail = "Send internet traffic through a device", onClick = if (busy) null else ({ open = true }))
+        SettingRow("Exit node", current ?: "Off",
+            detail = if (current != null && refusal != null) "Not in use, $refusal" else "Send internet traffic through a device",
+            onClick = if (busy) null else ({ open = true }))
     }
     if (open) TlSheet(onDismiss = { open = false }) {
         Column(Modifier.fillMaxWidth().padding(bottom = Sp.s16)) {
@@ -109,13 +122,23 @@ internal fun ExitNodeRow(current: String?, choices: List<String>, busy: Boolean,
                 BarButton(Icons.Outlined.Close, "Close exit node choices") { open = false }
             }
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                val options: List<Pair<String?, String>> = listOf(null to "Off") + choices.map { name -> name to name }
-                options.forEach { (value, label) ->
+                choices.forEach { (value, label) ->
                     Row(Modifier.fillMaxWidth().clickable { open = false; onChoose(value) }
                         .padding(horizontal = Sp.s24, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s16)) {
                         Text(label, style = TlType.body, color = tl.ink, modifier = Modifier.weight(1f))
-                        if (value == current) Icon(Icons.Outlined.Check, "Selected", tint = tl.ok, modifier = Modifier.size(20.dp))
+                        if (value == picked) Icon(Icons.Outlined.Check, "Selected", tint = tl.ok, modifier = Modifier.size(20.dp))
+                    }
+                }
+                // Devices the core will not route through: shown, not choosable, with the core's reason.
+                refused.forEach { device ->
+                    Row(Modifier.fillMaxWidth().padding(horizontal = Sp.s24, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s16)) {
+                        Column(Modifier.weight(1f)) {
+                            Text(device.name, style = TlType.body, color = tl.sub)
+                            Text(device.reason, style = TlType.small, color = tl.sub)
+                        }
+                        if (device.name == picked) Icon(Icons.Outlined.Check, "Selected, not in use", tint = tl.sub, modifier = Modifier.size(20.dp))
                     }
                 }
             }
@@ -205,11 +228,17 @@ internal fun DevicesPanel(devices: List<CoreDevice>, onOpen: (CoreDevice) -> Uni
     val shown = remember(devices, quiet) { devices - quiet.toSet() }
     val yours = remember(shown) { shown.filter { it.relationship == CoreRelationship.FLEET } }
     LaunchedEffect(devices.size) { if (devices.isNotEmpty()) android.util.Log.i("TunlionEnrol", "HOME_DEVICES count=${devices.size}") }
-    val shared = remember(shown) { shown.filter { it.relationship == CoreRelationship.PAIRED || it.relationship == CoreRelationship.UNKNOWN } }
+    // Everyone else, each under the heading of the section the core lists it
+    // under (People, Paired, Needs review): the phone files nothing itself.
+    val others = remember(shown) { shown.filter { it.relationship == CoreRelationship.PAIRED }.groupBy { it.sectionHeading } }
     var open by rememberSaveable { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(Sp.s20)) {
-        if (yours.isNotEmpty()) DeviceGroup("Your devices", yours, 0, onOpen)
-        if (shared.isNotEmpty()) DeviceGroup("Paired", shared, yours.size, onOpen)
+        if (yours.isNotEmpty()) DeviceGroup(yours.first().sectionHeading, yours, 0, onOpen)
+        var start = yours.size
+        others.forEach { (heading, group) ->
+            DeviceGroup(heading, group, start, onOpen)
+            start += group.size
+        }
         if (quiet.isNotEmpty()) {
             val temporary = quiet.count { it.relationship == CoreRelationship.TEMPORARY }
             val offline = quiet.count { it.link is LinkState.Offline && it.relationship != CoreRelationship.TEMPORARY }
@@ -292,13 +321,6 @@ internal fun NoDevices(onConnect: () -> Unit = {}) {
 
 internal val SendIcon: ImageVector get() = Icons.Outlined.Send
 
-/** What this device is to this phone, in one word, or null when the core does not say. */
-internal fun relationshipWord(relationship: CoreRelationship): String? = when (relationship) {
-    CoreRelationship.FLEET -> "your device"
-    CoreRelationship.PAIRED -> "paired"
-    CoreRelationship.TEMPORARY -> "temporary"
-    CoreRelationship.UNKNOWN -> null
-}
 
 /** The device page's header: the Home row grown into the page title. */
 @Composable
@@ -316,7 +338,6 @@ internal fun DeviceHeader(device: CoreDevice, onRename: (() -> Unit)? = null) {
             }
             Text(listOfNotNull(
                 linkText(device.link),
-                relationshipWord(device.relationship),
                 deviceNote(device)).joinToString(" · "), style = TlType.body, color = tl.sub)
         }
     }

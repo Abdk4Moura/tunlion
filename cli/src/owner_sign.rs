@@ -1,4 +1,4 @@
-//! How the access commands sign (docs/design-access.md sections 1, 4 and 5).
+//! How the access commands sign (docs/design/access.md sections 1, 4 and 5).
 //!
 //! - **Device layer:** a change to this device's own access (a grant on it, a
 //!   revoke of one, its own never switch) is signed with this device's key.
@@ -17,7 +17,7 @@ use crate::cli_def::OwnerAuthArgs;
 use crate::exit_codes::{ExitKind, err};
 use crate::owner_proof::{
     build_batch_plan, build_pending_entry, load_pending_entries, objects_allow_touchid,
-    persist_counter_update, save_pending_entries, sign_with_owner_auth, sign_with_owner_auth_confirmed, verifier_from_args,
+    persist_counter_update, save_pending_entries, sign_with_owner_auth, verifier_from_args,
 };
 use crate::policy::interactive_allowed;
 
@@ -55,11 +55,6 @@ pub(crate) fn mode(can_prompt: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<
     Ok(Mode::Queue)
 }
 
-/// The mode for this process.
-pub(crate) fn mode_here(json: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<Mode> {
-    mode(!json && interactive_allowed(), yes, auth)
-}
-
 /// The mode for the lost-device actions (`freeze`, `remove`): an unattended
 /// `--json` run with no `--yes` and no proof named is the desktop app asking
 /// the owner to unlock this device's owner key, so it signs there or refuses
@@ -73,6 +68,19 @@ pub(crate) fn mode_unlock(can_prompt: bool, yes: bool, auth: &OwnerAuthArgs) -> 
         return Ok(Mode::Unlock);
     }
     mode(can_prompt, yes, auth)
+}
+
+/// The mode for a rename ([`mode_unlock`]'s), except that an unattended run
+/// with no unlock reachable here (no phone to ask, no Touch ID key) queues
+/// for `tunlion pending confirm` instead of refusing. A rename is not a
+/// lost-device action that must land now, and queueing signs nothing: an
+/// owner device whose only owner key is a file still never signs
+/// unattended, it confirms at its terminal. Pure.
+pub(crate) fn unlock_or_queue(mode: Mode, unlock_reachable: bool) -> Mode {
+    match mode {
+        Mode::Unlock if !unlock_reachable => Mode::Queue,
+        m => m,
+    }
 }
 
 /// [`mode_unlock`] for this process.
@@ -110,9 +118,9 @@ pub(crate) async fn sign_now(
     self_dev: DeviceKey,
     auth: &OwnerAuthArgs,
     allow_rank1: bool,
-    confirmed: bool,
+    given: Option<crate::consent::Consent>,
 ) -> Result<Signed> {
-    sign_now_checked(ps, objects, self_dev, auth, allow_rank1, confirmed, |_| Ok(())).await
+    sign_now_checked(ps, objects, self_dev, auth, allow_rank1, given, |_| Ok(())).await
 }
 
 /// [`sign_now`], with `still_valid` run on the store read again after the
@@ -125,33 +133,14 @@ pub(crate) async fn sign_now_checked(
     self_dev: DeviceKey,
     auth: &OwnerAuthArgs,
     allow_rank1: bool,
-    confirmed: bool,
+    given: Option<crate::consent::Consent>,
     still_valid: impl Fn(&PersistentAccessStore) -> Result<()>,
 ) -> Result<Signed> {
     let config_dir = crate::settings::config_dir();
     let verifier = verifier_from_args(auth)?;
     let object = one_object(objects, self_dev)?;
-    let (signed, counter) = if confirmed {
-        sign_with_owner_auth_confirmed(
-            &config_dir,
-            &*ps,
-            object,
-            auth,
-            allow_rank1,
-            objects_allow_touchid(objects),
-            &verifier,
-        )?
-    } else {
-        sign_with_owner_auth(
-            &config_dir,
-            &*ps,
-            object,
-            auth,
-            allow_rank1,
-            objects_allow_touchid(objects),
-            &verifier,
-        )?
-    };
+    let (signed, counter) =
+        sign_with_owner_auth(&config_dir, &*ps, object, auth, allow_rank1, objects_allow_touchid(objects), &verifier, given)?;
     record_signed(&config_dir, ps, signed, counter, still_valid).await
 }
 
@@ -239,6 +228,16 @@ pub(crate) async fn sign_as_device(ps: &mut PersistentAccessStore, object: Objec
     let id = crate::overlay::load_identity()?;
     let signed = Signed::sign(object, PublicKey::ed25519(id.public_key_bytes()), |m| id.sign(m).to_vec());
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+    crate::membership_confirm::after_change().await;
+    Ok(signed)
+}
+
+/// Sign `objects` as this device and insert them as one change: all of them,
+/// or none ([`PersistentAccessStore::insert_all_or_none`]).
+pub(crate) async fn sign_all_as_device(ps: &mut PersistentAccessStore, objects: Vec<Object>) -> Result<Vec<Signed>> {
+    let id = crate::overlay::load_identity()?;
+    let signed: Vec<Signed> = objects.into_iter().map(|o| Signed::sign(o, PublicKey::ed25519(id.public_key_bytes()), |m| id.sign(m).to_vec())).collect();
+    ps.insert_all_or_none(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     crate::membership_confirm::after_change().await;
     Ok(signed)
 }

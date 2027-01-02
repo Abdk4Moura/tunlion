@@ -337,6 +337,11 @@ pub enum HelloProof {
     OtherOwner { owner_known: bool },
     /// A key proved on this link and no certificate at all.
     NoCertificate,
+    /// A key proved on this link and a self-certified certificate
+    /// ([`names_an_owner`] false): the certificate a device that joined with
+    /// a group join key carries. It names no owner, so it is waited on like
+    /// a device with none.
+    SelfCertified,
     /// Nothing proved.
     Unproved,
 }
@@ -378,10 +383,20 @@ impl HelloRefusal {
     }
 }
 
+/// Does a hello's certificate name an owner: is it signed by a user key
+/// other than the device's own? A self-certified one (the device's own key
+/// signs for itself, as a device that joined with a group join key does)
+/// names none, so it is never read as another owner's device. Pure.
+pub fn names_an_owner(cert: &filament_id::DeviceCert) -> bool {
+    cert.user_pub != cert.device_pub
+}
+
 /// The one table of fleet hello refusals. Pure.
 pub const fn hello_refusal(proof: HelloProof) -> HelloRefusal {
     match proof {
-        HelloProof::OtherOwner { owner_known: true } | HelloProof::NoCertificate => HelloRefusal::AwaitingEnrolment,
+        HelloProof::OtherOwner { owner_known: true } | HelloProof::NoCertificate | HelloProof::SelfCertified => {
+            HelloRefusal::AwaitingEnrolment
+        }
         HelloProof::OtherOwner { owner_known: false } => HelloRefusal::AnotherOwner,
         HelloProof::Unproved => HelloRefusal::Unverified,
     }
@@ -398,6 +413,11 @@ mod hello_refusal_tests {
     fn the_refusal_table() {
         use HelloProof::*;
         assert_eq!(hello_refusal(OtherOwner { owner_known: false }), HelloRefusal::AnotherOwner);
+        // A group join key's member carries a self-certified certificate: it
+        // is waited on and greeted again when its redemption arrives, never
+        // "another owner's device" (agent demo 2027-01-01).
+        assert_eq!(hello_refusal(SelfCertified), HelloRefusal::AwaitingEnrolment);
+        assert!(hello_refusal(SelfCertified).regreet());
         assert!(!hello_refusal(OtherOwner { owner_known: false }).regreet());
         assert_eq!(hello_refusal(OtherOwner { owner_known: true }), HelloRefusal::AwaitingEnrolment);
         assert_eq!(hello_refusal(NoCertificate), HelloRefusal::AwaitingEnrolment);
@@ -738,7 +758,7 @@ mod standing_expiry_tests {
         end_standing_on_adoption(&mut verified, &mut standing, "p");
         assert!(!verified.contains("p") && verified.contains("q"));
         let src = tunlion_source_scan::source!("dispatch/handlers/links.rs");
-        let adopted = src.find("crate::conn::DirectAdoption::Adopted { tkey, .. } => tkey,").expect("the adoption");
+        let adopted = src.find("if !matches!(verdict, crate::conn::DirectAdoption::Adopted { .. }) {").expect("the adoption");
         let after = &src[adopted..adopted + 600];
         assert!(
             after.contains("end_standing_on_adoption(fleet_verified, fleet_standing, &pid)"),

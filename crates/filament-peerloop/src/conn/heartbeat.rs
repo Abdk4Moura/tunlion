@@ -88,6 +88,7 @@ mod pass_gap_tests {
     }
 }
 use crate::link_manager::liveness::{Liveness, RedialIntent};
+use crate::link_manager::{VerdictRepair, VerdictRepairObs};
 
 impl Conn {
     /// Gather a generation-consistent snapshot. The registry owns the
@@ -131,7 +132,30 @@ impl Conn {
             }
         }
         self.say_verdict_changes();
+        self.sever_silent(&suspect);
         suspect
+    }
+
+    /// The link registry gave up these links' current generations
+    /// ([`RedialIntent`]); each one whose session channel went silent while
+    /// its transport still reads carrying is severed now, after telling the
+    /// peer ([`Conn::sever_after_notice`]): from here every reader of the
+    /// transport ([`crate::link_manager::liveness::carries`]) agrees with the
+    /// verdict, and no session is handed to a link the registry called Down.
+    /// A transport that ended on its own needs nothing: it already reads so.
+    pub(crate) fn sever_silent(&self, intents: &[RedialIntent]) -> Vec<tokio::task::JoinHandle<()>> {
+        intents
+            .iter()
+            .filter_map(|intent| {
+                let pid = intent.pid();
+                let link = self.links.get(pid)?;
+                let t = link.transport.as_deref()?;
+                (self.heartbeat.session_channel_gave_up(pid, link.transport_id, t)
+                    && crate::link_manager::liveness::carries(t))
+                .then(|| self.sever_after_notice(pid))
+                .flatten()
+            })
+            .collect()
     }
 
     /// A link's verdict changing is said once, at info, with the link's
@@ -140,6 +164,7 @@ impl Conn {
     /// nothing in the journal.
     fn say_verdict_changes(&mut self) {
         let mut lines = Vec::new();
+        let mut proved = Vec::new();
         let pids: Vec<String> = self.links.keys().cloned().collect();
         for pid in pids {
             let Some(link) = self.links.get(&pid) else { continue };
@@ -147,10 +172,10 @@ impl Conn {
             let verdict = self.heartbeat.verdict(&pid, link.transport_id, t);
             let kind = crate::link_manager::liveness::Registry::kind(&verdict);
             let generation = Some((link.transport_id, t.source_id()));
-            let cause = if t.is_dead() {
-                "transport dead"
-            } else if !t.is_alive() {
-                "transport closed"
+            let cause = if self.heartbeat.session_channel_gave_up(&pid, link.transport_id, t) {
+                "session channel silent while heartbeats answered"
+            } else if let Some(how) = crate::link_manager::liveness::ended_how(t) {
+                how
             } else if matches!(kind, "Suspect" | "Down") {
                 "no heartbeat answer"
             } else {
@@ -158,6 +183,9 @@ impl Conn {
             };
             let facts = self.link_facts(&pid, link);
             if let Some(prev) = self.heartbeat.tell(&pid, generation, kind) {
+                if kind == "Up" {
+                    proved.push((pid.clone(), link.generation));
+                }
                 lines.push(format!("link verdict {prev} -> {kind} ({cause}): {facts}"));
                 // A relay server never says it dropped an allocation: a link
                 // going quiet asks it (design 4.7), so a lost allocation is a
@@ -169,6 +197,9 @@ impl Conn {
         }
         if !lines.is_empty() {
             self.bump_link_epoch();
+        }
+        for (pid, generation) in proved {
+            self.note_link_proved(&pid, generation);
         }
         for l in lines {
             self.log.note(&l);
@@ -211,23 +242,10 @@ impl Conn {
     }
 
     async fn redial_for_verdict(&mut self, pid: &str, verdict: Liveness) {
-        let binding = self
-            .links
-            .get(pid)
-            .and_then(|l| l.expected_secret.clone())
-            .or_else(|| {
-                let name = self.links.get(pid)?.verified_name.clone()?;
-                self.store_devices()
-                    .into_iter()
-                    .find(|(n, _)| n.eq_ignore_ascii_case(&name))
-            });
-        match verdict {
-            // A link that stops answering keeps its transport: a candidate is
-            // built beside it, at Suspect and again at Down while the
-            // transport is open (`down_retires_link`).
-            Liveness::Suspect | Liveness::Down
-                if verdict == Liveness::Suspect || !self.down_retires_link(pid) =>
-            {
+        let binding = self.redial_binding(pid);
+        match self.verdict_repair_for(pid, verdict, binding.is_some()) {
+            VerdictRepair::Keep => {}
+            VerdictRepair::BuildDirectBeside => {
                 if let Some(binding) = binding {
                     self.log.debug(&format!(
                         "heartbeat: link {pid} {verdict:?}; building a direct candidate alongside"
@@ -235,25 +253,23 @@ impl Conn {
                     self.fire_upgrade_probe(pid, &binding).await;
                 }
             }
-            Liveness::Down => {
-                // A sid whose leave was deferred while its link still flowed
-                // has left: the transport's end completes that departure,
-                // through the deferred-leave reaper and the peer-left handler
-                // (a transfer's partial parked for its resume, the rejoin
-                // window), not through a retire and a redial.
-                if self.digest.deferred_left.contains_key(pid) {
-                    self.reap_deferred();
-                    return;
-                }
+            // A sid whose leave was deferred while its link still flowed has
+            // left: the link's end completes that departure, through the
+            // deferred-leave reaper and the peer-left handler (a transfer's
+            // partial parked for its resume, the rejoin window), not through
+            // a retire and a redial.
+            VerdictRepair::ReapDeferredLeave => self.reap_deferred(),
+            VerdictRepair::Retire { redial, back_off } => {
                 // A sid that already left (`on_known_peer_left` marked its
                 // link) is retired and not redialled: its signals are refused,
                 // so a dial could only fall back to a build toward it.
-                let departed = self.builds.departed.contains(pid);
+                let ended = self.link_ended(pid);
                 self.log.debug(&format!(
-                    "heartbeat: link {pid} down; retiring it{}",
-                    if departed { " (its sid left)" } else { " and redialling direct" }
+                    "heartbeat: link {pid} down ({}); retiring it{}",
+                    if ended { "its transport ended" } else { "silent on a carrier that never ends on its own" },
+                    if redial { " and redialling" } else { "" }
                 ));
-                self.drop_link(pid, DropReason::VerdictDown);
+                self.retire_down_link(pid, back_off);
                 // The Suspect verdict's probe for direct was built alongside
                 // this link and has nothing left to upgrade. Kept, it held
                 // the peer's pending: the redial below started nothing, the
@@ -264,22 +280,54 @@ impl Conn {
                 if self.direct_pending.get(pid).is_some_and(|p| p.probe && !p.relay_only) {
                     let _ = self.take_direct_pending(pid);
                 }
-                if let Some(binding) = binding.filter(|_| !departed) {
+                if let Some(binding) = binding.filter(|_| redial) {
                     self.redial_direct(pid, &binding).await;
                 }
             }
-            _ => {}
         }
     }
 
-    /// Does a Down verdict retire `pid`'s link? Only when its transport has
-    /// ended: nothing can cross it again. A peer that stopped answering on an
-    /// open transport may be behind a slow path, and retiring the link there
-    /// drops every session it carries for a rebuild over that same path; its
-    /// replacement is built beside it, and a proven replacement or the
-    /// transport ending removes it.
+    /// The binding a verdict's redial or candidate dials `pid` over: the one
+    /// its link was born with, else the stored pairing of its proven name.
+    fn redial_binding(&self, pid: &str) -> Option<(String, String)> {
+        self.links
+            .get(pid)
+            .and_then(|l| l.expected_secret.clone())
+            .or_else(|| {
+                let name = self.links.get(pid)?.verified_name.clone()?;
+                self.store_devices()
+                    .into_iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(&name))
+            })
+    }
+
+    /// The one decision for what `pid`'s verdict does to its link
+    /// (`link_manager::verdict_repair`), with its inputs read here.
+    fn verdict_repair_for(&self, pid: &str, verdict: Liveness, bound: bool) -> VerdictRepair {
+        crate::link_manager::verdict_repair(VerdictRepairObs {
+            verdict,
+            transport_ended: self.link_ended(pid),
+            carrier_ends_on_silence: self.links.get(pid).is_some_and(|l| l.carrier_ends_on_silence()),
+            bound,
+            deferred_leave: self.digest.deferred_left.contains_key(pid),
+            sid_departed: self.builds.departed.contains(pid),
+            unadmitted: self.link_unadmitted(pid),
+        })
+    }
+
+    /// Does a Down verdict retire `pid`'s link (`link_manager::verdict_repair`)?
+    /// When its transport has ended, nothing can cross it again. On an open
+    /// transport only when nothing bounded would end or replace it: a bound
+    /// link whose carrier never ends on silence (WebRTC). A silent QUIC link
+    /// is kept with a candidate built beside it, since retiring it there
+    /// drops every session it carries for a rebuild over the same path, and
+    /// its idle timeout ends it if the path is gone.
     pub(crate) fn down_retires_link(&self, pid: &str) -> bool {
-        self.link_ended(pid)
+        let bound = self.redial_binding(pid).is_some();
+        matches!(
+            self.verdict_repair_for(pid, Liveness::Down, bound),
+            VerdictRepair::Retire { .. } | VerdictRepair::ReapDeferredLeave
+        )
     }
 
     pub fn link_liveness(&self, pid: &str) -> Liveness {
@@ -291,7 +339,7 @@ impl Conn {
         };
         let verdict = self.heartbeat.verdict(pid, link.transport_id, t);
         #[cfg(feature = "sim")]
-        if verdict.answering() && t.is_dead() {
+        if verdict.answering() && !crate::link_manager::liveness::carries(t) {
             crate::sim::link_trace::record(crate::sim::LinkEvent::UpAfterClosed {
                 at_ms: filament_transport::clock::now_ms(),
                 uid: self.my_uid.clone(),
@@ -320,7 +368,7 @@ impl Conn {
     /// silent peer on a live transport is not. One place reads it; callers
     /// ask this.
     pub fn link_ended(&self, pid: &str) -> bool {
-        self.links.get(pid).and_then(|l| l.transport.as_deref()).is_none_or(|t| Self::transport_severed(t))
+        self.links.get(pid).and_then(|l| l.transport.as_deref()).is_none_or(|t| !crate::link_manager::liveness::carries(t))
     }
 }
 

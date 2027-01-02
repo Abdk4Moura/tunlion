@@ -10,7 +10,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createSignaling } from './signaling.js'
 import { signalGate, claimOnce, waitForSignal, pairTimeoutReason, signalUnavailable, shareEarlyCreate, createKey, setupRetryDelayMs } from './signalReady.js'
 import { createSession } from './session.js'
-import { PeerLink, politeRole, legacyPoliteRole } from './webrtc.js'
+import { PeerLink, politeRole } from './webrtc.js'
 import { api } from './api.js'
 import { tel, telPeer, installTel, flush as telFlush } from './tel.js'
 import * as linkdiag from './linkdiag.js'
@@ -19,6 +19,7 @@ import { devicesLoad, devicesStore, devicesStoreV2, devicesForget, devicesRename
 import { mintWords, mintCreatedNameplate } from './words.js'
 import { loadDeviceName, saveDeviceName, loadOwnerToken, tabUid, currentGeneration, rotateGeneration } from './identity.js'
 import { pakeReady, channelKexApi, PakePairing, parseSpokenCode, splitChosenCode, PAIR_V2_CAPS } from './pairing.js'
+import { OLD_PEER, PEER_REFUSED } from '../net/app/pakePairing.js'
 import { respondToChallenge, deviceKey } from './deviceKey.js'
 
 /// The status line for a peer on another tunlion version (Tunlion.jsx
@@ -27,7 +28,7 @@ export const versionStatus = (which) => (which === 'newer'
   ? 'the other side runs a newer tunlion; update this one'
   : 'the other side runs an older tunlion; update it')
 // APPLICATION/resilience-manager — pure recovery decisions (Phase 2).
-import { decideStallEscalation, decideStuckRecovery, hasRelayServer, decideRoomSwitchLinks, applyRotation, shouldRebuildLink, linkIsLive, reconcileDigest, decideOnPeerLeft } from '../net/app/recovery.js'
+import { decideStallEscalation, decideStuckRecovery, hasRelayServer, withBrowserStun, decideRoomSwitchLinks, applyRotation, shouldRebuildLink, linkIsLive, reconcileDigest, decideOnPeerLeft } from '../net/app/recovery.js'
 import { shouldAutoAccept, offersCoveredNow } from '../net/app/accept.js'
 import { codeStatusAfterTransfer } from '../net/app/codeStatus.js'
 import { localHelperEnabled } from '../net/app/localHelper.js'
@@ -138,7 +139,7 @@ export function useTunlion() {
   const pageHiddenRef = useRef(false)
   const closedGenRef = useRef(null) // the generation our own pagehide closed
   const rejoinFreshRef = useRef(null) // rotate the generation and rejoin (set below)
-  // Resume stores, deliberately OUTLIVE individual PeerLinks (see docs/resilience.md):
+  // Resume stores, deliberately OUTLIVE individual PeerLinks (see docs/design/resilience-browser.md):
   const partialsRef = useRef(new Map()) // transferId -> { received, buffers, size, mime, name }
   const outgoingRef = useRef(new Map()) // transferId -> { file, name, size, mime, peerUid }
   const transferStatusRef = useRef(new Map()) // transferId -> latest status
@@ -471,17 +472,13 @@ export function useTunlion() {
           }
         }
       }
-      // Phase 1: tolerate peers without a UID while measuring the legacy path.
-      // Phase 2 removes this branch once stale records and old clients are gone.
       const roleArgs = { myUid: uidRef.current, peerUid: uid, myId: myIdRef.current, peerId: id }
       let polite
       try {
-        // `known-peer` can precede welcome on a relay reconnect, leaving
-        // myIdRef null briefly. Handle that explicitly instead of letting
-        // politeRole throw into an unhandled promise rejection.
-        polite = (uid == null || myIdRef.current == null)
-          ? legacyPoliteRole(roleArgs)
-          : politeRole(roleArgs)
+        // politeRole throws without both uids and session ids (`known-peer`
+        // can precede welcome on a relay reconnect, leaving myIdRef null
+        // briefly); the catch keeps that out of an unhandled rejection.
+        polite = politeRole(roleArgs)
       } catch (err) {
         log.warn('politeness identity missing; deferring role election', id.slice(-6), err)
         polite = true
@@ -490,7 +487,7 @@ export function useTunlion() {
       const link = new PeerLink({
         id,
         name,
-        iceServers: cfgRef.current.iceServers,
+        iceServers: withBrowserStun(cfgRef.current.iceServers),
         // P1 (GAP-4): force this link's ICE through the TURN relay when we're
         // rebuilding after a persistent stall (see onStall below).
         relayOnly: !!relayOnly,
@@ -1300,7 +1297,7 @@ export function useTunlion() {
       pakeRef.current = null
       pendingPakeRef.current = null
     } else if (p.aborted) {
-      tel('pake-refused', { why: p.aborted })
+      tel('pake-refused', { why: p.aborted === OLD_PEER ? 'old-peer' : p.aborted === PEER_REFUSED ? 'peer-refused' : 'other' })
       setPairStatus(`pairing refused: ${p.aborted}`)
       pakeRef.current = null
       pendingPakeRef.current = null

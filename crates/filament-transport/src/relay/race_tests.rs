@@ -59,7 +59,6 @@ async fn two_ends_race_the_direct_handshake_relay_to_relay() {
         "uid-b".into(),
         "id-a".into(),
         txa.clone(),
-        true,
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
     );
@@ -73,7 +72,6 @@ async fn two_ends_race_the_direct_handshake_relay_to_relay() {
         "uid-a".into(),
         "id-b".into(),
         txb.clone(),
-        true,
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
     );
@@ -156,7 +154,6 @@ async fn one_allocation_carries_two_links_at_once() {
                 format!("uid-{other}"),
                 format!("id-{my}"),
                 tx,
-                true,
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(AtomicBool::new(false)),
             )
@@ -237,6 +234,8 @@ async fn a_relay_that_cannot_relay_to_itself_carries_the_half_relay_shape() {
             crate::direct::race_connect_legs(
                 &ctx,
                 ep,
+                None,
+                None,
                 Vec::new(),
                 secret,
                 format!("pid-{peer}"),
@@ -246,7 +245,6 @@ async fn a_relay_that_cannot_relay_to_itself_carries_the_half_relay_shape() {
                 format!("id-{my}"),
                 tx,
                 "direct-quic",
-                true,
                 None,
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(AtomicBool::new(false)),
@@ -336,6 +334,8 @@ async fn a_link_on_a_lost_allocation_is_dead_at_once() {
             crate::direct::race_connect_legs(
                 &ctx,
                 ep,
+                None,
+                None,
                 Vec::new(),
                 "pair-secret-for-the-lost-allocation",
                 format!("pid-{peer}"),
@@ -345,7 +345,6 @@ async fn a_link_on_a_lost_allocation_is_dead_at_once() {
                 format!("id-{my}"),
                 tx,
                 "direct-quic",
-                true,
                 None,
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(AtomicBool::new(false)),

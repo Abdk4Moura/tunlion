@@ -25,8 +25,8 @@ use tokio::sync::mpsc::{Sender, UnboundedSender};
 use tokio::task::JoinHandle;
 
 use tunlion_lan::engine::{Action, Channel, Engine, Known};
-use tunlion_lan::iface::{self, Addr, Class, Flags, Interface};
-use tunlion_lan::record::{self, Hello, HelloAddr, Record};
+use tunlion_lan::iface::{self, Addr, Class, Flags, Interface, Membership};
+use tunlion_lan::record::{Hello, HelloAddr, Record};
 use tunlion_lan::wire;
 
 use crate::direct;
@@ -243,6 +243,10 @@ fn canonical(a: SocketAddr) -> SocketAddr {
 #[derive(Clone)]
 pub struct LanStore {
     dir: PathBuf,
+    /// The user's interface membership setting, for [`iface::lan_candidate`].
+    user: Membership,
+    /// This host's interfaces, read at each load and save.
+    local: fn() -> Vec<Interface>,
 }
 
 /// Every read-modify-write of a store file in this process holds this. The
@@ -282,7 +286,24 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 
 impl LanStore {
     pub fn new(dir: &Path) -> LanStore {
-        LanStore { dir: dir.to_path_buf() }
+        LanStore { dir: dir.to_path_buf(), user: Membership::default(), local: interfaces }
+    }
+
+    /// The same store, judging addresses with the user's membership setting.
+    pub fn with_membership(mut self, user: Membership) -> LanStore {
+        self.user = user;
+        self
+    }
+
+    /// Keep only local-network candidates: a peer's address is judged on the
+    /// interface of ours it is on-link through ([`candidate_from_here`]). An
+    /// address remembered before this rule, or from a peer that still offers
+    /// it, is dropped here, so it is never dialed and never written back.
+    fn purge(&self, m: &mut BTreeMap<String, Record>) {
+        let ifs = (self.local)();
+        for r in m.values_mut() {
+            r.retain_candidates(|ip| candidate_from_here(&ifs, ip, &self.user));
+        }
     }
 
     pub fn presence_key(&self) -> Result<[u8; 32]> {
@@ -323,12 +344,17 @@ impl LanStore {
     pub fn load(&self) -> BTreeMap<String, Record> {
         let Ok(s) = std::fs::read_to_string(self.peers_path()) else { return BTreeMap::new() };
         let Ok(v) = serde_json::from_str::<Value>(&s) else { return BTreeMap::new() };
-        v.as_object()
+        let mut m: BTreeMap<String, Record> = v
+            .as_object()
             .map(|o| o.iter().filter_map(|(k, r)| Record::from_json(r).map(|r| (k.to_ascii_lowercase(), r))).collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        self.purge(&mut m);
+        m
     }
 
     fn save(&self, m: &BTreeMap<String, Record>) -> Result<()> {
+        let mut m = m.clone();
+        self.purge(&mut m);
         let v: serde_json::Map<String, Value> = m.iter().map(|(k, r)| (k.clone(), r.to_json())).collect();
         secret_write::create_private_dir_all(&self.dir).ok();
         write_private(&self.peers_path(), serde_json::to_string_pretty(&Value::Object(v))?.as_bytes())
@@ -715,10 +741,49 @@ mod win_ifaces {
     }
 }
 
+/// Where this platform's on-link route and neighbor tables come from: the one
+/// decision, by OS name (`std::env::consts::OS`).
+///
+/// Only desktop Linux reads `/proc/net`. On Android those files exist but an
+/// app's SELinux domain is denied them (`avc: denied { read } ... name="route"`
+/// for untrusted_app), so polling them every scan only fills logcat; the phone
+/// sweeps from its interface addresses alone. Elsewhere there is no such file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkTables {
+    ProcNet,
+    Unavailable,
+}
+
+fn link_tables_for(os: &str) -> LinkTables {
+    match os {
+        "linux" => LinkTables::ProcNet,
+        _ => LinkTables::Unavailable,
+    }
+}
+
+/// A `/proc/net` table's text, opened only where [`link_tables_for`] says the
+/// platform has a readable one.
+fn link_table(os: &str, path: &str, open: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+    match link_tables_for(os) {
+        LinkTables::ProcNet => open(path),
+        LinkTables::Unavailable => None,
+    }
+}
+
+fn read_link_table(path: &str) -> Option<String> {
+    link_table(std::env::consts::OS, path, |p| std::fs::read_to_string(p).ok())
+}
+
+const PROC_NET_ROUTE: &str = "/proc/net/route";
+const PROC_NET_ARP: &str = "/proc/net/arp";
+
 /// On-link IPv4 routes per interface index (Linux `/proc/net/route`): the
 /// `10.8.0.2/32 dev wg0` kind that makes a /32 tunnel sweepable.
 pub fn routes(ifs: &[Interface]) -> Vec<(u32, Ipv4Addr, u8)> {
-    let Ok(s) = std::fs::read_to_string("/proc/net/route") else { return Vec::new() };
+    read_link_table(PROC_NET_ROUTE).map(|s| routes_from(&s, ifs)).unwrap_or_default()
+}
+
+fn routes_from(s: &str, ifs: &[Interface]) -> Vec<(u32, Ipv4Addr, u8)> {
     let mut out = Vec::new();
     for line in s.lines().skip(1) {
         let f: Vec<&str> = line.split_whitespace().collect();
@@ -737,7 +802,10 @@ pub fn routes(ifs: &[Interface]) -> Vec<(u32, Ipv4Addr, u8)> {
 
 /// Neighbor-table hints (Linux `/proc/net/arp`), complete entries only.
 pub fn neighbors() -> Vec<IpAddr> {
-    let Ok(s) = std::fs::read_to_string("/proc/net/arp") else { return Vec::new() };
+    read_link_table(PROC_NET_ARP).map(|s| neighbors_from(&s)).unwrap_or_default()
+}
+
+fn neighbors_from(s: &str) -> Vec<IpAddr> {
     s.lines()
         .skip(1)
         .filter_map(|l| {
@@ -756,24 +824,37 @@ fn mark(ifs: Vec<Interface>, skip: &Skip) -> Vec<Interface> {
         .collect()
 }
 
-/// This device's hello: every advertisable address on every up interface.
-pub fn hello(pk: [u8; 32], port: u16, skip: &Skip) -> Hello {
+/// Is a peer's address `ip` a local-network candidate from this host? It is
+/// judged on the interface of ours it is on-link through (`None`: through a
+/// router): a peer's 172.17.0.1 is our own docker0 here.
+pub fn candidate_from_here(ifs: &[Interface], ip: IpAddr, user: &Membership) -> bool {
+    iface::lan_candidate(ip, iface::on_link(ifs, ip), user)
+}
+
+/// This device's hello: every local-network candidate address
+/// ([`iface::lan_candidate`]) on every up interface.
+pub fn hello(pk: [u8; 32], port: u16, skip: &Skip, user: &Membership) -> Hello {
+    hello_from(mark(interfaces(), skip), pk, port, user)
+}
+
+fn hello_from(ifs: Vec<Interface>, pk: [u8; 32], port: u16, user: &Membership) -> Hello {
     let mut addrs = Vec::new();
-    for i in mark(interfaces(), skip) {
+    let known = !ifs.is_empty();
+    for i in ifs {
         if i.opted_out || i.public_network || !i.flags.up {
             continue;
         }
         let class = iface::classify(&i.flags);
         for a in &i.addrs {
-            if record::advertisable(&a.ip) && !addrs.iter().any(|h: &HelloAddr| h.ip == a.ip) {
+            if iface::lan_candidate(a.ip, Some(&i), user) && !addrs.iter().any(|h: &HelloAddr| h.ip == a.ip) {
                 addrs.push(HelloAddr { ip: a.ip, class });
             }
         }
     }
-    if addrs.is_empty() {
-        // No getifaddrs (Windows for now): the default-route sources.
+    if !known {
+        // No interface list (getifaddrs failed): the default-route sources.
         for ip in direct::local_ips() {
-            if record::advertisable(&ip) {
+            if iface::lan_candidate(ip, None, user) {
                 addrs.push(HelloAddr { ip, class: Class::Shared });
             }
         }
@@ -939,7 +1020,7 @@ pub fn spawn_accept(
                         let remote = canonical(conn.remote_address());
                         let pid = fresh_pid();
                         let attempt = AttemptId::next();
-                        let transport = direct::make_transport_unread(pid.clone(), conn, send, recv, tx.clone(), true, Some(ep2), true, Some(attempt));
+                        let transport = direct::make_transport_unread(pid.clone(), conn, send, recv, tx.clone(), true, Some(ep2), Some(attempt));
                         let _ = tx.send(Ev::Lan(LanEvent::Linked { pid, name: k.name, secret: k.secret, fleet: k.fleet, attempt, transport, remote, dialer: false }));
                     }
                     Ok(Ok(None)) => {}
@@ -1097,7 +1178,7 @@ pub async fn dial(ep: Endpoint, key: LanKey, addrs: Vec<SocketAddr>, tx: Unbound
     let pid = fresh_pid();
     let remote = canonical(conn.remote_address());
     let attempt = AttemptId::next();
-    let transport = direct::make_transport_unread(pid.clone(), conn, send, recv, tx.clone(), false, Some(ep), true, Some(attempt));
+    let transport = direct::make_transport_unread(pid.clone(), conn, send, recv, tx.clone(), false, Some(ep), Some(attempt));
     let _ = tx.send(Ev::Lan(LanEvent::Linked { pid, name: key.name, secret: key.secret, fleet: key.fleet, attempt, transport, remote, dialer: true }));
     Some(addr)
 }
@@ -1116,6 +1197,9 @@ pub struct Options {
     /// a pairing beacon and never accepts a pairing connection.
     pub pairing: Option<[u8; 16]>,
     pub skip: Skip,
+    /// The user's interface membership (`only`/`include`/`avoid`), read
+    /// with [`membership`].
+    pub membership: Membership,
 }
 
 struct Shared {
@@ -1151,6 +1235,7 @@ pub struct LanService {
     pk: [u8; 32],
     port: u16,
     skip: Skip,
+    user: Membership,
     listen_ep: Option<Endpoint>,
     dial_ep: Endpoint,
     shutdown: Shutdown,
@@ -1277,7 +1362,7 @@ impl LanService {
         pairing_tx: Option<Sender<PairingNotice>>,
         tx: UnboundedSender<Ev>,
     ) -> Result<LanService> {
-        let store = LanStore::new(config_dir);
+        let store = LanStore::new(config_dir).with_membership(opts.membership.clone());
         let pk = store.presence_key()?;
         let mut errors = Vec::new();
         let pairing = opts.pairing.is_some();
@@ -1329,6 +1414,7 @@ impl LanService {
             pk,
             port,
             skip: opts.skip.clone(),
+            user: opts.membership.clone(),
             listen_ep,
             dial_ep,
             shutdown: shutdown.clone(),
@@ -1461,7 +1547,7 @@ impl LanService {
 
     /// This device's hello, to send on every new authenticated link.
     pub fn hello_json(&self) -> Value {
-        hello(self.pk, self.port, &self.skip).to_json()
+        hello(self.pk, self.port, &self.skip, &self.user).to_json()
     }
 
     /// A hello arrived on an authenticated link to `name`.
@@ -1541,6 +1627,15 @@ impl LanService {
     /// Dial `addrs` for `key` in the background. The result arrives as
     /// `Ev::Lan(Linked)`; a dial that wins also marks the address ok.
     pub fn dial(&self, key: LanKey, addrs: Vec<SocketAddr>) {
+        // The guard at the one place every local-discovery dial passes:
+        // remembered, beacon and path addresses alike.
+        let addrs = {
+            let g = self.shared.lock().unwrap();
+            addrs.into_iter().filter(|a| candidate_from_here(&g.ifaces, a.ip(), &self.user)).collect::<Vec<_>>()
+        };
+        if addrs.is_empty() {
+            return;
+        }
         let ep = self.dial_ep.clone();
         let tx = self.tx.clone();
         let store = self.store.clone();
@@ -1607,6 +1702,45 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+
+    /// Android never opens /proc/net/route or /proc/net/arp: SELinux denies an
+    /// app both, and each denied read was logged every 5 s. Only Linux reads them.
+    #[test]
+    fn android_never_opens_the_proc_net_tables() {
+        assert_eq!(link_tables_for("android"), LinkTables::Unavailable);
+        for path in [PROC_NET_ROUTE, PROC_NET_ARP] {
+            for os in ["android", "macos", "ios", "windows"] {
+                let opened = link_table(os, path, |p| panic!("{os} opened {p}"));
+                assert_eq!(opened, None);
+            }
+            assert_eq!(link_table("linux", path, |p| Some(p.to_string())).as_deref(), Some(path));
+        }
+        // The one reader of the PROC_NET tables is link_table's gate: no other
+        // production line names a path constant or the literal paths.
+        let shipped = tunlion_source_scan::production(&tunlion_source_scan::source!("lan.rs"));
+        let reads: Vec<&str> = shipped
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .filter(|l| l.contains(&["PROC_", "NET_"].concat()) || l.contains(&["/proc", "/net/"].concat()))
+            .collect();
+        assert_eq!(reads.len(), 4, "only the two consts and the two gated reads: {reads:#?}");
+        for l in reads {
+            assert!(l.contains("const ") || l.contains("read_link_table("), "ungated read: {}", l.trim());
+        }
+    }
+
+    #[test]
+    fn the_proc_net_tables_parse_on_link_routes_and_complete_neighbors() {
+        let ifs = vec![Interface { name: "wg0".into(), index: 7, ..gate_iface(&["10.8.0.2"], false, false) }];
+        let route = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+                     wg0\t0200080A\t00000000\t0001\t0\t0\t0\tFFFFFFFF\n\
+                     wg0\t00000000\t0100080A\t0003\t0\t0\t0\t00000000\n";
+        assert_eq!(routes_from(route, &ifs), vec![(7, Ipv4Addr::new(10, 8, 0, 2), 32)]);
+        let arp = "IP address HW type Flags HW address Mask Device\n\
+                   192.168.1.1 0x1 0x2 aa:bb:cc:dd:ee:ff * wlan0\n\
+                   192.168.1.9 0x1 0x0 00:00:00:00:00:00 * wlan0\n";
+        assert_eq!(neighbors_from(arp), vec!["192.168.1.1".parse::<IpAddr>().unwrap()]);
+    }
 
     /// The interface listing reads the OS on every platform: the loopback is
     /// there, up, flagged loopback, with its address, and never marked as a
@@ -1837,6 +1971,80 @@ mod tests {
         assert_eq!(s.known().len(), 1);
         s.forget("LAPTOP");
         assert!(s.dial_order("laptop").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// dovm as it is: eth0, docker0 (172.17.0.1/16), a Docker network, veths
+    /// and the overlay.
+    fn dovm_ifaces() -> Vec<Interface> {
+        let ether = Flags { up: true, loopback: false, multicast: true, broadcast: true, point_to_point: false };
+        let tun = Flags { up: true, loopback: false, multicast: false, broadcast: false, point_to_point: true };
+        let lo = Flags { up: true, loopback: true, multicast: false, broadcast: false, point_to_point: false };
+        let i = |name: &str, flags: Flags, addrs: &[(&str, u8)]| Interface {
+            index: 1,
+            name: name.into(),
+            flags,
+            addrs: addrs.iter().map(|(ip, prefix)| Addr { ip: ip.parse().unwrap(), prefix: *prefix }).collect(),
+            opted_out: false,
+            public_network: false,
+        };
+        vec![
+            i("lo", lo, &[("127.0.0.1", 8), ("::1", 128)]),
+            i("eth0", ether, &[("162.35.114.254", 25), ("2a01:4f9:aaaa::2", 64)]),
+            i("br-54f0cc529191", ether, &[("172.18.0.1", 16), ("fe80::c17:edff:fe34:ed32", 64)]),
+            i("docker0", ether, &[("172.17.0.1", 16)]),
+            i("vetha1ae175", ether, &[("fe80::b0a8:73ff:fe5d:bcf4", 64)]),
+            i("tunlion0", tun, &[("198.19.146.231", 32), ("fdf1:1af7:c30d:bf95:7742:2ad9:809a:f390", 128)]),
+        ]
+    }
+
+    /// The hello offers the shared network's addresses only: never the
+    /// docker bridge (172.17.0.1 is on many hosts), a Docker network, a
+    /// veth, the overlay or the loopback.
+    #[test]
+    fn the_hello_offers_only_shared_network_addresses() {
+        let h = hello_from(dovm_ifaces(), [1; 32], 47821, &Membership::default());
+        let ips: Vec<String> = h.addrs.iter().map(|a| a.ip.to_string()).collect();
+        assert_eq!(ips, vec!["162.35.114.254", "2a01:4f9:aaaa::2"]);
+        // `include` names the bridge back in.
+        let h = hello_from(dovm_ifaces(), [1; 32], 47821, &Membership::parse(r#"{"m":"only","i":"eth0,docker0"}"#));
+        let ips: Vec<String> = h.addrs.iter().map(|a| a.ip.to_string()).collect();
+        assert_eq!(ips, vec!["162.35.114.254", "2a01:4f9:aaaa::2", "172.17.0.1"]);
+    }
+
+    /// build-1's record as dovm remembered it (2026-12-30): its docker0
+    /// address and overlay addresses beside the real ones. Loading the file
+    /// drops them, they are never dialed, and the next write leaves them out.
+    #[test]
+    fn remembered_addresses_that_are_not_candidates_are_purged_at_load() {
+        let dir = std::env::temp_dir().join(format!("lan-store-purge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = |ip: &str, class: &str| json!({"ip": ip, "port": 47821, "class": class, "seen": unix_now(), "ok": 0});
+        let file = json!({"build-1": {"v": 1, "pk": "11".repeat(32), "port": 47821, "addrs": [
+            rec("46.62.187.220", "shared"),
+            rec("172.17.0.1", "shared"),
+            rec("198.19.46.142", "p2p"),
+            rec("2a01:4f9:3090:1c68::2", "shared"),
+            rec("fdf1:1af7:c30d:4739:2fe6:9e19:e915:4b10", "p2p"),
+            rec("169.254.3.3", "shared"),
+        ], "path": {"ip": "172.17.0.2", "seen": unix_now()}}});
+        std::fs::write(dir.join("lan-peers.json"), file.to_string()).unwrap();
+        let mut s = LanStore::new(&dir);
+        s.local = dovm_ifaces;
+        let want: Vec<SocketAddr> = vec!["46.62.187.220:47821".parse().unwrap(), "[2a01:4f9:3090:1c68::2]:47821".parse().unwrap()];
+        let mut order = s.dial_order("build-1");
+        order.sort();
+        assert_eq!(order, want);
+        assert_eq!(s.load()["build-1"].path, None);
+        s.mark_ok("build-1", "46.62.187.220:47821".parse().unwrap());
+        let raw = std::fs::read_to_string(dir.join("lan-peers.json")).unwrap();
+        for gone in ["172.17.0", "198.19.46.142", "fdf1:", "169.254."] {
+            assert!(!raw.contains(gone), "{gone} written back: {raw}");
+        }
+        // A peer that still offers its bridge address is not remembered at it.
+        s.learn("build-1", &Hello { presence_key: [1; 32], port: 47821, addrs: vec![HelloAddr { ip: "172.17.0.1".parse().unwrap(), class: Class::Shared }] });
+        assert!(!std::fs::read_to_string(dir.join("lan-peers.json")).unwrap().contains("172.17.0.1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2079,6 +2287,11 @@ pub fn enabled(ctx: &crate::TransportContext) -> bool {
     let v = ctx.setting("network.transports", None).unwrap_or_else(|| "auto".into());
     let v = v.trim().to_ascii_lowercase();
     v.is_empty() || v == "auto" || v.split(',').any(|t| t.trim() == "lan")
+}
+
+/// The user's interface membership (`only`/`include`/`avoid`), device-wide.
+pub fn membership(ctx: &crate::TransportContext) -> Membership {
+    Membership::parse(&ctx.membership(None))
 }
 
 /// The user's per-interface opt-out (`network.lan-skip`).

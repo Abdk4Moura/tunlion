@@ -294,5 +294,27 @@ if __name__ == "__main__":
     # (the gate-6/12 browser flake). Default OFF; set FIL_DEBUG=1 for local
     # dev. (Prod runs via gunicorn, unaffected by this block.)
     _debug = os.environ.get("FIL_DEBUG", "0") == "1"
+    _server_log = {}
+    if ASYNC_MODE == "eventlet":
+        import sys
+
+        # eventlet's server says "wsgi starting up on ..." once it accepts,
+        # the line a gate waits on before it pairs (werkzeug says "Running
+        # on"). Its log is off by default, which drops that line too; this
+        # keeps it and the server's errors, not one access line per request.
+        _ACCESS = "\0access"
+
+        class _ServerLog:
+            def info(self, msg, *args, **kwargs):
+                if msg != _ACCESS:
+                    sys.stderr.write((msg % args if args else msg) + "\n")
+                    sys.stderr.flush()
+
+            error = info
+
+            def debug(self, msg, *args, **kwargs):
+                pass
+
+        _server_log = {"log_output": True, "log": _ServerLog(), "log_format": _ACCESS}
     socketio.run(app, host="0.0.0.0", port=config.PORT, debug=_debug,
-                 use_reloader=False, allow_unsafe_werkzeug=True)
+                 use_reloader=False, allow_unsafe_werkzeug=True, **_server_log)

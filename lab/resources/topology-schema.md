@@ -10,7 +10,7 @@ installed); JSON is always accepted.
 
 ```yaml
 name: two-nodes                # REQUIRED. Lab name + ledger key (.state/<name>.json).
-subnet: 10.50.0.0/24           # REQUIRED. OVERLAY subnet — the TUN addresses the
+subnet: 10.50.0.0/24           # REQUIRED. OVERLAY subnet - the TUN addresses the
                                #   probes target. `ping <peer overlay ip>` is the
                                #   test that the carrier works as an L3 path.
 defaults:                      # OPTIONAL. Merged UNDER each node's own params.
@@ -25,7 +25,7 @@ link:                          # REQUIRED. The carrier between two endpoints.
   provider: pipe               #   DEFAULT carrier; override at runtime with
                                #   `lab up <topo> --link pipe|udp|wg|tunlion`.
   endpoints: [a, b]            #   Exactly two node names today.
-  transport_subnet: 10.77.0.0/24   # UNDERLAY subnet — the carrier's own endpoint
+  transport_subnet: 10.77.0.0/24   # UNDERLAY subnet - the carrier's own endpoint
                                #   addresses (veth / UDP / WireGuard endpoints).
                                #   Must NOT overlap `subnet`.
   crypto: none                 #   OPTIONAL. none | wg-noise | dtls. Defaults per
@@ -50,9 +50,9 @@ link:                          # REQUIRED. The carrier between two endpoints.
 
 ## Addressing planes
 
-- **overlay** (`subnet`) — what you ping. Assigned to the data-path iface (TUN
+- **overlay** (`subnet`): what you ping. Assigned to the data-path iface (TUN
   for udp/tunlion; veth for pipe; wg iface for wg).
-- **underlay** (`transport_subnet`) — the carrier's transport endpoints. The
+- **underlay** (`transport_subnet`): the carrier's transport endpoints. The
   engine derives `.1` and `.2` from this subnet for endpoints `a` and `b`.
 
 ## Bundled topologies
@@ -67,6 +67,6 @@ link:                          # REQUIRED. The carrier between two endpoints.
 
 - A node without `addr` is rejected.
 - `crypto` incoherent with the carrier is rejected (e.g. `wg-noise` on `pipe`,
-  `dtls` on `wg`) — the lab does not synthesize crypto the carrier can't provide.
+  `dtls` on `wg`): the lab does not synthesize crypto the carrier can't provide.
 - `up` runs `lab doctor` for the chosen carrier first and aborts with install
   hints on a fatal miss (override with `--no-doctor`, not recommended).

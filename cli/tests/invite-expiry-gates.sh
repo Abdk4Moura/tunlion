@@ -114,7 +114,7 @@ S_ENV=(env TUNLION_CONFIG_DIR="$WORK/steady")
 
 # The guest is one of the owner's devices with grants that end. The setup's
 # `files` posture is a standing grant to Everyone (every device enrolled with
-# owner proof, docs/design-access.md section 7), and any rule allows: with it
+# owner proof, docs/design/access.md section 7), and any rule allows: with it
 # in force the guest's files access never ends, whatever its own grant says.
 # Revoked here, with owner proof, so the guest's files access is its own grant
 # and X6 measures that grant's end. Nothing below needs Everyone's files.
@@ -351,7 +351,12 @@ rcX6=$?
 sleep 1
 LANDED=0; grep -q "after-end" <<<"$(ls "$WORK/Adrop" 2>/dev/null)" && LANDED=1
 echo "## send rc=$rcX6 landed=$LANDED"; cat "$WORK/X6.out"
-if [ "$rcX6" = "4" ] && [ "$LANDED" = "0" ] && grep -qiE "$ENDED_RE" "$WORK/X6.out"; then
+# The setup revoked Everyone's files grant (an owner's end) and the guest's
+# own files grant reached its end, so since a1677c9c3 the receiver cannot
+# order the two and says only "access ended: ..." (GrantEnded::Ended,
+# refusal::owner_grant_ended_unordered_reason). Only this gate meets both.
+X6_ENDED_RE="$ENDED_RE|access ended: the owner's grant for files on this device has ended"
+if [ "$rcX6" = "4" ] && [ "$LANDED" = "0" ] && grep -qiE "$X6_ENDED_RE" "$WORK/X6.out"; then
   ok "gateX6: a new send after the end was refused (exit 4) with the expiry as its reason"
 else
   bad "gateX6: a new send after the end was not refused as expired (rc=$rcX6 landed=$LANDED)"

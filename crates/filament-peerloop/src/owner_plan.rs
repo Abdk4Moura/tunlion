@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tunlion_objects::{DeviceKey, Grant, GrantVerb, Grantee, Kind, Object, Store, Target};
+use tunlion_objects::{DeviceKey, Grant, GrantVerb, Grantee, Hash, Kind, Object, Store, Target};
 
 use crate::access_store::{
     added_by_device, device_id, effective_now, hash_id, now_utc_secs, AddedItem, GrantRow, PersistentAccessStore,
@@ -38,16 +38,13 @@ pub fn keepable(o: &Object) -> bool {
 }
 
 /// Whether an item was already undone, so removal never offers it: a freeze
-/// an unfreeze names, a grant a revoke names, or a revoke or an unfreeze
-/// whose object the store does not hold. Pure.
-pub fn undone(store: &Store, it: &AddedItem) -> bool {
-    let names_it = |want: Kind| {
+/// an unfreeze names, a grant a counting revoke ended (`revoked`, from
+/// `access_store::grant_rows`: the engine's rule for whose revoke counts), or
+/// a revoke or an unfreeze whose object the store does not hold. Pure.
+pub fn undone(store: &Store, it: &AddedItem, revoked: &BTreeSet<Hash>) -> bool {
+    let unfrozen = || {
         store.iter().any(|(_, s)| {
-            let hit = |o: &Object| match (o, want) {
-                (Object::Unfreeze { freeze }, Kind::Unfreeze) => *freeze == it.name,
-                (Object::Revoke { grant }, Kind::Revoke) => *grant == it.name,
-                _ => false,
-            };
+            let hit = |o: &Object| matches!(o, Object::Unfreeze { freeze } if *freeze == it.name);
             match &s.object {
                 Object::Batch { items } => items.iter().any(|i| hit(&i.object)),
                 o => hit(o),
@@ -55,8 +52,8 @@ pub fn undone(store: &Store, it: &AddedItem) -> bool {
         })
     };
     match &it.object {
-        Object::Freeze { .. } => names_it(Kind::Unfreeze),
-        Object::Grant(_) => names_it(Kind::Revoke),
+        Object::Freeze { .. } => unfrozen(),
+        Object::Grant(_) => revoked.contains(&it.name),
         Object::Revoke { grant: h } | Object::Unfreeze { freeze: h } => store.named(h).is_none(),
         _ => false,
     }
@@ -92,6 +89,31 @@ pub fn needs_rank2(objects: &[Object]) -> bool {
     objects.iter().skip(1).any(|o| matches!(o, Object::Freeze { .. } | Object::Remove { .. }))
 }
 
+/// Whether `objects` hold a grant of an EXIT route (`0.0.0.0/0` or `::/0`),
+/// which only a rank-2 or rank-3 owner credential signs (a passkey, Touch ID
+/// or the recovery phrase), never the rank-1 owner key held in a file: an
+/// exit route captures everything the device sends, so a key that a copied
+/// file can yield must not be able to steer it. The receiving device refuses
+/// one signed below rank 2 as well (`mesh::route::decide_route`). An
+/// `Answer` approving an exit ask is that grant (REQ-EXIT: the request model
+/// counts it only at rank 2). Pure.
+pub fn needs_rank2_signer(objects: &[Object]) -> bool {
+    let exit = |g: &Grant| matches!(&g.verb, GrantVerb::Route(p) if p.is_exit());
+    objects.iter().any(|o| match o {
+        Object::Grant(g) | Object::Answer { scope: Some(g), .. } => exit(g),
+        _ => false,
+    })
+}
+
+/// Whether `grant` is signed by this device's own key rather than with owner
+/// proof: a grant on this device alone (`device_layer`), made with nothing
+/// else (`objects`, the grant and any group it makes). Never a route grant:
+/// the device that installs the route asks for an OWNER signature, because
+/// the router is the one whose claim needs proving. Pure.
+pub fn signs_as_device(grant: &Grant, device_layer: bool, objects: usize) -> bool {
+    device_layer && objects == 1 && !matches!(grant.verb, GrantVerb::Route(_))
+}
+
 /// This device and every device holding a live owner credential.
 pub fn protected_devices(ps: &PersistentAccessStore, me: &DeviceKey) -> BTreeSet<DeviceKey> {
     let clock = now_utc_secs();
@@ -116,15 +138,18 @@ pub fn protected_devices(ps: &PersistentAccessStore, me: &DeviceKey) -> BTreeSet
 
 
 /// The `Rename` the owner signs: `want` cleaned to a label, made distinct from
-/// every other device's name. None when no usable name is left. Pure over `taken`.
+/// every other device's name, dated after every rename of the device `store`
+/// holds ([`crate::access_store::next_rename_at`]). None when no usable name
+/// is left. Pure over `store` and `taken`.
 pub fn rename_object(
+    store: &Store,
     taken: &BTreeMap<[u8; 32], String>,
     device: [u8; 32],
     want: &str,
-    at: u64,
+    clock_now: u64,
 ) -> Option<Object> {
     let name = crate::access_store::unique_device_name(taken, &device, &crate::device_name::label(want)?);
-    Some(Object::Rename { device, name, at })
+    Some(Object::Rename { device, name, at: crate::access_store::next_rename_at(store, &device, clock_now) })
 }
 
 /// One item of a removal screen.
@@ -148,8 +173,13 @@ pub fn removal_items(
     device: &DeviceKey,
     keep: &[String],
 ) -> Vec<PlanItem> {
+    let revoked: BTreeSet<Hash> = crate::access_store::grant_rows(ps.store(), Some(me), ps.local_state(), now_utc_secs())
+        .into_iter()
+        .filter(|r| r.revoked)
+        .map(|r| r.name)
+        .collect();
     let items: Vec<AddedItem> =
-        added_by_device(ps.store(), device).into_iter().filter(|it| !undone(ps.store(), it)).collect();
+        added_by_device(ps.store(), device).into_iter().filter(|it| !undone(ps.store(), it, &revoked)).collect();
     let protected = protected_devices(ps, me);
     let keeps = plan_keep(&items, keep, device, &protected);
     items
@@ -376,6 +406,85 @@ pub fn find_grant<'a>(rows: &'a [GrantRow], input: &str) -> Result<&'a GrantRow,
 /// done: a second would change nothing and leave a redundant record. Pure.
 pub fn revoke_refusal(r: &GrantRow) -> Option<String> {
     r.revoked.then(|| format!("grant {} is already revoked; nothing was signed", &hash_id(&r.name)[..12]))
+}
+
+/// The live exit grants `new` replaces: when `new` is an exit route for one
+/// device, every other counting exit grant for that device (a device has one
+/// exit node). Pure.
+pub fn exit_grants_replaced<'a>(
+    rows: &'a [crate::access_store::GrantRow],
+    new: &tunlion_objects::Grant,
+) -> Vec<&'a crate::access_store::GrantRow> {
+    let is_exit = |g: &tunlion_objects::Grant| matches!(&g.verb, GrantVerb::Route(p) if p.is_exit());
+    if !is_exit(new) || !matches!(new.from, tunlion_objects::Grantee::Device(_)) {
+        return Vec::new();
+    }
+    rows.iter()
+        .filter(|r| r.counts() && is_exit(&r.grant) && r.grant.from == new.from)
+        .filter(|r| !(r.grant.target == new.target && r.grant.verb == new.verb))
+        .collect()
+}
+
+#[cfg(test)]
+mod exit_route_tests {
+    use super::*;
+    use tunlion_objects::Prefix;
+
+    fn route(cidr: &str) -> Object {
+        let (a, l) = cidr.split_once('/').unwrap();
+        Object::Grant(Grant {
+            accounts: None,
+            intro: None,
+            from: Grantee::All,
+            verb: GrantVerb::Route(Prefix::new(a.parse().unwrap(), l.parse().unwrap()).unwrap()),
+            target: Target::Device([1; 32]),
+            until: None,
+        })
+    }
+
+    /// An exit route captures everything a device sends: the owner key in a
+    /// file (rank 1) never signs one, anywhere it is offered.
+    #[test]
+    fn an_exit_route_grant_needs_a_rank_two_signer() {
+        assert!(needs_rank2_signer(&[route("0.0.0.0/0")]));
+        assert!(needs_rank2_signer(&[route("::/0")]));
+        assert!(needs_rank2_signer(&[route("192.168.1.0/24"), route("::/0")]));
+        assert!(!needs_rank2_signer(&[route("192.168.1.0/24")]));
+        assert!(!needs_rank2_signer(&[route("0.0.0.0/1"), route("128.0.0.0/1")]), "only the default route is an exit");
+        assert!(!needs_rank2_signer(&[]));
+    }
+
+    /// An approval of an exit ask is the exit grant: `tunlion requests
+    /// approve` signs it at rank 2 too (REQ-EXIT), a subnet's at any rank,
+    /// and a decline at any rank.
+    #[test]
+    fn an_answer_approving_an_exit_needs_a_rank_two_signer() {
+        let answer = |cidr: Option<&str>| Object::Answer {
+            request: [7; 32],
+            scope: cidr.map(|c| match route(c) {
+                Object::Grant(g) => g,
+                _ => unreachable!(),
+            }),
+        };
+        assert!(needs_rank2_signer(&[answer(Some("0.0.0.0/0"))]));
+        assert!(needs_rank2_signer(&[answer(Some("::/0"))]));
+        assert!(!needs_rank2_signer(&[answer(Some("192.168.1.0/24"))]));
+        assert!(!needs_rank2_signer(&[answer(None)]));
+    }
+
+    /// The router's own signature over a route grant is no proof to the
+    /// device that installs it, so a route grant always takes owner proof,
+    /// on the router too.
+    #[test]
+    fn a_route_grant_is_never_signed_by_the_device() {
+        let Object::Grant(r) = route("192.168.1.0/24") else { unreachable!() };
+        assert!(!signs_as_device(&r, true, 1));
+        let mut shell = r.clone();
+        shell.verb = GrantVerb::Use(tunlion_objects::Verb::Shell);
+        assert!(signs_as_device(&shell, true, 1), "this device's own grants still sign here");
+        assert!(!signs_as_device(&shell, false, 1));
+        assert!(!signs_as_device(&shell, true, 2), "a grant that makes a group takes owner proof");
+    }
 }
 
 #[cfg(test)]

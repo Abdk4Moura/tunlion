@@ -1,5 +1,5 @@
 //! Rules and groups on the phone: the same operations as the CLI's `rules`,
-//! `groups`, `group <g> add|remove|rename`, `grant`/`never` with `--preview`
+//! `groups`, `group <g> add|remove|rename|delete`, `grant`/`never` with `--preview`
 //! and `pending confirm|discard <name>`, answering in the same JSON
 //! (`filament_peerloop::access_contract`), so both apps read one contract.
 //! A change is signed by this phone's chip key behind its prompt, whose
@@ -39,7 +39,7 @@ fn group_names(ps: &PersistentAccessStore, me: &DeviceKey, now: u64) -> std::col
 
 /// How the phone names devices: the name the owner gave each (the one name
 /// every device shows), else this phone's record name, else the short key.
-fn namer<'a>(dir: &'a Path, ps: &PersistentAccessStore, me: &DeviceKey, now: u64) -> impl Fn(&DeviceKey) -> String + 'a {
+pub(crate) fn namer<'a>(dir: &'a Path, ps: &PersistentAccessStore, me: &DeviceKey, now: u64) -> impl Fn(&DeviceKey) -> String + 'a {
     let given = filament_peerloop::access_store::owner_given_names(ps.store(), Some(me), ps.local_state(), now);
     move |d: &DeviceKey| {
         given
@@ -94,6 +94,7 @@ pub(crate) fn rules(dir: &Path) -> Result<String, CoreError> {
             "name": name,
             "kind": kind.word(),
             "who": contract::who_json(&who, &l),
+            "exit": contract::verb_exit(&verb),
             "verb": verb,
             "on": contract::on_json(&on, &l),
             "until": until,
@@ -134,6 +135,8 @@ fn random16() -> [u8; 16] {
 /// `{"op":"never","who":..,"verb":..,"on":..}`,
 /// `{"op":"group_add"|"group_remove","group":{"id":<32 hex>}|{"name":<new>},"devices":[<64 hex>..]}`,
 /// `{"op":"group_rename","group":{"id":<32 hex>},"name":<new>}`,
+/// `{"op":"group_delete","group":{"id":<32 hex>}}` (every member out, every
+/// rule naming it revoked),
 /// `{"op":"revoke","name":<name or 6+ hex>}` (a grant, a never or an allowance),
 /// `{"op":"extend","name":<64 hex>,"until":<unix>}` (a grant again with a
 /// new end, and the old one revoked, in one signature).
@@ -179,7 +182,9 @@ fn plan(dir: &Path, ps: &PersistentAccessStore, me: &DeviceKey, now: u64, req: &
                     (g, l.group(&g), None)
                 }
                 (None, Some(n)) if add => {
-                    let taken = l.groups.iter().find(|(_, v)| v.as_str() == n).map(|(g, _)| *g);
+                    // A deleted group's name makes a new group, never the old one.
+                    let held = rules_view::held_groups(ps.store(), Some(me), ps.local_state(), now);
+                    let taken = l.groups.iter().find(|(g, v)| v.as_str() == n && held.contains(*g)).map(|(g, _)| *g);
                     match taken {
                         Some(g) => (g, n.to_string(), None),
                         None => {
@@ -210,6 +215,13 @@ fn plan(dir: &Path, ps: &PersistentAccessStore, me: &DeviceKey, now: u64, req: &
                 return Err(usage("a group's name: up to 64 characters, no spaces, no @ first, no * : or /"));
             }
             contract::plan_rename(ps.store(), Some(me), ps.local_state(), now, g, new, &l).map_err(usage)?
+        }
+        "group_delete" => {
+            let g = req["group"]["id"]
+                .as_str()
+                .and_then(filament_peerloop::access_store::parse_group_id)
+                .ok_or_else(|| usage("name the group by its id"))?;
+            contract::plan_delete(ps.store(), Some(me), ps.local_state(), now, g, &l.group(&g), &l).map_err(usage)?
         }
         "revoke" => {
             // A grant, a never or an allowance, by the name `rules` shows (or
@@ -457,6 +469,15 @@ mod tests {
         // A never, by selectors.
         let never = json!({"op": "never", "who": {"type": "device", "key": filament_peerloop::access_store::device_id(&pop)}, "verb": "shell", "on": {"type": "group", "id": servers}}).to_string();
         assert!(v(&preview(d, &never).unwrap())["loses"].as_array().unwrap().iter().any(|c| c["device"] == "pop-os"));
+        // A delete: every member out and the rule naming it revoked, behind
+        // one prompt; then the group is not listed.
+        let del = json!({"op": "group_delete", "group": {"id": servers}}).to_string();
+        let p = v(&preview(d, &del).unwrap());
+        assert_eq!(p["sentence"], "Delete hosts: dovm, pop-os leave it; the rule \"everyone may open a shell on hosts\" is revoked");
+        assert!(p["loses"].as_array().unwrap().iter().any(|c| c["verb"] == "shell" && c["on"] == "dovm"), "{p}");
+        apply(d, &del, &chip).unwrap();
+        let g = v(&groups(d).unwrap());
+        assert!(g["groups"].as_array().unwrap().iter().all(|r| r["id"] != servers.as_str()), "{g}");
         // A bad request is a usage error, not a signature.
         assert!(matches!(preview(d, r#"{"op":"grant","who":{"type":"group","name":"servers"}}"#), Err(CoreError::Usage(_))));
     }

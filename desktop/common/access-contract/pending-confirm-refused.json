@@ -1,0 +1,1 @@
+{"error":{"code":"denied","exit":4,"message":"refused: without a terminal, this owner action needs the owner key on this device (Touch ID, Windows Hello, or the OS password), and this device holds none that counts here; run the command at its terminal"},"ok":false,"verb":"pending"}

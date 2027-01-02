@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 pub(crate) use filament_peerloop::pair_host::{
-    default_device_ceiling, own_device_question, AnswerStep, EnrolOfferInputs, OfferStep,
+    ask_channel, confirm_event, default_device_ceiling, own_device_question, AnswerStep, AskChannel, AskFacts, EnrolOfferInputs, OfferStep,
 };
 
 /// Store an owner-signed enrolment received over the pairing ceremony.
@@ -157,8 +157,42 @@ pub(crate) fn enrol_with_groups(enrol: tunlion_objects::Object, groups: Vec<tunl
 /// means), the code is withdrawn.
 pub(crate) static FOR_PROGRAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-static STDIN_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static STDIN_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Read the stdin a program holds (`add --via code --json`) through the
+/// process's one reader ([`crate::program_stdin`]): its end (the window
+/// closed, crashed or was killed) withdraws the code, so no code outlives
+/// the screen that shows it; `PERSON_HERE` says a person answers there;
+/// answer lines go to [`ask_program`].
+fn watch_program_stdin() {
+    crate::program_stdin::start();
+}
+
+/// Where this run asks "is this one of your devices?": the one decision
+/// ([`ask_channel`]) over this process's terminal, `--json` and the program
+/// holding its stdin.
+fn ask_channel_here() -> AskChannel {
+    ask_channel(AskFacts {
+        app_screen: false,
+        json: crate::exit_codes::json_mode(),
+        terminal: interactive_allowed(),
+        program_has_person: crate::program_stdin::heard().person_here(),
+    })
+}
+
+/// Ask the program's person: the `confirm` event on stdout, then the first
+/// answer line on stdin given after it. A stdin that ends first is a no. A
+/// yes is their consent to the enrolment ([`crate::consent::ask_program`]).
+fn ask_program(name: &str, key: &[u8; 32]) -> Option<crate::consent::Consent> {
+    answer_or_say(crate::consent::ask_program(|| ui::json_event(&confirm_event(name, key))))
+}
+
+/// A question's answer; a refusal to ask (a remote session) is said and is
+/// a no.
+fn answer_or_say(asked: anyhow::Result<Option<crate::consent::Consent>>) -> Option<crate::consent::Consent> {
+    asked.unwrap_or_else(|e| {
+        ui::say(&format!("  {e:#}"));
+        None
+    })
+}
 
 /// The `--json` result word for how a code pairing ended, for the program
 /// that showed the code: `member` (certified here, or already this owner's),
@@ -169,6 +203,7 @@ static STDIN_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 pub(crate) fn outcome_word(o: &EnrolOutcome, owner_asked_own: bool, certified_here: bool, already_same_owner: bool) -> Option<&'static str> {
     match o {
         EnrolOutcome::Fine if certified_here || already_same_owner => Some("member"),
+        EnrolOutcome::OwnerDeclined => Some("declined"),
         EnrolOutcome::Fine if owner_asked_own => Some("external"),
         EnrolOutcome::Fine | EnrolOutcome::DeviceNoAnswer => Some("paired"),
         EnrolOutcome::OwnerBrowserNotFleet => Some("browser"),
@@ -309,6 +344,10 @@ const ENROL_OFFER_WAIT: Duration = Duration::from_secs(20);
 pub(crate) enum EnrolOutcome {
     /// Nothing to report: enrolled, already the same owner's, or never asked.
     Fine,
+    /// OWNER SIDE: the person here answered no to "is this one of your
+    /// devices?": nothing signed, the pairing kept. Their choice, said as
+    /// theirs, never as another owner's device.
+    OwnerDeclined,
     /// OWNER SIDE, asked for one of its devices: the peer did not become one.
     OwnerNotEnrolled { offer_seen: bool, failed_proof: bool },
     /// OWNER SIDE, asked for one of its devices, but the peer identified itself
@@ -328,6 +367,8 @@ pub(crate) enum EnrolOutcome {
 #[derive(Debug, Clone)]
 pub(crate) struct EnrolOutcomeInputs {
     pub owner_asked_own: bool,
+    /// The person here answered no to the own-device question.
+    pub person_declined: bool,
     pub certified_here: bool,
     pub already_same_owner: bool,
     pub peer_presented_cert: bool,
@@ -349,6 +390,9 @@ pub(crate) struct EnrolOutcomeInputs {
 /// Pure. A peer that already holds another identity is the EXTERNAL notice's
 /// case (`external_notice_applies`), not this one.
 pub(crate) fn enrolment_outcome(i: EnrolOutcomeInputs) -> EnrolOutcome {
+    if i.person_declined && !i.certified_here {
+        return EnrolOutcome::OwnerDeclined;
+    }
     if i.owner_asked_own && !i.certified_here && !i.already_same_owner && (!i.peer_presented_cert || i.peer_is_browser) {
         // A browser holds a device key but cannot join a fleet (design
         // section 12), so it never offers one for enrolment: that is its
@@ -391,7 +435,7 @@ pub(crate) fn says_one_of_your_devices(outcome: &EnrolOutcome, certified_or_join
 /// pair is short (design section 12: a browser holds no long-lived
 /// membership), and an outsider's pair ends by default (section 3, rule 4).
 pub(crate) const BROWSER_PAIR_LIFETIME: u64 = 24 * 3600;
-pub(crate) const OUTSIDER_PAIR_LIFETIME: u64 = 24 * 3600;
+pub(crate) const OUTSIDER_PAIR_LIFETIME: u64 = crate::let_in::PERSON_PAIR_SECS;
 
 /// Record a pairing by code in this device's access store: a `Pair` for
 /// `subject` and a grant for each capability in `allowed` that names one,
@@ -525,6 +569,11 @@ fn report_enrolment_outcome(o: &EnrolOutcome, peer: &crate::device_names::Device
     use filament_pair::pair_words::{browser_paired, shortfall_words, Shortfall};
     let shortfall = match o {
         EnrolOutcome::Fine => return None,
+        // The person's own no: said in the one outcome wording, not a failure.
+        EnrolOutcome::OwnerDeclined => {
+            ui::say(&format!("  {}", crate::let_in::code_outcome(Some("declined"), &peer.shown()).1));
+            return None;
+        }
         EnrolOutcome::OwnerBrowserNotFleet => {
             // A browser pairing is a success: what it is and what it is not, in one line.
             ui::say(&format!("  {}", browser_paired(&peer.shown())));
@@ -565,28 +614,27 @@ pub(crate) fn plain_caps(caps: &[String]) -> String {
     }
 }
 
-/// The line under the code that says what the other device becomes. Pure.
+/// The line under the code that says what the other device becomes. None for
+/// one of the owner's own devices: the line above the code said so
+/// (`render::wording_own_device_intro`). Pure.
 pub(crate) fn code_screen_promise(
     name: Option<&str>,
     will_certify: bool,
     for_person: bool,
     owner_can_ask: bool,
-    caps: &[String],
-) -> String {
+) -> Option<String> {
+    if will_certify {
+        return None;
+    }
     let who = name.map(|n| ui::paint(ui::Tone::Bold, n)).unwrap_or_else(|| "The device that joins".to_string());
-    let (head, detail) = if will_certify {
-        (
-            format!("{who} will be one of {} devices", ui::paint(ui::Tone::Bold, "YOUR")),
-            format!("certified with your owner key \u{b7} it may {}", plain_caps(caps)),
-        )
-    } else if for_person {
+    let (head, detail) = if for_person {
         (format!("{who} will be a person's device, not one of yours"), "you can send each other files".to_string())
     } else if owner_can_ask {
         (format!("{who} will be paired"), "you can send each other files \u{b7} if it is yours, you will be asked here".to_string())
     } else {
         (format!("{who} will be paired"), "you can send each other files".to_string())
     };
-    format!("  {head}\n  {}", ui::paint(ui::Tone::Dim, &detail))
+    Some(format!("  {head}\n  {}", ui::paint(ui::Tone::Dim, &detail)))
 }
 
 /// One step of a pairing, as `  ✓ Step`. Pure.
@@ -675,25 +723,21 @@ fn seal_mesh_enrol_grant(
     k: &[u8],
     dpub: [u8; 32],
     enrol_ttl: Option<u64>,
-    already_confirmed: bool,
+    // The person's yes to this device (at the terminal or the program), the
+    // consent the new Enrol is signed with. None for a device a person
+    // already enrolled: the mesh and a certificate are delivered and nothing
+    // new is signed.
+    consent: Option<crate::consent::Consent>,
     // The name the owner confirmed for the device: it goes into the signed Enrol.
     name: Option<&str>,
-    // False for a device a person already enrolled: the mesh and a certificate
-    // are delivered and nothing new is signed.
-    sign: bool,
 ) -> anyhow::Result<Value> {
+    let sign = consent.is_some();
     let config_dir = crate::settings::config_dir();
     let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
     let mut ps = crate::owner_proof::open_initialized_store(&config_dir, verifier.clone())?;
     let until = enrol_ttl.map(|ttl| filament_peerloop::access_store::now_utc_secs().saturating_add(ttl));
-    let mut auth = crate::cli_def::OwnerAuthArgs::default();
-    if matches!(
-        filament_peerloop::owner_authority::owner_authority(&config_dir),
-        filament_peerloop::owner_authority::OwnerAuthority::OwnerDevice
-    ) {
-        auth.owner_device = true;
-    }
-    let signer = TerminalEnrolSigner { config_dir: &config_dir, auth, confirmed: already_confirmed, verifier };
+    let auth = crate::cli_def::OwnerAuthArgs::default();
+    let signer = TerminalEnrolSigner { config_dir: &config_dir, auth, consent: std::sync::Mutex::new(consent), verifier };
     let enrol_obj = match sign {
         true => {
             let enrol = crate::device_names::enrol_named(dpub, until, name.unwrap_or_default());
@@ -720,12 +764,13 @@ fn seal_mesh_enrol_grant(
     )
 }
 
-/// The terminal's way to prove the owner for the one enrolment: the ceremony's
+/// The CLI's way to prove the owner for the one enrolment: the ceremony's
 /// own signer (owner-device key, Touch ID or passkey), then the counter it moved.
 struct TerminalEnrolSigner<'a> {
     config_dir: &'a std::path::Path,
     auth: crate::cli_def::OwnerAuthArgs,
-    confirmed: bool,
+    /// The person's yes, taken by the one signature it consents to.
+    consent: std::sync::Mutex<Option<crate::consent::Consent>>,
     verifier: tunlion_owner_proof::OwnerVerifier,
 }
 
@@ -735,14 +780,18 @@ impl filament_peerloop::pair_host::EnrolSigner for TerminalEnrolSigner<'_> {
         ps: &mut filament_peerloop::access_store::PersistentAccessStore,
         enrol: tunlion_objects::Object,
     ) -> anyhow::Result<()> {
-        let (signed, counter_update) = crate::owner_ceremony::sign_blocking(
-            self.config_dir,
-            ps,
-            enrol,
-            &self.auth,
-            crate::owner_ceremony::Proof { confirmed: self.confirmed, owner_key: true, touchid: true },
-            &self.verifier,
-        )?;
+        let given = self.consent.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let (signed, counter_update) = match given {
+            Some(c) => crate::owner_ceremony::sign_after_yes(self.config_dir, ps, enrol, &self.auth, &self.verifier, c)?,
+            None => crate::owner_ceremony::sign_blocking(
+                self.config_dir,
+                ps,
+                enrol,
+                &self.auth,
+                crate::owner_ceremony::Proof { given: None, owner_key: true, touchid: true },
+                &self.verifier,
+            )?,
+        };
         crate::owner_proof::persist_counter_update(self.config_dir, counter_update)?;
         ps.insert_signed(&signed)?;
         // The Enrol is in the store, written by this process and not by the
@@ -842,12 +891,15 @@ pub(crate) fn ending_done_line(peer: &crate::device_names::DeviceAddr, this_devi
 
 /// Ask at the owner device whether to add the peer: its name and full key, then
 /// `Add it? [y/N]`. Enter alone, Esc and Ctrl-C mean No.
-fn ask_is_own_device(name: &str, key: &[u8; 32]) -> bool {
+fn ask_is_own_device(name: &str, key: &[u8; 32]) -> Option<crate::consent::Consent> {
+    if let Err(e) = crate::consent::refuse_remote() {
+        return answer_or_say(Err(e));
+    }
     ui::say("");
     for (i, line) in own_device_question(name, key).iter().enumerate() {
         ui::say(&if i == 0 { format!("  {}", ui::paint(ui::Tone::Bold, line)) } else { format!("  {}", ui::paint(ui::Tone::Dim, line)) });
     }
-    crate::owner_proof::confirm_yes_no("  Add it? [y/N]: ", false).unwrap_or(false)
+    crate::consent::at_terminal("  Add it? [y/N]: ", false).unwrap_or(None)
 }
 
 pub(crate) fn invitation_not_a_code_msg() -> String {
@@ -1322,7 +1374,7 @@ async fn pair_with_purpose(
     if internal {
         if code.is_none() {
             let requested = if posture.is_empty() { default_device_ceiling() } else { posture.clone() };
-            crate::enrollment_review::show(identity::enrollment::Relationship::OwnDevice, &requested);
+            crate::enrollment_review::show_named(identity::enrollment::Relationship::OwnDevice, &requested, name.as_deref());
         }
         match filament_peerloop::owner_authority::owner_authority(&crate::settings::config_dir()) {
             filament_peerloop::owner_authority::OwnerAuthority::Bootstrap => {
@@ -1543,7 +1595,7 @@ async fn pair_with_purpose(
     let mut enrol_deadline: Option<Instant> = None;
     // OWNER SIDE of "Is <device> one of your devices?": the question in flight
     // (off the event loop), and the offer it is about (peer sid, device key).
-    let mut own_prompt: Option<tokio::task::JoinHandle<bool>> = None;
+    let mut own_prompt: Option<tokio::task::JoinHandle<Option<crate::consent::Consent>>> = None;
     let mut host = filament_peerloop::pair_host::OwnDeviceHost::default();
     // After a "yes": the device must say it stored the certificate before our
     // record says it is ours.
@@ -1573,6 +1625,8 @@ async fn pair_with_purpose(
     let certless_at_start = !existing_owner_authority_here();
     let mut offer_resend_at: Option<Instant> = None;
     let mut enrol_declined = false;
+    // The person here answered no to "is this one of your devices?".
+    let mut person_declined = false;
     // OWNER SIDE: the operator asked for one of its devices, so a certless
     // peer's offer is waited for, and its absence is reported, never silent.
     let mut offer_seen = false;
@@ -1723,7 +1777,8 @@ async fn pair_with_purpose(
         }
         // The owner answered the question (owner side, see `enrol-offer`).
         if own_prompt.as_ref().is_some_and(|h| h.is_finished()) {
-            let yes = own_prompt.take().expect("checked").await.unwrap_or(false);
+            let consent = own_prompt.take().expect("checked").await.unwrap_or(None);
+            let yes = consent.is_some();
             match host.on_answer(yes, owner_authority_here()) {
                 AnswerStep::Sign(job) => {
                     let k_vec = cer.k().map(|k| k.to_vec()).expect("a confirmed ceremony holds its session key");
@@ -1731,11 +1786,14 @@ async fn pair_with_purpose(
                     crate::render::own_device_waiting(&shown);
                     enrolling_name = Some(shown);
                     mesh_enrol_task = Some(tokio::task::spawn_blocking(move || {
-                        let res = seal_mesh_enrol_grant(&k_vec, job.device, enrol_ttl, job.asked, job.name.as_deref(), job.asked);
+                        let res = seal_mesh_enrol_grant(&k_vec, job.device, enrol_ttl, consent.filter(|_| job.asked), job.name.as_deref());
                         (job.to, job.device, default_device_ceiling(), job.wait_ack, res)
                     }));
                 }
                 AnswerStep::Decline(decline) => {
+                    // A yes declines only when the owner key is gone: that is
+                    // not the person's no.
+                    person_declined = !yes;
                     if let Some(to) = pake_peer.clone() {
                         sio.emit("signal", json!({ "to": to, "data": decline })).await.ok();
                     }
@@ -1908,6 +1966,9 @@ async fn pair_with_purpose(
                         if issued_mesh_enrol.is_some() {
                             peer_identity_cert = None;
                         }
+                        // A removed device's leftover record holds no name:
+                        // the device this ceremony records under it gets its own.
+                        crate::device_names::release_removed_name(&n).context("release a removed device's record")?;
                         if peer_identity_cert.is_none() {
                             ui::debug("pair: completing without the peer's certificate");
                             if issued_mesh_enrol.is_none() {
@@ -2101,6 +2162,7 @@ async fn pair_with_purpose(
                         let owner_asked_own = internal && owner_authority_here();
                         let outcome = enrolment_outcome(EnrolOutcomeInputs {
                             owner_asked_own,
+                            person_declined,
                             certified_here,
                             already_same_owner: same_person || same_identity_member,
                             peer_presented_cert: peer_identity_cert.is_some(),
@@ -2339,7 +2401,7 @@ async fn pair_with_purpose(
             poll_interval
         };
         let ev = tokio::time::timeout(poll_interval, rx.recv()).await;
-        if STDIN_CLOSED.load(std::sync::atomic::Ordering::Relaxed) {
+        if crate::program_stdin::heard().closed() {
             let _ = sio.disconnect().await;
             bail!("the program showing the code went away (its pipe closed), so the code ended; the server frees it at its timeout");
         }
@@ -2386,14 +2448,8 @@ async fn pair_with_purpose(
                 // The program showing the code holds our stdin: its end
                 // (the window closed, crashed or was killed) withdraws the
                 // code, so no code outlives the screen that shows it.
-                if for_program && crate::platform::stdin_is_pipe() && !STDIN_WATCHED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    std::thread::spawn(|| {
-                        use std::io::Read;
-                        let mut sink = [0u8; 256];
-                        let mut stdin = std::io::stdin();
-                        while matches!(stdin.read(&mut sink), Ok(n) if n > 0) {}
-                        STDIN_CLOSED.store(true, std::sync::atomic::Ordering::Relaxed);
-                    });
+                if for_program {
+                    watch_program_stdin();
                 }
                 ui::clipboard(&full);
                 ui::say("");
@@ -2406,24 +2462,24 @@ async fn pair_with_purpose(
                 // this open. Everything else fits on one dim line.
                 // What the other device will BECOME, before anyone types the
                 // code: the wrong outcome must not be the easy one to miss.
-                let caps = if posture.is_empty() { default_device_ceiling() } else { posture.clone() };
                 if temporary.is_some() && creator {
                     // Temporary access pairs nothing: the guest gets the scope
                     // reviewed above, and a browser can redeem the code too.
                     ui::say("  Whoever enters this code gets only what is listed above.");
                     ui::say(&format!("  On the other device: tunlion join, or enter it at {}",
                         crate::access_ui::terminal_label(server.trim_start_matches("https://").trim_end_matches('/'))));
+                    ui::say("  Enter this code there. Keep this window open.");
                 } else {
-                    ui::say(&code_screen_promise(
+                    if let Some(promise) = code_screen_promise(
                         petname.as_deref(),
                         internal && owner_authority_here(),
                         FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed),
-                        owner_authority_here() && interactive_allowed(),
-                        &caps,
-                    ));
-                    ui::say("  On the other device: tunlion join");
+                        owner_authority_here() && ask_channel_here().can_ask(),
+                    ) {
+                        ui::say(&promise);
+                    }
+                    ui::say(crate::render::wording_code_where());
                 }
-                ui::say("  Enter this code there. Keep this window open.");
                 if internal && temporary.is_none() {
                     ui::say(&ui::paint(ui::Tone::Dim, &format!("  or open https://tunlion.net/j#{full}")));
                 }
@@ -2437,11 +2493,9 @@ async fn pair_with_purpose(
                     ui::Tone::Dim,
                     &if let Some(session) = temporary.as_ref().filter(|_| creator) {
                         format!("  {}", session.code_window_line())
-                    } else if quick && !internal {
-                        // Your own device joins only by code (`add_for::own_device_file_refusal`).
-                        "  works once \u{b7} 10 min \u{b7} not both here? tunlion add --via file".to_string()
                     } else {
-                        "  works once \u{b7} 10 min \u{b7} or scan it in the Tunlion app".to_string()
+                        // Your own device joins only by code (`add_for::own_device_file_refusal`).
+                        crate::render::wording_code_lifetime(quick && !internal).to_string()
                     },
                 ));
                 // The same code is visible on the LAN while it is on screen,
@@ -2682,17 +2736,15 @@ async fn pair_with_purpose(
                         ),
                         _ => None,
                     };
-                    let who = petname
-                        .clone()
-                        .or_else(|| conn.link(&from).map(|l| l.name.clone()))
-                        .unwrap_or_else(|| "this device".to_string());
+                    let announced = conn.link(&from).map(|l| l.name.clone()).unwrap_or_else(|| "this device".to_string());
+                    let (who, _) = crate::device_names::joiner_name(petname.as_deref(), &announced);
                     let inputs = EnrolOfferInputs {
                         owner_here: authority_here,
                         operator_said_own: internal,
                         operator_said_person: FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed),
                         offer_opened: opened.is_some(),
                         peer_can_hold: data["hold"].as_bool() == Some(true),
-                        can_ask: interactive_allowed() && !crate::exit_codes::json_mode(),
+                        can_ask: ask_channel_here().can_ask(),
                         already_asked: issued_mesh_enrol.is_some(),
                         key_expected: opened.is_some_and(|d| expect_keys.contains(&d)),
                         already_enrolled: opened.is_some_and(|d| authority_here && device_enrolled_here(&d)),
@@ -2711,7 +2763,10 @@ async fn pair_with_purpose(
                             let caps: Vec<String> =
                                 if posture.is_empty() { default_device_ceiling() } else { posture.clone() };
                             mesh_enrol_task = Some(tokio::task::spawn_blocking(move || {
-                                let res = seal_mesh_enrol_grant(&k_vec, job.device, enrol_ttl, job.asked, job.name.as_deref(), job.asked);
+                                // Nobody was asked here (a device already
+                                // enrolled): nothing new is signed.
+                                debug_assert!(!job.asked);
+                                let res = seal_mesh_enrol_grant(&k_vec, job.device, enrol_ttl, None, job.name.as_deref());
                                 (job.to, job.device, caps, job.wait_ack, res)
                             }));
                         }
@@ -2719,6 +2774,12 @@ async fn pair_with_purpose(
                             // No person here: sign nothing. The Enrol, with the
                             // name the device gave itself, waits for `pending
                             // confirm`; the device joins when it is confirmed.
+                            // From a remote session nothing is queued either, as
+                            // the ceremony refuses there: the device is told no.
+                            if let Err(e) = crate::consent::refuse_remote() {
+                                sio.emit("signal", json!({ "to": from, "data": frame })).await.ok();
+                                return Err(e);
+                            }
                             let me = crate::overlay::overlay_pubkey_bytes()?;
                             // The end the operator gave (`--expires`) is part of
                             // what is queued: confirmed later, the device is still
@@ -2747,7 +2808,12 @@ async fn pair_with_purpose(
                             // question runs off the event loop so the link stays
                             // serviced while it is on screen.
                             sio.emit("signal", json!({ "to": from, "data": hold })).await.ok();
-                            own_prompt = Some(tokio::task::spawn_blocking(move || ask_is_own_device(&who, &dpub)));
+                            let channel = ask_channel_here();
+                            own_prompt = Some(tokio::task::spawn_blocking(move || match channel {
+                                AskChannel::Terminal => ask_is_own_device(&who, &dpub),
+                                AskChannel::Program => ask_program(&who, &dpub),
+                                AskChannel::AppScreen | AskChannel::Nobody => None,
+                            }));
                         }
                         // Refused, or not ours to decide. ALWAYS answer an offer,
                         // even to refuse it: silence makes the other side wait
@@ -2760,7 +2826,7 @@ async fn pair_with_purpose(
                             }
                             // `add --for device` with no person at a terminal: say whose
                             // key this was, so the script can name it and run again.
-                            if let (Some(dpub), true) = (opened, internal && authority_here && !interactive_allowed()) {
+                            if let (Some(dpub), true) = (opened, internal && authority_here && !ask_channel_here().can_ask()) {
                                 ui::say(&format!(
                                     "  a device offered {} and nothing was signed (no person here): run again with --expect-key {} to queue it for `tunlion pending confirm`",
                                     crate::pending_view::fingerprint_long(&dpub),
@@ -3015,10 +3081,11 @@ async fn pair_with_purpose(
                 // one command (`devices rename`), which the success line names.
                 // Only from the ceremony's partner: in a shared room the first
                 // link up can be a bystander (see `partner_for`).
-                if petname.is_none() && !prompted && pake_peer.as_deref() == Some(pid.as_str()) {
+                if !prompted && pake_peer.as_deref() == Some(pid.as_str()) {
                     prompted = true;
-                    petname = Some(display.clone());
-                    named_by_default = true;
+                    let (n, by_default) = crate::device_names::joiner_name(petname.as_deref(), &display);
+                    petname = Some(n);
+                    named_by_default = by_default;
                 }
             }
             Ev::StdinLine(line) => {
@@ -3586,6 +3653,7 @@ mod enrol_flow_tests {
     fn out() -> EnrolOutcomeInputs {
         EnrolOutcomeInputs {
             owner_asked_own: false,
+            person_declined: false,
             certified_here: false,
             already_same_owner: false,
             peer_presented_cert: false,
@@ -3683,6 +3751,14 @@ mod enrol_flow_tests {
         // Already the same owner's, or another identity (the EXTERNAL notice).
         assert_eq!(enrolment_outcome(EnrolOutcomeInputs { owner_asked_own: true, already_same_owner: true, ..out() }), EnrolOutcome::Fine);
         assert_eq!(enrolment_outcome(EnrolOutcomeInputs { owner_asked_own: true, peer_presented_cert: true, ..out() }), EnrolOutcome::Fine);
+        // The person's no: their choice, whatever the device holds; never
+        // "another owner's" (external) and never a failed enrolment.
+        for cert in [false, true] {
+            let o = enrolment_outcome(EnrolOutcomeInputs { owner_asked_own: true, person_declined: true, peer_presented_cert: cert, offer_seen: true, ..out() });
+            assert_eq!(o, EnrolOutcome::OwnerDeclined);
+            assert_eq!(outcome_word(&o, true, false, false), Some("declined"));
+            assert!(report_enrolment_outcome(&o, &crate::device_names::DeviceAddr::new("pixel")).is_none());
+        }
         // Device side.
         assert_eq!(enrolment_outcome(EnrolOutcomeInputs { offered_here: true, ..out() }), EnrolOutcome::DeviceNoAnswer);
         assert_eq!(enrolment_outcome(EnrolOutcomeInputs { offered_here: true, declined: true, ..out() }), EnrolOutcome::Fine);
@@ -3783,21 +3859,28 @@ mod enrol_flow_tests {
 
     #[test]
     fn the_code_screen_says_what_the_device_will_become() {
-        let caps = default_device_ceiling();
-        let own = ui::strip_ansi(&code_screen_promise(Some("studio"), true, false, true, &caps));
-        assert!(own.contains("studio will be one of YOUR devices"), "{own}");
-        assert!(own.contains("send you files"), "{own}");
-        assert!(!own.contains("shared folder"), "mount is not in the default: {own}");
-        let person = code_screen_promise(None, false, true, true, &caps);
+        // One of your own devices: the intro above the code said it, once.
+        assert!(code_screen_promise(Some("studio"), true, false, true).is_none());
+        let intro = ui::strip_ansi(&crate::render::wording_own_device_intro(Some("studio"), &default_device_ceiling()));
+        assert!(intro.contains("Adding studio as one of your own devices"), "{intro}");
+        assert!(intro.contains("send you files"), "{intro}");
+        assert!(!intro.contains("shared folder"), "mount is not in the default: {intro}");
+        let person = code_screen_promise(None, false, true, true).unwrap();
         assert!(person.contains("a person's device, not one of yours"), "{person}");
-        let plain = code_screen_promise(None, false, false, true, &caps);
+        let plain = code_screen_promise(None, false, false, true).unwrap();
         assert!(plain.contains("you will be asked here"), "{plain}");
-        let member = code_screen_promise(None, false, false, false, &caps);
+        let member = code_screen_promise(None, false, false, false).unwrap();
         assert!(!member.contains("asked"), "{member}");
-        for s in [own, person, plain, member] {
+        let once = crate::render::wording_code_lifetime(false);
+        assert!(once.contains("works once, for 10 minutes"), "{once}");
+        for s in [&intro, &person, &plain, &member] {
             assert!(!s.contains('\u{2014}'), "no em dashes: {s}");
         }
+        for s in [intro.as_str(), crate::render::wording_code_where(), once, crate::render::wording_code_lifetime(true)] {
+            assert!(!s.contains('\u{2014}') && !s.contains('\u{b7}'), "no em dashes or dots: {s}");
+        }
     }
+
 
     #[test]
     fn capabilities_read_as_words() {
@@ -4022,6 +4105,7 @@ mod browser_key_tests {
     fn a_browser_with_its_key_is_still_not_a_fleet_device() {
         let out = enrolment_outcome(EnrolOutcomeInputs {
             owner_asked_own: true,
+            person_declined: false,
             certified_here: false,
             already_same_owner: false,
             peer_presented_cert: true,

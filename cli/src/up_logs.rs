@@ -277,6 +277,10 @@ pub(crate) async fn up_cmd(
                  To keep receiving in the background now: tunlion up --detach",
             ));
         }
+        // A system service an earlier release installed where this host has
+        // no system tier (macOS's root LaunchDaemon) is a second daemon under
+        // another identity: retired before the user service is (re)installed.
+        platform::retire_stale_system_service(caps);
         let exe = std::env::current_exe()?;
         // Install the platform's kernel-overlay right first, so the service's
         // first start already finds it (macOS helper, Linux cap + polkit).
@@ -360,15 +364,21 @@ pub(crate) async fn up_cmd(
         // too: `--userspace`, `--no-relay`, `--name-as`, `--shell-program` and
         // the rest used to pass as "same settings" whenever the shell posture
         // matched, and were silently not applied.
-        let verdict = already_up_verdict(&launch, running.as_ref());
+        // No answer leaves the settings unknown (`AlreadyUp::Unknown`), never
+        // read as "the same" or "different".
+        let verdict = already_up_verdict(&launch, running.answered());
         // No settings back is not "different settings": a daemon whose loop is
         // wedged cannot answer at all, and calling that a conflict sent a
         // tester after flags instead of the stall. Ask once more whether it
         // answers ANYTHING; a silent one is reported as not responding.
-        let responding = if running.is_some() {
-            Some(true)
-        } else {
-            crate::ctl::daemon_responds(UP_RESPONSE_WAIT).await
+        let responding = match running {
+            crate::ctl::DaemonReply::Answered(_) => Some(true),
+            crate::ctl::DaemonReply::Refused(_) | crate::ctl::DaemonReply::NoAnswer(_) => {
+                match crate::ctl::daemon_responds(UP_RESPONSE_WAIT).await {
+                    crate::ctl::DaemonReply::Answered(()) => Some(true),
+                    crate::ctl::DaemonReply::Refused(_) | crate::ctl::DaemonReply::NoAnswer(_) => Some(false),
+                }
+            }
         };
         if !headless && responding == Some(false) {
             let mut restart_flags = vec!["--detach".to_string()];
@@ -395,12 +405,19 @@ pub(crate) async fn up_cmd(
             let mut restart_flags = vec!["--detach".to_string()];
             restart_flags.extend(daemon_argv.iter().skip(1).cloned());
             let restart = restart_command(&restart_flags);
-            let detail = match (&verdict, running.as_ref()) {
+            let detail = match (&verdict, &running) {
                 (AlreadyUp::LaunchDiffers(diffs), _) => format!(
                     "this `up` asked for {}. Your flags were NOT applied.",
                     diffs.join(", ")
                 ),
-                _ => "it did not report its settings, so the flags you gave may not be in effect. Your flags were NOT applied.".to_string(),
+                (_, crate::ctl::DaemonReply::NoAnswer(why)) => format!(
+                    "it gave no answer ({}), so the flags you gave may not be in effect. Your flags were NOT applied.",
+                    why.sentence()
+                ),
+                (_, crate::ctl::DaemonReply::Refused(why)) => format!(
+                    "it refused to report its settings ({why}), so the flags you gave may not be in effect. Your flags were NOT applied."
+                ),
+                (_, crate::ctl::DaemonReply::Answered(_)) => "it did not report its settings, so the flags you gave may not be in effect. Your flags were NOT applied.".to_string(),
             };
             ui::problem(
                 &format!("a daemon is already running (pid {pid}) with different settings"),
@@ -783,13 +800,11 @@ pub(crate) fn pidfile_is_young() -> bool {
 /// So a daemon whose pidfile is younger than DAEMON_START_GRACE is asked again
 /// until it answers or the grace runs out; an old daemon that does not answer
 /// is still reported as not answering, at once.
-async fn running_daemon_status(pid: u32) -> Option<serde_json::Value> {
+async fn running_daemon_status(pid: u32) -> crate::ctl::DaemonReply<serde_json::Value> {
     loop {
-        if let Some(st) = crate::ctl::try_cap_status().await {
-            return Some(st);
-        }
-        if !pidfile_is_young() || daemon_alive() != Some(pid) {
-            return None;
+        let reply = crate::ctl::try_cap_status().await;
+        if matches!(reply, crate::ctl::DaemonReply::Answered(_)) || !pidfile_is_young() || daemon_alive() != Some(pid) {
+            return reply;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }

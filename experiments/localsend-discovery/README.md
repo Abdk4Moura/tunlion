@@ -1,7 +1,7 @@
-# Tunlion Local — offline LAN discovery (spike)
+# Tunlion Local: offline LAN discovery (spike)
 
 **Experiment, not production.** A sketch of how Tunlion could discover peers
-on the same WiFi with **no internet and no signaling server at all** — the model
+on the same WiFi with **no internet and no signaling server at all**: the model
 LocalSend / Syncthing / Tailscale use.
 
 ## Why a native helper?
@@ -25,7 +25,7 @@ process on each device. This is that process, in dependency-free Node.
 
 - **Presence:** each helper multicasts a tiny `{id, name, http}` datagram every
   2s and listens for everyone else's, expiring peers after 6s. TTL=1 keeps it on
-  the local link — it never routes off the LAN.
+  the local link: it never routes off the LAN.
 - **Bridge:** it serves whoever it found at `http://127.0.0.1:53317/peers`
   (loopback only). The Tunlion web app polls that and lights up LAN devices
   even offline. `useTunlion()` already probes this and exposes `localHelper`.
@@ -65,6 +65,6 @@ offline you'd add, on top of the discovered `addr`/`http`:
 ## Caveats
 
 - Many corporate/guest WiFis block multicast and client-to-client traffic
-  (AP isolation) — discovery silently finds nothing there.
+  (AP isolation): discovery silently finds nothing there.
 - This is presence only; there's no auth yet. Don't run it on untrusted
   networks expecting privacy.

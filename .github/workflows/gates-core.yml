@@ -446,9 +446,9 @@ jobs:
       # lib tests and the dst_sim and dst_l3 suites ran nowhere in CI (two of
       # the lib tests had been red since they landed, 2026-12-26). The lib
       # runs whole, so a new sim-gated test runs the day it lands.
-      # mesh-matrix runs dst_rulebook and dst_link_fuzz. dst_owner_flap joins
-      # this step when its red (refused-stranger backoff) is fixed; a step
-      # that starts red cannot be required. tunlion-core has one test that
+      # mesh-matrix runs dst_rulebook and dst_link_fuzz. dst_owner_flap runs
+      # here since its refused-stranger backoff was fixed (a link that ends
+      # unadmitted backs its sid off on every retire path). tunlion-core has one test that
       # exists only under access-endpoints, which no other run turns on.
       - name: Test sets that need sim or access-endpoints
         if: always()
@@ -461,6 +461,7 @@ jobs:
           unset TUNLION_TEST_LOOP_BUDGET_RECORD TUNLION_TEST_LOOP_BUDGET_PANIC
           cargo test --profile ci-test --locked -p tunlion-peerloop --features sim,l3 --lib
           cargo test --profile ci-test --locked -p tunlion-peerloop --features sim --test dst_sim
+          cargo test --profile ci-test --locked -p tunlion-peerloop --features sim --test dst_owner_flap
           cargo test --profile ci-test --locked -p tunlion-peerloop --features sim,l3 --test dst_l3
           cargo test --profile ci-test --locked -p tunlion-core --features access-endpoints --lib
 
@@ -650,15 +651,18 @@ jobs:
       # An idle daemon is idle: two linked daemons, then the same with a client
       # reading the links 2.5 times a second, each under a CPU budget (the
       # dovm daemon spent 12 h of CPU in 20 h with a silent log).
+      # Streamed, not captured: a gate the guard stops prints the phase it
+      # was in and how long it ran, and its setup time is printed.
       - name: Idle CPU gates
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           work_root="$RUNNER_TEMP/idle"
           mkdir -p "$work_root"
-          out="$(TMPDIR="$work_root" TUNLION_BIN="$RUNNER_TEMP/tunlion-hooks-df" timeout 300 bash cli/tests/idle-cpu-gates.sh 2>&1)" || { echo "$out"; exit 1; }
-          echo "$out"
-          got=$(printf '%s\n' "$out" | grep -c '^PASS:' || true)
+          rc=0
+          TMPDIR="$work_root" TUNLION_BIN="$RUNNER_TEMP/tunlion-hooks-df" timeout 300 bash cli/tests/idle-cpu-gates.sh 2>&1 | tee "$work_root/out.txt" || rc=$?
+          [ "$rc" -eq 0 ] || { echo "::error::idle-cpu-gates exited $rc"; exit 1; }
+          got=$(grep -c '^PASS:' "$work_root/out.txt" || true)
           [ "$got" -eq 5 ] || { echo "::error::idle-cpu-gates passed $got of 5"; exit 1; }
 
       - name: Loop budget verdict

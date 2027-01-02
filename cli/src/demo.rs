@@ -998,7 +998,7 @@ pub(crate) async fn demo_cmd(opts: Opts) -> Result<()> {
     if !opts.speed.is_finite() || opts.speed < 0.0 {
         crate::bail_usage!("--speed takes a number of 0 or more (1 is normal pace, 0 plays without pauses)");
     }
-    let interactive_ok = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let interactive_ok = crate::platform::stdin_is_terminal() && std::io::stdout().is_terminal();
     if !opts.auto && !interactive_ok {
         crate::bail_usage!(
             "The demo is an interactive tour and needs a terminal. To play it without input (for a recording or a pipe), run: tunlion demo --auto"

@@ -22,8 +22,8 @@ pub mod devices {
         crate::window_model::devices(v)
     }
 
-    /// Read them now (None: tunlion did not answer in `limit`).
-    pub fn read(limit: Duration) -> Option<Vec<Device>> {
+    /// Read them now: the list, the CLI's refusal, or why no answer came.
+    pub fn read(limit: Duration) -> common::DaemonReply<Vec<Device>> {
         common::run_json(&ARGV, limit).map(|v| parse(&v))
     }
 }
@@ -55,7 +55,7 @@ pub mod reach {
     }
 
     /// The raw answer too, for the sentence the window already words.
-    pub fn read(name: &str, secs: u64) -> Option<Value> {
+    pub fn read(name: &str, secs: u64) -> common::DaemonReply<Value> {
         let a = argv(name, secs);
         let a: Vec<&str> = a.iter().map(String::as_str).collect();
         common::run_json(&a, Duration::from_secs(secs + 5))
@@ -155,12 +155,7 @@ pub mod cut {
         if said.to_lowercase().contains("cancel") {
             return Outcome::Cancelled;
         }
-        let why = v
-            .as_ref()
-            .and_then(|v| v.pointer("/error/message"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| crate::window_model::failure(&said));
+        let why = v.as_ref().and_then(common::cli_error).unwrap_or_else(|| crate::window_model::failure(&said));
         if why.trim().is_empty() {
             Outcome::Unknown
         } else {
@@ -210,19 +205,7 @@ pub mod join_key {
         }
     }
 
-    /// `temporary`: each device is removed when it ends (`--ephemeral`).
-    /// `reusable`: any number of devices (else one). `expires`: `30d`.
-    pub fn argv(group: &str, temporary: bool, reusable: bool, expires: &str) -> Vec<String> {
-        let mut a: Vec<String> = vec!["join-key".into(), "create".into(), format!("--group={group}"), format!("--expires={expires}")];
-        if reusable {
-            a.push("--reusable".into());
-        }
-        if temporary {
-            a.push("--ephemeral".into());
-        }
-        a.push("--json".into());
-        a
-    }
+    pub use common::let_in::key_argv as argv;
 
     /// From the CLI's stdout. The key moves out of the parsed JSON into the
     /// JoinKey (no copy); the rest of the JSON holds no secret. Pure.
@@ -245,7 +228,8 @@ pub mod join_key {
                 unsafe { t.as_mut_vec().fill(0) };
                 Err("no join key was made".into())
             }
-            _ => Err(v["error"].as_str().or_else(|| v["message"].as_str()).unwrap_or("no join key was made").to_string()),
+            // The CLI's reason, from its failure envelope.
+            _ => Err(common::cli_error(&v).unwrap_or_else(|| "tunlion stopped without saying why".into())),
         }
     }
 
@@ -255,13 +239,14 @@ pub mod join_key {
     pub fn create(argv: &[String], limit: Duration) -> Result<JoinKey, String> {
         let a: Vec<&str> = argv.iter().map(String::as_str).collect();
         match common::run_cli(&a, limit) {
-            Some((_, mut out)) => {
+            // Its answer or its failure envelope: `parse` reads either.
+            common::DaemonReply::Answered(mut out) | common::DaemonReply::Refused(common::Exited { mut out, .. }) => {
                 let r = parse(&out);
                 // SAFETY: zero bytes are valid UTF-8.
                 unsafe { out.as_mut_vec().fill(0) };
                 r
             }
-            None => Err("tunlion didn't answer in time".into()),
+            common::DaemonReply::NoAnswer(n) => Err(format!("Couldn't confirm a join key was made: {n}.")),
         }
     }
 }
@@ -458,6 +443,10 @@ pub mod owner_ask {
                 let _ = tx.send((code, said));
                 #[cfg(feature = "renders")]
                 signal_result();
+                // A run ending is a worker finishing, for the window's tests
+                // that wait on workers (`watch_workers`).
+                #[cfg(feature = "renders")]
+                crate::worker_done();
             });
             Ok(ProofRun { child: slot, stdin, asked, rx })
         }
@@ -574,8 +563,11 @@ mod tests {
         assert_eq!((k.key_id.as_str(), k.temporary), ("0011223344556677", true));
         let shown = format!("{k:?}");
         assert!(!shown.contains("tlk_") && !shown.contains("SECRET"), "{shown}");
-        let e = join_key::parse(r#"{"ok":false,"error":"refused: without a terminal, a join key is made only with Touch ID"}"#).unwrap_err();
-        assert!(e.contains("only with Touch ID"));
+        // The CLI's own failure envelope (exit_codes::json_error), as the
+        // owner's Mac printed it: the reason is its message, whole.
+        let refused = "refused: without a terminal, a join key is made only with Touch ID or your Mac password, through a key this device does not hold; run `tunlion join-key create` at its terminal, or pass --phrase-file -";
+        let out = json!({"ok": false, "verb": "join-key", "error": {"code": "denied", "exit": 4, "message": refused}}).to_string();
+        assert_eq!(join_key::parse(&format!("warning: x\n{out}")).unwrap_err(), refused);
         let report = json!({"owner_asks": [
             {"ask_id": "a1", "number": 42, "phones": ["phone"], "state": "seen", "reason": null, "line": "phone is showing it. Choose 42 on your phone. Esc for other ways.", "line_ui": "phone is showing it. Choose 42 on your phone.", "second_line": null, "second_line_ui": null, "expires_at": 1600},
             {"ask_id": "a0", "number": 17, "phones": ["phone"], "state": "withdrawn", "reason": null, "line_ui": "Withdrawn. Nothing was signed.", "expires_at": 900}

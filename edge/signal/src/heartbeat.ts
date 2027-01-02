@@ -5,7 +5,7 @@
 // ping every socket at once, or spread the pings over the interval with
 // in-memory timers. Spreading was added after the 2026-10-29 load test: at
 // 4,000 devices one batch made every pong arrive in one round trip and the
-// object closed the population (docs/cf-signaling.md, "Hub load test").
+// object closed the population (docs/operations/cf-signaling.md, "Hub load test").
 //
 // Timers are not free. Cloudflare's Durable Object lifecycle rules say an
 // object cannot hibernate while a setTimeout is pending, and duration is

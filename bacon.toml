@@ -2,7 +2,7 @@
 # Interactive: `bacon` (default job check), `bacon clippy`, `bacon access`.
 # Agents: `bacon --headless` keeps running and rewrites .bacon-locations after
 # every save; read that file instead of starting a build. See
-# docs/dev-fast-loop.md, "Errors before a build".
+# docs/contributing/dev-loop.md, "Errors before a build".
 
 default_job = "check"
 

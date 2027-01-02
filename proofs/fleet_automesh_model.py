@@ -3,7 +3,7 @@
 
 Auto-mesh is the behaviour that every device enrolled with owner proof finds
 and links with every other one, with no per-pair step. This model checks it on
-the access objects of docs/design-access.md (sections 2, 5, 6 and 14): `Enrol`,
+the access objects of docs/design/access.md (sections 2, 5, 6 and 14): `Enrol`,
 `Remove` and `Freeze`, signed with owner proof and spread by gossip. It replaces
 the earlier model of owner-signed roster generations and v1 device
 certificates (design section 17).

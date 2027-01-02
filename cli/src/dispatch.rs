@@ -51,7 +51,7 @@ use crate::l2;
 use crate::l3;
 use crate::local_device_cert;
 use crate::local_device_cert_path;
-use crate::membership::{depart_cmd, introduce_cmd};
+use crate::membership::depart_cmd;
 use crate::mount;
 #[cfg(any(
     target_os = "linux",
@@ -148,7 +148,7 @@ pub(crate) fn lockdown_off_actions(warm: Option<&serde_json::Value>) -> Vec<(Str
 /// directory empty (guard `a_look_leaves_a_fresh_directory_empty`).
 fn is_a_look(cmd: &Cmd) -> bool {
     match cmd {
-        Cmd::Status { .. } | Cmd::Grants | Cmd::Rules | Cmd::Groups | Cmd::History { .. } | Cmd::Addr { .. } | Cmd::Id { action: None } => true,
+        Cmd::Status { .. } | Cmd::Grants { action: None } | Cmd::Rules | Cmd::Groups | Cmd::History { .. } | Cmd::Addr { .. } | Cmd::Id { action: None } => true,
         Cmd::Devices { action, .. } => action.is_none(),
         Cmd::Pending { action } => action.is_none(),
         Cmd::Owner { action } => action.is_none(),
@@ -174,18 +174,11 @@ pub(crate) async fn async_main() -> Result<()> {
     // `TransportContext` by each command/daemon bootstrap.
     install_transport_hooks();
     // `tunlion demo` plays a scripted tour: point it away from the real config
-    // directory, and skip the housekeeping below, which writes a stamp file.
+    // directory, and skip the housekeeping below.
     if crate::demo::invoked(&std::env::args().collect::<Vec<_>>()) {
         crate::demo::isolate();
     }
     if !crate::demo::isolated() {
-        match platform::Paths::repair_sensitive_permissions() {
-            Ok(repaired) if repaired > 0 => {
-                eprintln!("tunlion: repaired permissions on {repaired} sensitive config path(s)");
-            }
-            Ok(_) => {}
-            Err(e) => eprintln!("tunlion: sensitive config permission repair failed: {e}"),
-        }
         platform::tighten_config_dir(&platform::Paths::config_dir());
     }
     // Every process that serves anything decides with this device's lockdown:
@@ -316,27 +309,6 @@ pub(crate) async fn async_main() -> Result<()> {
                     // Not a command, path, code, or paired device. Give a tunlion-native
                     // error with a did-you-mean over BOTH commands and device names,
                     // instead of clap's bare "unrecognized subcommand" (smart errors).
-                    // The 0.7.5 rule: a deleted legacy name errors with a did-you-mean.
-                    // The levenshtein hint below cannot match the renames (recv->receive
-                    // is distance 3, pair->add is 4, identity->id is 8), so map them
-                    // explicitly: this audience meets the product afresh and the old
-                    // names should teach the new ones, not silently route.
-                    let legacy = match first.as_str() {
-                        "recv" => Some("receive"),
-                        "pair" => Some("add"),
-                        "identity" => Some("id"),
-                        // 0.8.3: invite was absorbed into add --for <device|person>.
-                        // The did-you-mean teaches instead of silently routing.
-                        "invite" => Some("add --for"),
-                        _ => None,
-                    };
-                    if let Some(h) = legacy {
-                        eprintln!("tunlion: '{first}' is not a command");
-                        eprintln!(
-                            "  did you mean '{h}'?  the command was renamed; `tunlion --help` lists everything"
-                        );
-                        return Err(crate::exit_codes::exit_with(2));
-                    }
                     let mut cands: Vec<String> = cmd_names.iter().cloned().collect();
                     cands.extend(crate::devices_store::paired_labels());
                     let hint = cands
@@ -371,7 +343,7 @@ pub(crate) async fn async_main() -> Result<()> {
         }
         return Err(crate::exit_codes::exit_with(2));
     }
-    if argv.len() == 1 && std::io::stdin().is_terminal() {
+    if argv.len() == 1 && crate::platform::stdin_is_terminal() {
         let device_count = read_verbs::device_count().await;
         // Say the state in words. "PAUSED" on a fresh install read as an error
         // when it only meant "not running in the background", which is normal.
@@ -402,9 +374,10 @@ pub(crate) async fn async_main() -> Result<()> {
             // An own device that says it is locked down gets its way back on
             // the same list, after the everyday actions.
             if owner || joined {
+                // Data only: devices whose links say they are locked down.
                 let warm = crate::ctl::try_list_warm().await;
                 let at = actions.len().min(3);
-                for (i, (label, verb)) in lockdown_off_actions(warm.as_ref()).into_iter().enumerate() {
+                for (i, (label, verb)) in lockdown_off_actions(warm.answered()).into_iter().enumerate() {
                     actions.insert(at + i, (label, verb));
                 }
             }
@@ -534,7 +507,7 @@ pub(crate) async fn async_main() -> Result<()> {
     };
     // Record the global --no-interactive opt-out before any command runs (the
     // gate also honors TUNLION_NONINTERACTIVE and a non-TTY stdin).
-    if cli.interactive && !std::io::stdin().is_terminal() {
+    if cli.interactive && !crate::platform::stdin_is_terminal() {
         crate::bail_usage!("--interactive requires a terminal; remove it or provide every required option");
     }
     if cli.interactive && crate::opts_out_of_prompts(&cli) {
@@ -588,7 +561,7 @@ pub(crate) async fn async_main() -> Result<()> {
         crate::exit_codes::set_json_mode(true, Some(verb));
     }
     if !exempt {
-        crate::state_files::check_all()?;
+        crate::state_files::check_all(gating::state_check_depth(&cmd))?;
     }
     // Device names: a name given to a device takes the label rule, and a name
     // that selects a device resolves to its stored spelling (device_names.rs).
@@ -1224,11 +1197,18 @@ pub(crate) async fn async_main() -> Result<()> {
             // a box that cannot say goodbye still stops.
             let key_ephemeral = crate::auth_keys::self_ephemeral();
             if crate::enrollment::joined_ephemeral() || key_ephemeral {
-                if let Some(reply) = crate::ctl::try_depart().await {
-                    if reply["told"].as_u64().unwrap_or(0) > 0 {
+                match crate::ctl::try_depart().await {
+                    crate::ctl::DaemonReply::Answered(reply) if reply["told"].as_u64().unwrap_or(0) > 0 => {
                         crate::ui::say("  told the owner this ephemeral device is leaving");
                         // Let the goodbye leave before the links close.
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                    crate::ctl::DaemonReply::Answered(_) | crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning) => {}
+                    crate::ctl::DaemonReply::Refused(why) => {
+                        crate::ui::say(&format!("  the owner was not told this device is leaving: {why}"))
+                    }
+                    crate::ctl::DaemonReply::NoAnswer(why) => {
+                        crate::ui::say(&format!("  the owner was not told this device is leaving: {why}"))
                     }
                 }
             }
@@ -1249,6 +1229,7 @@ pub(crate) async fn async_main() -> Result<()> {
         }
         Cmd::Uninstall => {
             crate::platform::ServiceHost::detect().uninstall();
+            crate::platform::retire_stale_system_service(&ui_caps);
             crate::platform::network_helper_remove(&ui_caps)?;
             // Device names: what outlives the daemon goes with the autostart.
             if let Err(e) = filament_peerloop::l3::withdraw_os_names() {
@@ -1533,8 +1514,9 @@ pub(crate) async fn async_main() -> Result<()> {
                 // `add_for_cmd`): one name, one device.
                 if kind == "device" {
                     if let Some(who) = name.as_deref().or(named.as_deref()) {
+                        // Data only: the names the daemon's links carry, when it answered.
                         let warm = crate::ctl::try_list_warm().await;
-                        if let Some(why) = crate::device_names::member_named_refusal(who, warm.as_ref()) {
+                        if let Some(why) = crate::device_names::member_named_refusal(who, warm.answered()) {
                             return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, why));
                         }
                     }
@@ -1689,7 +1671,7 @@ pub(crate) async fn async_main() -> Result<()> {
                         // One name column for the whole screen: the device
                         // list and the key-joined block line up.
                         let (entries, key_rows) = listing.run(|| {
-                            (device_entries(warm.as_ref()), devices_view::key_member_rows_here(warm.as_ref()))
+                            (device_entries(warm.answered()), devices_view::key_member_rows_here(warm.answered()))
                         });
                         // The owner's signed name is the name shown, even where a
                         // pairing record still holds the name it paired under.
@@ -1714,7 +1696,7 @@ pub(crate) async fn async_main() -> Result<()> {
                         );
                         let rendered = fleet_ui::devices::render_devices_for(
                             &entries,
-                            pending_request_count(pending.as_ref()),
+                            pending_request_count(pending.answered()),
                             crate::identity_role::Role::current().is_owner(),
                             w,
                         );
@@ -1729,6 +1711,11 @@ pub(crate) async fn async_main() -> Result<()> {
                             None => rendered,
                         };
                         crate::outln!("{rendered}");
+                        // A daemon that runs but gave no answer: nothing is
+                        // known to be online, and that is said, not implied.
+                        if let Some(why) = devices_view::links_unknown(&warm) {
+                            crate::outln!("\n  {why}");
+                        }
                         // THIS device was cut by its owner: say so, in the words
                         // `status` and every refusal use.
                         if let Some((_, text)) = crate::device_names::own_standing_here() {
@@ -1768,14 +1755,19 @@ pub(crate) async fn async_main() -> Result<()> {
                     // Destructive, so it asks like `down`, `reset` and `devices
                     // revoke` do: a prompt at a terminal, `-y` from a script.
                     // It was the one destructive verb that did neither.
-                    if crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), &name).is_none() {
+                    let Some(key) = crate::device_names::key_named(&crate::device_names::known_devices(), &crate::device_names::given_names_here(), &name) else {
                         bail!("no device named '{name}', see `tunlion devices`");
-                    }
+                    };
+                    // A device the owner already removed keeps only its record
+                    // here (the REMOVED section): forgetting it drops that
+                    // record on THIS device, with no owner proof and no second
+                    // Remove, on any device that holds one.
+                    let already_removed = crate::device_names::standing_here(&key).listed_apart();
                     // Forgetting one of the owner's devices IS removing it: the
                     // one owner-removal path (a signed Remove with owner proof,
                     // as `remove`), then its record, its key refused for good.
                     // A device without owner authority cannot remove one.
-                    let removed = crate::freeze_cmd::names_an_enrolled_device(&name);
+                    let removed = !already_removed && crate::freeze_cmd::names_an_enrolled_device(&name);
                     if removed {
                         if !filament_peerloop::owner_authority::owner_authority(&crate::settings::config_dir())
                             .holds_authority_here()
@@ -1805,7 +1797,7 @@ pub(crate) async fn async_main() -> Result<()> {
                             removal_queued = Some(e);
                         }
                     }
-                    let outcome = crate::fleet_support::forget_device_as(&name, identity::now_secs(), removed)?;
+                    let outcome = crate::fleet_support::forget_device_as(&name, identity::now_secs(), removed || already_removed)?;
                     // Its pending access requests cannot be approved into
                     // anything any more; drop them with the record.
                     crate::withdraw_requests_for(&name);
@@ -1831,9 +1823,6 @@ pub(crate) async fn async_main() -> Result<()> {
                             "renamed '{old}' -> '{new}' (local alias only, the secret, and the other side, are unchanged)"
                         );
                     }
-                }
-                Some(DevicesAction::Vouch { a, b }) => {
-                    introduce_cmd(&server, &a, &b, relay).await?;
                 }
             }
             Ok(())
@@ -2195,14 +2184,27 @@ pub(crate) async fn async_main() -> Result<()> {
                 .await
         }
         Cmd::Grant { from, verb, more, on, until, preview, auth } => {
-            crate::grant_cmd::grant_cmd(from, verb, more, on, until, preview, auth, ui_caps.json || cli.json, cli.yes).await
+            let json = ui_caps.json || cli.json;
+            let (from, verb, on) = match (from, verb) {
+                (Some(from), Some(verb)) => (from, verb, on),
+                (from, _) if ui_caps.interactive && !json => match crate::grant_pick::pick(from, on).await? {
+                    Some(words) => words,
+                    None => return Err(crate::cancelled()),
+                },
+                _ => crate::cli_def::grant_words_missing(std::env::args_os()).exit(),
+            };
+            crate::grant_cmd::grant_cmd(from, verb, more, on, until, preview, auth, json, cli.yes).await
         }
         Cmd::Rules => crate::rules_cmd::rules_cmd(ui_caps.json || cli.json),
         Cmd::Groups => crate::rules_cmd::groups_cmd(ui_caps.json || cli.json),
         Cmd::Group { group, action, devices, preview, auth } => {
             crate::rules_cmd::group_cmd(group, action, devices, preview, auth, ui_caps.json || cli.json, cli.yes).await
         }
-        Cmd::Grants => crate::grant_cmd::grants_cmd(ui_caps.json || cli.json),
+        Cmd::Grants { action: None } => crate::grant_cmd::grants_cmd(ui_caps.json || cli.json),
+        Cmd::Grants { action: Some(action @ (crate::cli_def::GrantsAction::EndRule { .. } | crate::cli_def::GrantsAction::ExtendRule { .. })) } => {
+            crate::grant_cmd::rule_cmd(action, ui_caps.json || cli.json, cli.yes).await
+        }
+        Cmd::Grants { action: Some(action) } => crate::grant_cmd::access_cmd(action, ui_caps.json || cli.json).await,
         Cmd::Revoke { grant, auth } => {
             crate::grant_cmd::revoke_cmd(grant, auth, ui_caps.json || cli.json, cli.yes).await
         }
@@ -2292,7 +2294,7 @@ pub(crate) async fn async_main() -> Result<()> {
             }
         }
         Cmd::Requests { action: None } if ui_caps.json || cli.json => crate::requests_report::requests_json().await,
-        Cmd::Requests { action } => requests_cmd(action).await,
+        Cmd::Requests { action } => requests_cmd(action, cli.yes).await,
         Cmd::Skill { action } => crate::skill::skill_cmd(action, ui_caps.json || cli.json),
         Cmd::Demo { auto, step, speed, reduced_motion } => {
             crate::demo::demo_cmd(crate::demo::Opts { auto, step, speed, reduced_motion }).await

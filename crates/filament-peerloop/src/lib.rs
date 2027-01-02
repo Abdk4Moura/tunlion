@@ -4,7 +4,7 @@
 //! later move of `Conn` itself is a `git mv`. Everything here decides something
 //! about the LINKS, and nothing here has an opinion about how a peer was found,
 //! authenticated or named, where files live on this machine, or how anything is
-//! rendered to a terminal. That is the test `docs/design-libfilament.md` sets for
+//! rendered to a terminal. That is the test `docs/design/libtunlion.md` sets for
 //! what may leave the CLI, and it is why this crate calls back into nothing: the
 //! caller builds the observation, asks in here, and carries out the answer.
 //!
@@ -31,7 +31,7 @@
 //! storage-failure vocabulary, the in-order `StdoutSink`, the `IncomingFile`
 //! state, the whole-file verify and the confinement-safe `.part` open. It also
 //! carries `recv::transfer_truth`, the host-free truth/decision half lifted
-//! from `cli/src/transfer_truth.rs`: the sequential-accept rule, the resume
+//! from `cli/src/transfer_truth.rs`: the resume
 //! line, the partials a receive recorded and the ones actually kept, and the
 //! sender-gone sentence. It also carries `recv::report`: the per-invocation
 //! `RecvReport` (files, last refusal, outcome, `--json` object) that replaced
@@ -63,6 +63,14 @@ pub mod access;
 pub mod access_session;
 pub mod access_gate;
 pub mod device_verdict;
+/// The section and Details rows of a listed device: the one dependency-free
+/// file the CLI, the core and the desktop list by (the desktop includes it
+/// by path; the CLI and the core read it here).
+#[path = "../../../cli/src/device_section.rs"]
+pub mod device_section;
+/// The facts a listed device's section is decided on, read one way for
+/// every list (`device_listing::section_facts`).
+pub mod device_listing;
 pub mod access_store;
 pub mod rules_view;
 pub mod access_contract;
@@ -74,6 +82,7 @@ pub mod consent;
 pub mod control;
 pub mod daemon_ctl;
 pub mod link_end;
+pub mod relay_cause;
 pub mod route_kind;
 pub mod warm_view;
 pub mod device_name;
@@ -116,11 +125,13 @@ pub mod owner_actions;
 pub mod owner_plan;
 pub mod pair_host;
 pub mod owner_words;
+pub mod own_confirm;
 pub mod petname;
 pub mod present;
 pub mod process;
 pub mod recv;
 pub mod refusal;
+pub mod request_words;
 pub mod removal;
 pub mod resilience;
 mod retry;
@@ -153,7 +164,7 @@ pub use adoption::{
 };
 pub use liveness::{RevokeRecheck, direct_permitted, ice_fallback_allowed, link_carries_for, link_dead_for, link_has_live_for};
 pub use petname::{LinkPetname, link_petname};
-pub use retry::{schedule_retry, stuck_backoff};
+pub use retry::schedule_retry;
 pub use warm::{WarmBackoff, WarmHold};
 
 #[cfg(test)]

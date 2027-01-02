@@ -112,7 +112,7 @@ else
   start_root_acceptor() {
     rm -rf "$DR"; mkdir -p "$DR" "$RHOME" "$RDROP" "$RRT"; chmod 755 "$RRT"
     cp -a "$DB/." "$DR/"
-    rm -f "$DR/up.pid" "$DR"/*.sock "$DR/exec.groups"
+    rm -f "$DR/up.pid" "$DR"/*.sock
     "${AS_ROOT[@]}" env HOME="$RHOME" XDG_CONFIG_HOME="$RHOME/.config" TUNLION_L2=1 RUNTIME_DIRECTORY="$RRT" \
       TUNLION_CONFIG_DIR="$DR" TUNLION_NAME=boxb \
       "$BIN" up --detach --dir "$RDROP" --server "$SERVER" --shell-user "$ME,nobody" >"$WORK/upR.log" 2>&1

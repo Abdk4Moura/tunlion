@@ -24,6 +24,9 @@
 //!   T8  a served session never asks the phone
 //!   T9  NO_COLOR and a 60-column terminal: the same words, no colour codes
 //!   T10 SIGTERM at a terminal withdraws the ask first, then exit 143
+//!   T11 `pending confirm NAME --json` with no `--yes` (the desktop window's
+//!       Confirm): the owner unlock asks the phone, and its accept signs the
+//!       queued change and empties the queue
 #![cfg(feature = "test-hooks")]
 
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -409,6 +412,21 @@ fn t8_a_served_session_never_asks_the_phone() {
     let s = o.script(serde_json::json!([[{"at_poll": 1, "kind": "accepted"}]]));
     let mut args = KC.to_vec();
     args.push("--json");
+    // A served session: the server's record (served_procs::ROOTS_DIR) lists
+    // this test as a session root, so every tunlion it starts is inside it.
+    // (Windows reads no table: the marker naming the server is the answer.)
+    #[cfg(unix)]
+    let root = {
+        let me = std::process::id() as i32;
+        // SAFETY: getpgid(2)/getsid(2) only read the process table.
+        let (pgid, sid) = unsafe { (libc::getpgid(0), libc::getsid(0)) };
+        let start = filament_peerloop::served_procs::start_time(me).expect("start time");
+        format!("root {me} {pgid} {sid} {start}\n")
+    };
+    #[cfg(not(unix))]
+    let root = String::new();
+    std::fs::create_dir_all(o.cfg().join("served")).unwrap();
+    std::fs::write(o.cfg().join("served").join("1"), format!("daemon 1 -1 -1\n{root}")).unwrap();
     let out = o.command(&args, &s).env("TUNLION_REMOTE_SESSION", "1").stdin(Stdio::null()).output().unwrap();
     assert_ne!(out.status.code(), Some(0));
     assert!(o.calls().is_empty(), "a served session asked the phone: {:?}", o.calls());
@@ -448,4 +466,34 @@ fn t10_sigterm_at_the_terminal_withdraws_the_ask() {
     assert_eq!(t.exit(10), Some(143), "{}", t.text());
     t.show("T10 SIGTERM at the terminal", &o);
     assert!(o.calls().contains(&"withdraw".to_string()), "{:?}", o.calls());
+}
+
+#[test]
+fn t11_pending_confirm_json_takes_the_owner_unlock() {
+    let o = owner("t11");
+    let quiet = o.script(serde_json::json!([]));
+    // Queued with `--yes`: an owner action run as `--json` alone takes the
+    // owner unlock where one is reachable (the phone here), as freeze,
+    // remove and rename do (the window's owner actions, a967744d4); `--yes`
+    // with no proof named is the queue, which is what this case needs first.
+    let out = o.command(&["grant", "@all", "folders", "--on", "all", "--yes", "--json"], &quiet).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(out.status.code(), Some(17), "queued: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(o.calls().is_empty(), "queueing asked the phone: {:?}", o.calls());
+    let list = |o: &Owner| -> serde_json::Value {
+        let out = o.command(&["pending", "--json"], &quiet).stdin(Stdio::null()).output().unwrap();
+        serde_json::from_slice(&out.stdout).expect("pending --json")
+    };
+    let name = list(&o)["items"][0]["name"].as_str().expect("the queued change's name").to_string();
+
+    let s = o.script(serde_json::json!([[{"at_poll": 3, "kind": "seen"}, {"at_poll": 6, "kind": "accepted"}]]));
+    let out = o.command(&["pending", "confirm", &name, "--json"], &s).stdin(Stdio::null()).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    println!("----- T11 pending confirm --json, exit {:?} -----\n{stdout}-----", out.status.code());
+    assert_eq!(out.status.code(), Some(0), "{stdout} {}", String::from_utf8_lossy(&out.stderr));
+    let (event, result) = event_then_result(&stdout);
+    assert_eq!(format!("{:02}", event["number"].as_u64().unwrap()), o.number(), "{stdout}");
+    assert_eq!(result["ok"].as_bool(), Some(true), "{stdout}");
+    assert_eq!(result["items_confirmed"].as_u64(), Some(1), "{stdout}");
+    assert_eq!(o.calls().last().map(String::as_str), Some("published"), "{:?}", o.calls());
+    assert_eq!(list(&o)["count"].as_u64(), Some(0), "the confirmed change is still queued");
 }

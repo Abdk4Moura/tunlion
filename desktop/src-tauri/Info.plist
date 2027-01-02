@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Merged by the Tauri bundler into tunlion.app/Contents/Info.plist.
+     LSUIElement: the main app has no Dock tile of its own. The launcher
+     (tunlion-desktop with no arguments) starts the tray and exits, and the
+     popover is an accessory. The app window (the window mode of tunlion-popover, in
+     this bundle's Contents/MacOS) turns itself into a regular app while it
+     is open, so the Dock shows exactly one tile, "tunlion", for this
+     bundle, and none when no window is open. -->
+<plist version="1.0">
+<dict>
+  <key>LSUIElement</key>
+  <true/>
+</dict>
+</plist>

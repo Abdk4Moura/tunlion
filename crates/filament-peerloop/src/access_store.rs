@@ -1,5 +1,5 @@
 //! Persistent access object store, engine bridge, anti-entropy gossip codec,
-//! and per-device history hash-chain auditing (docs/design-access.md sections 6,
+//! and per-device history hash-chain auditing (docs/design/access.md sections 6,
 //! 14, and 18).
 //!
 //! Functional core, imperative shell:
@@ -36,8 +36,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tunlion_access::requests::{
     answer_from, asked_token, expires_at as request_expires_at, lockdown as request_lockdown, note_text,
-    route as request_route, state as request_state, target_ui as request_target_ui, AnswerFrom,
-    AskerKind, HeldAnswer, HeldRequest, RequestState, Route, RouteQuery, Scope,
+    approve_with as request_approve_with, decline_with as request_decline_with, one_touch_order, route as request_route, state as request_state,
+    target_ui as request_target_ui, AnswerFrom, ApproveWith, Asked, AskerKind, AtHand, CredKind as AtHandKind, HeldAnswer,
+    HeldRequest, RequestState, Route, RouteQuery, Scope,
 };
 use tunlion_access::{
     Allowance, Ask, Engine, Grant as AccessGrant, GrantVerb as AccessGrantVerb, Grantee as AccessGrantee,
@@ -100,7 +101,61 @@ pub fn gossip_trace_line(dir: &str, pid: &str, v: &Value) -> Option<String> {
 }
 
 pub const MAX_GOSSIP_OBJECTS_PER_MSG: usize = 64;
+/// The encoded objects one gossip message carries at most, in bytes before
+/// base64 (which adds a third): half of what a peer accepts in one control
+/// (`control_limits::MAX_CONTROL_BYTES`), so a message of large objects fits
+/// with room for its envelope.
+pub const MAX_GOSSIP_OBJECT_BYTES_PER_MSG: usize = filament_transport::control_limits::MAX_CONTROL_BYTES / 2;
+
+/// THE packing of objects into gossip messages: in order, at most
+/// `MAX_GOSSIP_OBJECTS_PER_MSG` and `MAX_GOSSIP_OBJECT_BYTES_PER_MSG` to a
+/// message, an object larger than the byte bound alone. Counting objects
+/// only, 64 large ones made a message no peer accepts; a direct link's
+/// reader ended the link on it and the link came back to the same message.
+/// Pure.
+pub fn gossip_object_chunks(raws: &[Vec<u8>]) -> Vec<&[Vec<u8>]> {
+    let mut out = Vec::new();
+    let (mut start, mut bytes) = (0usize, 0usize);
+    for (i, raw) in raws.iter().enumerate() {
+        let full = i - start == MAX_GOSSIP_OBJECTS_PER_MSG || bytes + raw.len() > MAX_GOSSIP_OBJECT_BYTES_PER_MSG;
+        if i > start && full {
+            out.push(&raws[start..i]);
+            (start, bytes) = (i, 0);
+        }
+        bytes += raw.len();
+    }
+    if start < raws.len() {
+        out.push(&raws[start..]);
+    }
+    out
+}
 pub const MAX_GOSSIP_HASHES_PER_MSG: usize = 256;
+#[cfg(test)]
+mod gossip_chunk_guard {
+    use super::*;
+
+    /// Every gossip message of objects fits in one control a peer accepts,
+    /// whatever the objects weigh; order is kept and nothing is lost.
+    #[test]
+    fn a_gossip_message_of_large_objects_fits_in_one_control() {
+        for size in [10usize, 4 * 1024, 9 * 1024, 40 * 1024, MAX_GOSSIP_OBJECT_BYTES_PER_MSG + 1] {
+            let raws: Vec<Vec<u8>> = (0..150u32).map(|i| { let mut v = vec![0u8; size]; v[..4].copy_from_slice(&i.to_be_bytes()); v }).collect();
+            let chunks = gossip_object_chunks(&raws);
+            let back: Vec<Vec<u8>> = chunks.iter().flat_map(|c| c.iter().cloned()).collect();
+            assert_eq!(back, raws, "size {size}: objects lost or reordered");
+            for c in &chunks {
+                assert!(!c.is_empty() && c.len() <= MAX_GOSSIP_OBJECTS_PER_MSG, "size {size}");
+                let msg = GossipMsg::Objects { root: [0; 32], objects: c.to_vec() }.to_json().to_string();
+                if c.len() > 1 || size <= MAX_GOSSIP_OBJECT_BYTES_PER_MSG {
+                    filament_transport::control_limits::control_fits(msg.len())
+                        .unwrap_or_else(|e| panic!("size {size}, {} objects: {e}", c.len()));
+                }
+            }
+        }
+        assert!(gossip_object_chunks(&[]).is_empty());
+    }
+}
+
 pub const HISTORY_RETENTION_SECS: u64 = 90 * 24 * 3600;
 pub const MAX_OWN_HISTORY_ENTRIES: usize = 4096;
 pub const HISTORY_DENIED_CAP: usize = 1024;
@@ -143,7 +198,9 @@ thread_local! {
     static BRIDGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// [`bridge_store`] runs on this thread so far.
+/// [`bridge_store`] runs on this thread so far. A test that counts them
+/// asks over translations of its own ([`with_own_translations`]): the
+/// process holds a few, which tests on other threads replace.
 pub fn bridges_in_process() -> u64 {
     BRIDGES.with(|n| n.get())
 }
@@ -332,6 +389,12 @@ pub struct TamperAlert {
 /// Device-local access state (never altered by received objects).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalState {
+    /// The state format this file was written in: [`STATE_FORMAT`] of the
+    /// build that wrote it, stamped by `write_local_state` alone. 0 is state
+    /// from before the format was numbered. A build reads only formats it
+    /// knows ([`state_refusal`]).
+    #[serde(default)]
+    pub format: u32,
     /// Hex-encoded 32-byte owner fingerprint (mesh ID), if in a mesh.
     pub root: Option<String>,
     /// Last UTC seconds this device heard from an owner-enrolled mesh member.
@@ -340,7 +403,6 @@ pub struct LocalState {
     /// record only ends a member this device has not heard since (see
     /// `Engine::key_join`); cross-member liveness needs a gossiped object and
     /// is not represented here.
-    #[serde(default)]
     pub seen: BTreeMap<String, u64>,
     /// "Only what I explicitly expose" (`None` defaults to on for owner devices).
     pub explicit_only: Option<bool>,
@@ -353,29 +415,23 @@ pub struct LocalState {
     /// History chain rewrite or truncation alerts per peer device ID.
     pub tamper_alerts: BTreeMap<String, TamperAlert>,
     /// Own access history log has reached capacity (`MAX_OWN_HISTORY_ENTRIES`).
-    #[serde(default)]
     pub history_full: bool,
     /// Setup completed all initial steps (genesis, mesh, enrolment, posture).
-    #[serde(default)]
     pub setup_complete: bool,
     /// The pair this device's latest pairing by code wrote, per subject
     /// device ID (pair hash ID). An approval is made under it, never under an
     /// older pairing that pairing superseded.
-    #[serde(default)]
     pub current_pairs: BTreeMap<String, String>,
     /// When this device left its mesh: `tunlion down` on a device that joined
     /// with an ephemeral auth key. Its own decisions treat its key membership
     /// as ended from then on, whatever its store still holds.
-    #[serde(default)]
     pub departed_at: Option<u64>,
     /// When this device first held each redemption, by `"<key ID>/<device
     /// ID>"`: use counts are settled in that order, so a redemption held later
     /// never displaces a device already admitted here (FIRST-SIGHT).
-    #[serde(default)]
     pub redeem_sight: BTreeMap<String, u64>,
     /// How far the effective clock led the raw clock when `seen` was last
     /// kept: a rise is a floor jump, and the kept stamps move with it.
-    #[serde(default)]
     pub seen_shift: u64,
 }
 
@@ -740,7 +796,44 @@ pub(crate) fn without_held_translations<R>(f: impl FnOnce() -> R) -> R {
 /// changed translates again.
 const TRANSLATIONS_HELD: usize = 4;
 
-static TRANSLATIONS: std::sync::Mutex<Vec<(TranslationKey, BridgeOutput)>> = std::sync::Mutex::new(Vec::new());
+type HeldTranslations = std::sync::Mutex<Vec<(TranslationKey, BridgeOutput)>>;
+
+static TRANSLATIONS: HeldTranslations = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the translations this thread holds instead of the process's,
+    /// while it asks for them ([`with_own_translations`]).
+    static OWN_TRANSLATIONS: std::cell::RefCell<Option<Arc<HeldTranslations>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: run `f` over translations held for it alone, the same rule as the
+/// process's ([`TRANSLATIONS_HELD`]) but out of reach of every other thread.
+/// What a test counts ([`bridges_in_process`]) is then its own questions'
+/// doing: a test on another thread cannot replace what this one holds.
+#[cfg(test)]
+pub(crate) fn with_own_translations<R>(f: impl FnOnce() -> R) -> R {
+    let outer = OWN_TRANSLATIONS.with(|c| c.replace(Some(Arc::new(std::sync::Mutex::new(Vec::new())))));
+    struct Restore(Option<Option<Arc<HeldTranslations>>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let outer = self.0.take().flatten();
+            OWN_TRANSLATIONS.with(|c| *c.borrow_mut() = outer);
+        }
+    }
+    let _restore = Restore(Some(outer));
+    f()
+}
+
+/// The translations this question reads and adds to: the process's, or in a
+/// test the ones it holds alone ([`with_own_translations`]).
+fn held_translations<R>(f: impl FnOnce(&HeldTranslations) -> R) -> R {
+    #[cfg(test)]
+    if let Some(own) = OWN_TRANSLATIONS.with(|c| c.borrow().clone()) {
+        return f(&own);
+    }
+    f(&TRANSLATIONS)
+}
 
 /// The store translated for the engine at `now`, with no ports, interfaces
 /// or overlays (each caller sets its own).
@@ -752,10 +845,10 @@ fn translated(store: &Store, local_device: Option<&DeviceKey>, local_state: &Loc
     let Some(key) = translation_key(store, local_device, local_state, now) else {
         return translate(store, local_device, local_state, now);
     };
-    let hit = {
-        let held = TRANSLATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let hit = held_translations(|held| {
+        let held = held.lock().unwrap_or_else(|e| e.into_inner());
         held.iter().find(|(k, _)| *k == key).map(|(_, out)| out.clone())
-    };
+    });
     if let Some(out) = hit {
         if verify_held_translations() {
             let fresh = translate_uncounted(store, local_device, local_state, now);
@@ -764,10 +857,12 @@ fn translated(store: &Store, local_device: Option<&DeviceKey>, local_state: &Loc
         return out;
     }
     let out = translate(store, local_device, local_state, now);
-    let mut held = TRANSLATIONS.lock().unwrap_or_else(|e| e.into_inner());
-    held.retain(|(k, _)| *k != key);
-    held.insert(0, (key, out.clone()));
-    held.truncate(TRANSLATIONS_HELD);
+    held_translations(|held| {
+        let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|(k, _)| *k != key);
+        held.insert(0, (key, out.clone()));
+        held.truncate(TRANSLATIONS_HELD);
+    });
     out
 }
 
@@ -1038,6 +1133,23 @@ pub fn convert_verb(v: Verb) -> AccessVerb {
 
 fn convert_prefix(p: Prefix) -> Option<AccessPrefix> {
     AccessPrefix::new(p.addr(), p.len())
+}
+
+/// A grant verb the request model asks and answers: a device verb, or a
+/// route through the target (`tunlion_access::requests::Asked`). An answer
+/// carrying one grants only while its request is accepted by it.
+fn request_model_verb(v: &GrantVerb) -> bool {
+    matches!(v, GrantVerb::Use(_) | GrantVerb::Route(_))
+}
+
+/// A request's or an answer's grant verb as the model's [`Asked`]; `None` for
+/// a connect, which no request asks.
+fn asked_of(v: &GrantVerb) -> Option<Asked> {
+    match v {
+        GrantVerb::Use(verb) => Some(Asked::Use(convert_verb(*verb))),
+        GrantVerb::Route(p) => Some(Asked::Route(convert_prefix(*p)?)),
+        GrantVerb::Connect => None,
+    }
 }
 
 pub fn convert_grantee(g: &Grantee) -> AccessGrantee {
@@ -1398,12 +1510,12 @@ fn convert_object(
             Some(AccessObject::Batch { items: converted, signer })
         }
         Object::Answer { request, scope: Some(g) } => {
-            // Only an answer that the request model reads (a one-device-verb
-            // ask) is gated by its request's state (REQ-ONCE, REQ-STALE,
-            // REQ-WITHDRAW). A connect or route answer is not one of those
-            // asks, so it stays the grant it shows.
+            // An answer the request model reads (a device verb, or the use of
+            // a router's network) is gated by its request's state (REQ-ONCE,
+            // REQ-STALE, REQ-WITHDRAW, REQ-ROUTER, REQ-EXIT). A connect answer
+            // is not one of those asks, so it stays the grant it shows.
             let held = store.get(request).is_some_and(|s| matches!(&s.object, Object::Request { .. }));
-            let gated = matches!(&g.verb, GrantVerb::Use(_));
+            let gated = request_model_verb(&g.verb);
             let counted = name.as_ref().is_some_and(|n| accepted.contains(n));
             if held && (!gated || counted) {
                 Some(AccessObject::Grant(convert_grant(store, g, signer, creds)?))
@@ -1536,6 +1648,54 @@ pub fn mesh_vouches(
     mesh_members(store, local_device, local_state, clock_now).contains(peer)
 }
 
+/// The devices an object names as removed: a `Remove`, or the `Remove`s a
+/// batch carries. Pure.
+fn removed_in(o: &Object) -> Vec<DeviceKey> {
+    match o {
+        Object::Remove { device } => vec![*device],
+        Object::Batch { items } => items
+            .iter()
+            .filter_map(|i| match &i.object {
+                Object::Remove { device } => Some(*device),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Every device a `Remove` in `store` names (whether it applies is the
+/// engine's to say: `standing_of`).
+pub fn removed_devices_named(store: &Store) -> Vec<DeviceKey> {
+    let mut out: Vec<DeviceKey> = store.iter().flat_map(|(_, s)| removed_in(&s.object)).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether `peer` is one of the owner's devices for a LISTING: enrolled and
+/// not cut ([`is_owner_enrolled`]), or enrolled and frozen. A frozen device
+/// is still the owner's (a freeze is lifted by an unfreeze), so every device
+/// list files it among the owner's devices, marked frozen
+/// (`Standing::Frozen`), never as a person's or a paired device. A removed
+/// one is not listed at all ([`Standing::listed_apart`]; frozen wins where both hold, as in
+/// [`standing_of`]). Never an access answer: the
+/// gates read the standing and refuse a frozen device. Both lists (the CLI's
+/// `device_view::row_tier`, the core's `relationship_of`) read this.
+pub fn is_owner_device_listed(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    peer: &DeviceKey,
+    clock_now: u64,
+) -> bool {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let id = device_id(peer);
+    engine.owner_enrolled(&id) || (engine.is_frozen(&id) && engine.owner_device_even_if_cut(&id))
+}
+
 /// Whether `peer` is currently enrolled with owner proof (and not cut) in `store`.
 pub fn is_owner_enrolled(
     store: &Store,
@@ -1578,6 +1738,16 @@ impl Standing {
     /// Cut by the owner: removed or frozen. The one test of the pair.
     pub fn is_cut(self) -> bool {
         matches!(self, Standing::Removed | Standing::Frozen)
+    }
+
+    /// Not listed as a device at all: the owner removed it, and removal
+    /// forgets it (each device drops its record of it when the signed
+    /// `Remove` applies there, `DeviceStore::forget_removed_keys`). The
+    /// `Remove` stays in the store, where it refuses the old key; no list
+    /// files the device under any section (`device_section::section_of`). A
+    /// frozen device stays listed: it is still the owner's, only frozen.
+    pub fn listed_apart(self) -> bool {
+        matches!(self, Standing::Removed)
     }
 
     /// The word a listing or a state field says of a cut device; `None` for
@@ -1659,6 +1829,47 @@ pub fn standings_until(
         })
         .collect();
     (standings, until)
+}
+
+/// Why a key is admitted here now, for the v4 overlay address it may claim
+/// (`l3::v4_owner`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    /// An owner device.
+    Owner,
+    /// A current mesh member (a join key), or a device this device's own live
+    /// pair introduces.
+    Other,
+}
+
+/// The admission of each of `keys` now, over one engine: `None` for a key
+/// that is cut, or whose every admission here has ended.
+pub fn admissions(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    keys: &[DeviceKey],
+    clock_now: u64,
+) -> Vec<Option<Admission>> {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine_now = now.min(i64::MAX as u64) as i64;
+    let engine = Engine::new(&b.objects, &b.local, &b.world, engine_now);
+    let me = local_device.map(device_id);
+    keys.iter()
+        .map(|k| {
+            let id = device_id(k);
+            if !engine.device_ok(&id) {
+                None
+            } else if engine.owner_enrolled(&id) {
+                Some(Admission::Owner)
+            } else if engine.in_mesh(&id) || me.as_deref().is_some_and(|m| engine.intro_until(m, &id) > engine_now) {
+                Some(Admission::Other)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// When an owner device's `Enrol` ends, as the engine counts it: `Some(at)` for
@@ -1820,25 +2031,22 @@ pub fn owner_given_names(
             .collect::<Vec<_>>(),
         _ => Vec::new(),
     });
-    let renames = store.of_kind(Kind::Rename).filter_map(|(h, s)| match &s.object {
-        Object::Rename { device, name, at } => Some((*h, *device, name.clone(), *at)),
-        _ => None,
-    });
-    // A rename the owner confirmed from the pending queue is signed inside a
-    // batch, like an Enrol is.
-    let batched_renames = store.of_kind(Kind::Batch).flat_map(|(h, s)| match &s.object {
-        Object::Batch { items } => items
-            .iter()
-            .filter_map(|i| match &i.object {
-                Object::Rename { device, name, at } => Some((*h, *device, name.clone(), *at)),
-                _ => None,
-            })
-            .collect::<Vec<_>>(),
-        _ => Vec::new(),
-    });
-    let mut names = given_names(&enrolled, enrols.chain(batched).collect(), renames.chain(batched_renames).collect());
+    let mut names = given_names(&enrolled, enrols.chain(batched).collect(), device_renames(store));
     owned_key_names(&mut names, owned, &removed);
+    release_removed_names(&mut names, &removed);
     names
+}
+
+/// ONE NAME RULE: a removed device keeps its name for display only while no
+/// other device holds it. Once a device not `removed` is given the same name
+/// (a reset device re-joining under its old name), the name means that
+/// device, for the listing and for every verb that takes a name: the removed
+/// key gives it up and goes by its key name. Without this, a lookup of the
+/// name could answer the removed key, and a grant written by name went to it.
+/// Pure.
+pub fn release_removed_names(names: &mut BTreeMap<DeviceKey, String>, removed: &BTreeSet<DeviceKey>) {
+    let held: BTreeSet<String> = names.iter().filter(|(k, _)| !removed.contains(*k)).map(|(_, n)| n.clone()).collect();
+    names.retain(|k, n| !removed.contains(k) || !held.contains(n));
 }
 
 /// The names owned keys give the devices they admitted (`owned`: device, the
@@ -1857,6 +2065,41 @@ pub fn owned_key_names(names: &mut BTreeMap<DeviceKey, String>, mut owned: Vec<(
             names.iter().filter(|(k, _)| !removed.contains(*k)).map(|(k, v)| (*k, v.clone())).collect();
         names.insert(d, unique_device_name(&taken, &d, &want));
     }
+}
+
+/// Every `Rename` the store holds, (hash, device, name, at): the top-level
+/// ones and those the owner confirmed from the pending queue, signed inside a
+/// batch like an Enrol is. Pure.
+fn device_renames(store: &Store) -> Vec<(Hash, DeviceKey, String, u64)> {
+    let renames = store.of_kind(Kind::Rename).filter_map(|(h, s)| match &s.object {
+        Object::Rename { device, name, at } => Some((*h, *device, name.clone(), *at)),
+        _ => None,
+    });
+    let batched = store.of_kind(Kind::Batch).flat_map(|(h, s)| match &s.object {
+        Object::Batch { items } => items
+            .iter()
+            .filter_map(|i| match &i.object {
+                Object::Rename { device, name, at } => Some((*h, *device, name.clone(), *at)),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    });
+    renames.chain(batched).collect()
+}
+
+/// THE `at` of a new `Rename` of `device`: the clock, but past every rename
+/// of it the store holds. [`given_names`] keeps the newest `at` and breaks a
+/// tie by hash, so a rename signed in the same second as one before it would
+/// lose to it half the time, and every device would keep the older name. A
+/// rename the signer has heard of is always older than the one it signs.
+/// Pure.
+pub fn next_rename_at(store: &Store, device: &DeviceKey, clock_now: u64) -> u64 {
+    device_renames(store)
+        .into_iter()
+        .filter(|r| r.1 == *device)
+        .map(|r| r.3.saturating_add(1))
+        .fold(clock_now, u64::max)
 }
 
 /// [`owner_given_names`] over the objects' contents. Pure.
@@ -2038,7 +2281,11 @@ pub struct GrantRow {
     pub signer_live: bool,
     /// A counting revoke names it.
     pub revoked: bool,
-    /// Its `until` has passed.
+    /// When it ends as the engine applies it (its own end, capped by the
+    /// pairing or enrolment a one-device grant rests on, and by the mesh);
+    /// None: nothing ends it.
+    pub ends_at: Option<u64>,
+    /// That end has passed.
     pub ended: bool,
     /// It names one device, and that device is cut (frozen or removed).
     pub subject_cut: bool,
@@ -2074,12 +2321,12 @@ pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: 
                 }
             }
             // A grant made by answering a request (named by the answer). The
-            // request must be held, as in convert_object. A one-device-verb
-            // answer counts only while its request accepts it; a connect or
-            // route answer is not a request-model ask and stays.
+            // request must be held, as in convert_object. A device-verb or
+            // route answer counts only while its request accepts it; a
+            // connect answer is not a request-model ask and stays.
             Object::Answer { request, scope: Some(g), .. }
                 if store.get(request).is_some_and(|r| matches!(&r.object, Object::Request { .. }))
-                    && (!matches!(&g.verb, GrantVerb::Use(_)) || accepted.contains(h)) =>
+                    && (!request_model_verb(&g.verb) || accepted.contains(h)) =>
             {
                 named.insert(*h, (g.clone(), s.signer.clone()));
             }
@@ -2095,19 +2342,83 @@ pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: 
                     AccessSigner::Device(d) => engine.device_ok(d),
                     AccessSigner::Credential(_) => engine.cred_ok(&sg),
                 };
-                convert_grant(store, &grant, sg, &creds).map(|g| (live, engine.is_revoked(&g)))
+                convert_grant(store, &grant, sg, &creds).map(|g| {
+                    // The end a decision applies, for a grant to one device
+                    // on one device; any other ends as it names.
+                    let applied = match (&grant.from, &grant.target) {
+                        (Grantee::Device(s), Target::Device(t) | Target::Service(t, _)) => {
+                            let end = engine.effective_grant_end(&g, &device_id(t), &device_id(s));
+                            (end != FOREVER).then(|| end.max(0) as u64)
+                        }
+                        _ => grant.until,
+                    };
+                    (live, engine.is_revoked(&g), applied)
+                })
             });
-            let (signer_live, revoked) = converted.unwrap_or((false, false));
-            let ended = grant.until.is_some_and(|u| u <= now);
             let subject_cut = matches!(&grant.from, Grantee::Device(d) if !engine.device_ok(&device_id(d)));
-            GrantRow { name, grant, signer, signer_live, revoked, ended, subject_cut }
+            let (signer_live, revoked, applied) = converted.unwrap_or((false, false, grant.until));
+            // A cut device's grant is cut, not ended: the membership it lost
+            // is its standing, said by `subject_cut`, never an end that passed.
+            let ends_at = if subject_cut { grant.until } else { applied };
+            let ended = ends_at.is_some_and(|u| u <= now);
+            GrantRow { name, grant, signer, signer_live, revoked, ends_at, ended, subject_cut }
         })
         .collect()
 }
 
+/// The signers of the revokes naming grant `name` that count, by the
+/// engine's rule (the grant's signer, its target device or owner proof): a
+/// revoke anyone else signed names it and changes nothing. Pure.
+pub fn counting_revokers(store: &Store, local_device: Option<&DeviceKey>, local_state: &LocalState, clock_now: u64, name: &Hash) -> Vec<PublicKey> {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let creds = credential_keys(store);
+    let Some(grant) = resolve_grant(store, name, &creds) else { return Vec::new() };
+    let mut out = Vec::new();
+    for (_, s) in store.iter() {
+        let objects: Vec<&Object> = match &s.object {
+            Object::Batch { items } => items.iter().map(|i| &i.object).collect(),
+            o => vec![o],
+        };
+        for o in objects {
+            if matches!(o, Object::Revoke { grant: g } if g == name)
+                && signer_for(&s.signer, Kind::Revoke, &creds).is_some_and(|sg| engine.revoke_counts(&grant, &sg))
+                && !out.contains(&s.signer)
+            {
+                out.push(s.signer.clone());
+            }
+        }
+    }
+    out
+}
+
+/// When `grant`, signed by `signer`, ends for the one device it is to, as
+/// the engine caps it (the device's membership or enrolment, the pairing it
+/// rests on, the mesh): the end a decision applies, not the end it names.
+/// `None` when it names no one device or does not convert (an introduction
+/// not held); `Some(None)` when nothing ends it. Pure.
+pub fn effective_grant_end(
+    store: &Store,
+    local_device: &DeviceKey,
+    local_state: &LocalState,
+    clock_now: u64,
+    grant: &Grant,
+    signer: &PublicKey,
+) -> Option<Option<u64>> {
+    let (Grantee::Device(subject), Target::Device(target)) = (&grant.from, &grant.target) else { return None };
+    let now = effective_now(clock_now, store, Some(local_device), local_state);
+    let b = bridge_store(store, Some(local_device), local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let creds = credential_keys(store);
+    let g = convert_grant(store, grant, signer_for(signer, Kind::Grant, &creds)?, &creds)?;
+    let end = engine.effective_grant_end(&g, &device_id(target), &device_id(subject));
+    Some((end != FOREVER).then(|| end.max(0) as u64))
+}
+
 /// One held signed request and its state, with every routing and card input
 /// the engine knows: the bridge half of the one request model
-/// (docs/requests-contract.md). The CLI only reads these and adds names.
+/// (docs/protocol/requests.md). The CLI only reads these and adds names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestRow {
     /// The request's hash: its id everywhere.
@@ -2142,8 +2453,16 @@ pub struct RequestRow {
     pub holder_is_mine: bool,
     /// The target is this device: it answers with its device key.
     pub target_is_here: bool,
-    /// A live owner-device key of the target's owner is held on this device.
-    pub owner_key_here: bool,
+    /// The target is one of this mesh's owner-enrolled devices: its owner
+    /// answers for it from any device, with owner proof (REQ-OWNER).
+    pub target_owner_enrolled: bool,
+    /// How this device may approve it (`requests::approve_with` over
+    /// `target_is_here` and `target_owner_enrolled`); `None`: it cannot. The
+    /// one answer every client renders: none re-decides it from the verb.
+    pub approve_with: Option<ApproveWith>,
+    /// How this device may decline it (`requests::decline_with`, the same
+    /// two facts); `None`: it cannot.
+    pub decline_with: Option<ApproveWith>,
     /// This device signed the request: the asker's side.
     pub mine: bool,
     /// The asker already holds this verb on the target until then
@@ -2197,11 +2516,21 @@ pub fn request_rows(store: &Store, local_device: &DeviceKey, local_state: &Local
                 }),
                 answered_on: answered_on(&state, &signed.origins, local_device),
                 target_is_here: r.target == *local_device,
-                owner_key_here: engine.owner_enrolled(&r.held.target)
-                    && owner_key_held_here(store, &engine, local_device),
+                target_owner_enrolled: engine.owner_enrolled(&r.held.target),
+                approve_with: request_approve_with(
+                    r.held.verb,
+                    r.target == *local_device,
+                    engine.owner_enrolled(&r.held.target),
+                ),
+                decline_with: request_decline_with(r.target == *local_device, engine.owner_enrolled(&r.held.target)),
                 mine: r.held.asker == local_id,
-                holds_until: engine
-                    .grant_until(&r.held.target, &r.held.asker, &Ask::Use(r.held.verb))
+                // A route ask's grant is read by the router's route check, not
+                // by a device verb's end: none is shown as held.
+                holds_until: r
+                    .held
+                    .verb
+                    .verb()
+                    .and_then(|v| engine.grant_until(&r.held.target, &r.held.asker, &Ask::Use(v)))
                     .map(|t| t.max(0) as u64),
                 asker_kind: asker_kind(store, &engine, &r.held.asker, &r.held.target),
                 expires_at: request_expires_at(&r.held, &requests).max(0) as u64,
@@ -2222,6 +2551,66 @@ pub fn request_rows(store: &Store, local_device: &DeviceKey, local_state: &Local
         .collect();
     rows.sort_by(|a, b| (a.held.at, a.hash).cmp(&(b.held.at, b.hash)));
     rows
+}
+
+/// The rows `tunlion requests` and the phone list here (the listing rule,
+/// docs/protocol/requests.md section 4): every request whose target is this
+/// device or one of the owner's devices (the owner answers from anywhere)
+/// while it is pending; and every request this device asked (`mine`, its
+/// waiting line) until `expires_at + SKEW` in any status, and for as long as
+/// it is accepted. Pure over the rows.
+pub fn listed_requests(rows: Vec<RequestRow>, now: u64) -> Vec<RequestRow> {
+    let skew = tunlion_access::requests::SKEW.max(0) as u64;
+    rows.into_iter()
+        .filter(|r| {
+            if r.mine {
+                matches!(r.state, RequestState::Accepted { .. }) || now <= r.expires_at.saturating_add(skew)
+            } else {
+                r.state == RequestState::Pending && (r.target_is_here || r.target_owner_enrolled)
+            }
+        })
+        .collect()
+}
+
+/// The owner credentials at hand on `local_device` that sign an approval of
+/// `row`, in `requests::one_touch_order`: the owner-device key held here
+/// (`CredKind::Primary`, `here.device_key`, for an owner-enrolled target)
+/// first, then a passkey (`here.passkey`, this device's own, or
+/// `roaming_key`, a security key at hand). Empty unless `row.approve_with`
+/// is owner proof; an exit never takes the rank-1 key. The `proofs` of
+/// `requests --json`. Pure.
+pub fn approval_order(
+    row: &RequestRow,
+    local_device: &DeviceKey,
+    here: &crate::owner_authority::OwnerKeyHere,
+    roaming_key: bool,
+) -> Vec<AtHandKind> {
+    if !matches!(row.approve_with, Some(ApproveWith::OwnerProof { .. })) {
+        return Vec::new();
+    }
+    // One person: this mesh's owner, whose credentials these are and who
+    // owns the (owner-enrolled) target.
+    const OWNER: &str = "owner";
+    let mut at_hand: Vec<AtHand> = Vec::new();
+    if here.device_key && row.target_owner_enrolled {
+        at_hand.push(AtHand { person: OWNER.into(), kind: AtHandKind::Primary });
+    }
+    if here.passkey.is_some() || roaming_key {
+        at_hand.push(AtHand { person: OWNER.into(), kind: AtHandKind::Passkey });
+    }
+    let here = device_id(local_device);
+    let primary = row.owner_primary.map(|d| device_id(&d));
+    let order = one_touch_order(&RouteQuery {
+        at_hand: &at_hand,
+        asker: &here,
+        target: &row.held.target,
+        target_owner: OWNER,
+        owner_primary: primary.as_deref(),
+        target_ui: request_target_ui(&row.held.target),
+        lockdown: matches!(row.route, Route::Refused(_)),
+        verb: row.held.verb,
+    });
+    order.into_iter().map(|c| c.kind).collect()
 }
 
 /// This mesh's owner's primary device: the device that holds the live
@@ -2293,8 +2682,9 @@ fn clamp_time(t: u64) -> i64 {
 }
 
 /// Every held `Request` the request model reads. A request asks one device
-/// for one verb: a request for a group, or a route/connect grant, is not one
-/// the model can answer and is not listed.
+/// for one verb, or for the use of that device's network (a route grant on
+/// it): a request for a group, or a connect grant, is not one the model can
+/// answer and is not listed.
 fn held_request_objects(store: &Store) -> Vec<HeldRequestObject> {
     store
         .iter()
@@ -2302,7 +2692,7 @@ fn held_request_objects(store: &Store) -> Vec<HeldRequestObject> {
             let Object::Request { grant, at, note } = &s.object else { return None };
             let asker = s.signer.device_key()?;
             let Target::Device(target) = &grant.target else { return None };
-            let GrantVerb::Use(verb) = &grant.verb else { return None };
+            let verb = asked_of(&grant.verb)?;
             Some(HeldRequestObject {
                 hash: *h,
                 asker,
@@ -2312,7 +2702,7 @@ fn held_request_objects(store: &Store) -> Vec<HeldRequestObject> {
                     id: hash_id(h),
                     asker: device_id(&asker),
                     target: device_id(target),
-                    verb: convert_verb(*verb),
+                    verb,
                     at: clamp_time(*at),
                     until: grant.until.map(clamp_time),
                     note: note.clone(),
@@ -2401,11 +2791,17 @@ fn answer_of(
     };
     let scope = match scope {
         None => None,
-        // A route or connect grant is no one-verb request's card and is not a
-        // decline either: such an answer counts for nothing.
+        // A connect grant is no request's card and is not a decline either:
+        // such an answer counts for nothing.
         Some(g) => Some(scope_of(g)?),
     };
-    Some((HeldAnswer { id, request, from, scope }, origin))
+    // The live rank of an owner credential: an exit ask counts only at 2 or
+    // more (REQ-EXIT). A device key has none.
+    let rank = match from {
+        AnswerFrom::TargetOwner => engine.signer_rank(&signer),
+        _ => 0,
+    };
+    Some((HeldAnswer { id, request, from, rank, scope }, origin))
 }
 
 /// The device that holds the owner credential `pk` answers with. Rank 1 is an
@@ -2424,7 +2820,20 @@ fn in_this_mesh(engine: &Engine, d: &str, now: i64) -> bool {
     engine.member_until(d) > now
 }
 
-/// The asker's relation to this mesh's owner (docs/requests-contract.md):
+/// [`asker_kind`] for `asker` asking THIS device (a consent ask, which names
+/// no target but the device it reached): the one relationship decision every
+/// ask card reads, a signed request's and a consent ask's alike. A device
+/// that joined with a join key is not "your device": only an owner-enrolled
+/// one is (agent demo 2027-01-01: the desktop card said "your device" of a
+/// key-joined agent). Pure over the store.
+pub fn asker_kind_here(store: &Store, local_device: &DeviceKey, local_state: &LocalState, asker: &DeviceKey, clock_now: u64) -> AskerKind {
+    let now = effective_now(clock_now, store, Some(local_device), local_state);
+    let b = bridge_store(store, Some(local_device), local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, clamp_time(now));
+    asker_kind(store, &engine, &device_id(asker), &device_id(local_device))
+}
+
+/// The asker's relation to this mesh's owner (docs/protocol/requests.md):
 /// one of the owner's own devices, another person's device, or a device with
 /// temporary access.
 fn asker_kind(store: &Store, engine: &Engine, asker: &str, target: &str) -> AskerKind {
@@ -2452,16 +2861,6 @@ fn joined_with_ephemeral_key(store: &Store, device: &str) -> bool {
     })
 }
 
-/// Whether a live owner-device key is held on `local`.
-fn owner_key_held_here(store: &Store, engine: &Engine, local: &DeviceKey) -> bool {
-    store.iter().any(|(_, s)| {
-        let (Object::Genesis { cred } | Object::CredAdd { cred }) = &s.object else { return false };
-        cred.kind == CredKind::Device
-            && cred.held_on.as_ref() == Some(local)
-            && engine.cred_ok(&AccessSigner::Credential(cred_id(&cred.key)))
-    })
-}
-
 /// The device a counted answer (accept or decline) came from, unless it is
 /// this device or the answer names none (a passkey, or the phrase).
 fn answered_on(state: &RequestState, origins: &BTreeMap<String, AnswerOrigin>, local: &DeviceKey) -> Option<DeviceKey> {
@@ -2479,11 +2878,10 @@ fn answered_on(state: &RequestState, origins: &BTreeMap<String, AnswerOrigin>, l
 
 /// The grant an accepting answer shows, as the model's `Scope`.
 fn scope_of(g: &Grant) -> Option<Scope> {
-    let GrantVerb::Use(verb) = &g.verb else { return None };
     Some(Scope {
         from: grantee_id(&g.from),
         target: target_id(&g.target),
-        verb: convert_verb(*verb),
+        verb: asked_of(&g.verb)?,
         until: g.until.map(clamp_time),
     })
 }
@@ -2760,6 +3158,37 @@ pub fn audit_peer_history(
     )
 }
 
+/// Whether a peer's `reported` head of its own history contradicts what this
+/// device holds: the sequence number of the entry it contradicts, if so.
+/// The one place a reported head is judged (guarded by
+/// `a_reported_head_is_judged_in_one_place`).
+///
+/// A report is a snapshot of the sender's chain when it built the message,
+/// and a message can wait behind others (gossip rides a paced lane) while
+/// the entries the sender appended since reach this device another way. A
+/// device once took a peer's newest entry relayed by a third device, advanced
+/// its held head past it on the peer's next message, and then read a
+/// fingerprint the peer built before that entry as "truncated". So a report
+/// shorter than the held head is a lagging view, never evidence:
+/// only a hash is. A head no honest device ever reported is one with another
+/// hash at the held head's length, or at the sequence number of an entry
+/// stored here (`stored_hash_at`, on the contiguous prefix). A device whose
+/// chain was truly cut back is caught when it appends again (the new entry
+/// forks the one held here), and the entries cut from it stay here, shown.
+pub fn reported_head_contradicts(
+    held: Option<Head>,
+    reported: Head,
+    stored_hash_at: impl Fn(u64) -> Option<Hash>,
+) -> Option<u64> {
+    if reported.len == 0 {
+        return None;
+    }
+    let seq = reported.len - 1;
+    let held_at = held.filter(|h| h.len == reported.len).map(|h| h.hash);
+    let contradicted = held_at.into_iter().chain(stored_hash_at(seq)).any(|hash| hash != reported.hash);
+    contradicted.then_some(seq)
+}
+
 /// Check `peer`'s stored history chain and optional gossiped `reported` head
 /// against our previously `held` head at `now` with `retention_secs`.
 /// `Incomplete` (a gap above the held head) is `Unchanged`: no alert and no
@@ -2878,25 +3307,11 @@ pub fn audit_peer_history_at(
     };
 
     // The reported head is judged before an incomplete view returns: it does
-    // not depend on the stored chain, and a peer reporting a shorter or
-    // different head must still alert when our chain has a gap above the held
-    // head.
-    if let (Some(h), Some(r)) = (held, reported) {
-        if r.len < h.len {
-            return HistoryAudit::Tampered { seq: r.len, kind: "truncated" };
-        }
-        if h.len > 0 && r.len == h.len && r.hash != h.hash {
-            return HistoryAudit::Tampered { seq: h.len - 1, kind: "rewritten" };
-        }
-    }
-
+    // not depend on the stored chain, and a peer reporting a different head
+    // must still alert when our chain has a gap above the held head.
     if let Some(r) = reported {
-        if r.len > 0 {
-            if let Some(l) = find_by_seq(r.len - 1) {
-                if l.hash != r.hash {
-                    return HistoryAudit::Tampered { seq: r.len - 1, kind: "rewritten" };
-                }
-            }
+        if let Some(seq) = reported_head_contradicts(held, r, |seq| find_by_seq(seq).map(|l| l.hash)) {
+            return HistoryAudit::Tampered { seq, kind: "rewritten" };
         }
     }
 
@@ -2939,24 +3354,82 @@ fn grant_involves_peer(g: &Grant, peer: &DeviceKey) -> bool {
 /// answering for that key. A redemption is shown only with its key's record
 /// ([`insert_needs`], applied to every scope by [`visible_set_at`]), so the
 /// members of another group, and the owner's own keys, stay hidden.
-fn object_visible_to_key_joined(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
+fn object_visible_to_key_joined(store: &Store, s: &Signed, peer: &DeviceKey, related: &BTreeSet<DeviceKey>) -> bool {
     match &s.object {
         // A key signed with the group it makes is shown as the key is.
-        Object::Batch { items } => items.iter().all(|i| key_record_visible(store, &i.object, peer)),
-        o => key_record_visible(store, o, peer),
+        Object::Batch { items } => items.iter().all(|i| key_record_visible(store, &i.object, peer, related)),
+        o => key_record_visible(store, o, peer, related),
     }
 }
 
 /// [`object_visible_to_key_joined`] for one object, alone or a batch item.
-fn key_record_visible(store: &Store, o: &Object, peer: &DeviceKey) -> bool {
+/// A key member sees its own key, the keys of its groups, and each member
+/// a live owner-authorised grant relates it to (`related`, the engine's one
+/// answer [`Engine::grant_relates`], read by [`grant_related`]): the owner's
+/// grant between two devices is the owner's word that they deal with each
+/// other, whatever group admitted each (pairwise unconstrained; grants
+/// decide). Of a key's redemptions it sees those same members only, so a
+/// grant with one member of another group never shows the rest of it.
+fn key_record_visible(store: &Store, o: &Object, peer: &DeviceKey, related: &BTreeSet<DeviceKey>) -> bool {
     match o {
         Object::History { .. } | Object::OwnerAsk { .. } => false,
         Object::AuthKey { key_id, groups, .. } => {
-            redeemed_by(store, key_id, peer) || groups.iter().any(|g| key_joined_groups(store, peer).contains(g))
+            key_of_peer(store, key_id, groups, peer) || redeemers(store, key_id).iter().any(|d| related.contains(d))
         }
         Object::OwnedKey { key_id, .. } => redeemed_by(store, key_id, peer),
+        Object::Redeem { key_id, device, .. } => {
+            key_of_peer(store, key_id, &auth_key_groups(store, key_id), peer) || related.contains(device)
+        }
         _ => true,
     }
+}
+
+/// Is the key `key_id` (with its `groups`) one `peer` sees whole: one it
+/// redeemed, or one of a group it is in. Pure.
+fn key_of_peer(store: &Store, key_id: &KeyId, groups: &[tunlion_objects::GroupId], peer: &DeviceKey) -> bool {
+    redeemed_by(store, key_id, peer) || groups.iter().any(|g| key_joined_groups(store, peer).contains(g))
+}
+
+/// The groups the auth key `key_id` makes, as its record names them. Pure.
+fn auth_key_groups(store: &Store, key_id: &KeyId) -> Vec<tunlion_objects::GroupId> {
+    store
+        .items_of_kind(Kind::AuthKey)
+        .filter_map(|(_, o)| match o {
+            Object::AuthKey { key_id: k, groups, .. } if k == key_id => Some(groups.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// The devices that redeemed the key `key_id`. Pure.
+fn redeemers(store: &Store, key_id: &KeyId) -> Vec<DeviceKey> {
+    store
+        .about(&Ref::AuthKey(*key_id))
+        .filter_map(|(_, r)| match &r.object {
+            Object::Redeem { device, .. } => Some(*device),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The devices holding a redemption that a live owner-authorised grant
+/// relates `peer` to, by the engine's one answer ([`Engine::grant_relates`]:
+/// grants and accepted answers, revokes, ends, `CredRm` and ranks counted),
+/// judged as gossip judges the store ([`gossip_bridge`]) at `now`. Asked
+/// once per shown set. Pure.
+fn grant_related(store: &Store, peer: &DeviceKey, now: u64) -> BTreeSet<DeviceKey> {
+    let (b, eval_now) = gossip_bridge(store, now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, eval_now.min(i64::MAX as u64) as i64);
+    let me = device_id(peer);
+    store
+        .iter()
+        .filter_map(|(_, s)| match &s.object {
+            Object::Redeem { device, .. } => Some(*device),
+            _ => None,
+        })
+        .filter(|d| engine.grant_relates(&me, &device_id(d)))
+        .collect()
 }
 
 /// Whether `peer` redeemed the key `key_id`. Pure.
@@ -3136,6 +3609,7 @@ fn object_visible_to_scope(
     s: &Signed,
     scope: GossipPeerScope,
     retained_history: Option<&BTreeSet<Hash>>,
+    related: &BTreeSet<DeviceKey>,
 ) -> bool {
     match scope {
         GossipPeerScope::OwnerEnrolled => match s.object.kind() {
@@ -3145,7 +3619,7 @@ fn object_visible_to_scope(
             Kind::OwnerAsk => false,
             _ => true,
         },
-        GossipPeerScope::KeyJoined(ref peer) => object_visible_to_key_joined(store, s, peer),
+        GossipPeerScope::KeyJoined(ref peer) => object_visible_to_key_joined(store, s, peer, related),
         GossipPeerScope::Outsider(ref peer) => object_visible_to_outsider(store, s, peer),
     }
 }
@@ -3219,9 +3693,13 @@ pub fn visible_set_at(store: &Store, sender: Option<&DeviceKey>, scope: GossipPe
             _ => {}
         }
     }
+    let related = match scope {
+        GossipPeerScope::KeyJoined(ref peer) => grant_related(store, peer, now),
+        _ => BTreeSet::new(),
+    };
     let mut shown: BTreeSet<Hash> = store
         .iter()
-        .filter(|(h, s)| object_visible_to_scope(store, h, s, scope, retained.as_ref()))
+        .filter(|(h, s)| object_visible_to_scope(store, h, s, scope, retained.as_ref(), &related))
         .map(|(h, _)| *h)
         .collect();
     loop {
@@ -3588,7 +4066,7 @@ fn chunk_objects(root: Hash, mut raws: Vec<Vec<u8>>, out: &mut Vec<GossipMsg>) {
     let (deciding, audit): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
         raws.into_iter().partition(|raw| objects_msg_type(std::slice::from_ref(raw)) == GOSSIP_DECIDING_TYPE);
     for part in [deciding, audit] {
-        for chunk in part.chunks(MAX_GOSSIP_OBJECTS_PER_MSG) {
+        for chunk in gossip_object_chunks(&part) {
             out.push(GossipMsg::Objects { root, objects: chunk.to_vec() });
         }
     }
@@ -4436,6 +4914,8 @@ fn gossip_fingerprints(
 /// Check whether `peer` is admitted (not frozen/removed) by the persisted
 /// access store at `config_dir`. Returns `None` when no access store exists,
 /// `Some(true)` if admitted, and `Some(false)` if cut or the store is unreadable.
+/// The snapshot it reads is the one [`SharedAccessStore::refresh_cut_snapshot`]
+/// publishes.
 pub fn check_peer_admitted(
     cache: &SharedAccessStore,
     config_dir: &Path,
@@ -4443,30 +4923,9 @@ pub fn check_peer_admitted(
     peer: &DeviceKey,
     now: u64,
 ) -> Option<bool> {
-    if config_dir.as_os_str().is_empty() || !PersistentAccessStore::exists(config_dir) {
-        cache.set_cut_snapshot(CutSnapshot::Inactive);
-        return None;
-    }
-    match cache.with_store(config_dir, |ps| {
-        let cuts: BTreeSet<DeviceKey> =
-            all_cut_devices(ps.store(), self_key, ps.local_state(), now)
-                .into_iter()
-                .collect();
-        let privs = privileged_signers(ps.store(), self_key, ps.local_state(), now);
-        let held = held_hashes_from_store(ps.store());
-        cache.publish_mesh(ps.store(), self_key, ps.local_state(), now);
-        let admitted = !cuts.contains(peer);
-        Ok((CutSnapshot::Active(cuts), privs, held, ps.revision(), admitted))
-    }) {
-        Ok((snap, privs, held, rev, admitted)) => {
-            cache.set_snapshots_for_rev(snap, privs, held, rev, now);
-            Some(admitted)
-        }
-        Err(_) => {
-            cache.set_cut_snapshot(CutSnapshot::FailClosed);
-            Some(false)
-        }
-    }
+    cache
+        .refresh_cut_snapshot(config_dir, self_key, now)
+        .map(|snap| snap.standing(peer) == PeerStanding::Admitted)
 }
 
 /// The signed objects that cut `device`, encoded for a gossip `objs` message:
@@ -4494,7 +4953,8 @@ pub fn cut_objects_for(store: &Store, device: &DeviceKey) -> Vec<Vec<u8>> {
             out.push(s.encode());
         }
     }
-    out.truncate(MAX_GOSSIP_OBJECTS_PER_MSG);
+    let first = gossip_object_chunks(&out).first().map_or(0, |c| c.len());
+    out.truncate(first);
     out
 }
 
@@ -4548,6 +5008,137 @@ pub fn cert_revoked_frame(access: &SharedAccessStore, device: Option<&DeviceKey>
     f
 }
 
+/// The state format this build writes, as a literal (for the version stamp
+/// `update` reads from a build it has not run, cli `versions`). Bump it with
+/// every change to what the state files hold that an older build would
+/// misread; a build then refuses state newer than it knows
+/// ([`state_refusal`]).
+#[macro_export]
+macro_rules! state_format {
+    () => {
+        1
+    };
+}
+
+/// The oldest state format this build still reads, as a literal. 0 is state
+/// from before the format was numbered (0.9.10 and its pre-releases).
+#[macro_export]
+macro_rules! oldest_state_format {
+    () => {
+        0
+    };
+}
+
+/// The state format this build writes ([`state_format!`]).
+pub const STATE_FORMAT: u32 = state_format!();
+/// The oldest state format this build reads ([`oldest_state_format!`]).
+pub const OLDEST_STATE_FORMAT: u32 = oldest_state_format!();
+
+/// The one sentence for state a newer build wrote, in a format this build
+/// does not know. It names the fix ([`state_refusal`]).
+pub const NEWER_STATE: &str = "the state on this device was written by a newer tunlion than this one, \
+in a format this build cannot read: run the newer tunlion (`tunlion update`), or start over with \
+`tunlion down`, `tunlion reset`, then `tunlion setup` (or `tunlion join <code>`)";
+
+/// The state format of the access store at `config_dir`, as its local state
+/// file says: `None` when there is no such file, or it does not parse.
+/// 0 is state from before the format was numbered.
+pub fn state_format_at_blocking(config_dir: &Path) -> Option<u32> {
+    let raw = fs::read_to_string(config_dir.join(ACCESS_DIR).join(LOCAL_FILE)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    Some(v.get("format").and_then(|f| f.as_u64()).map(|f| u32::try_from(f).unwrap_or(u32::MAX)).unwrap_or(0))
+}
+
+/// Whether a build that reads state formats `oldest..=newest` reads state
+/// of format `format`. Pure.
+pub fn reads_state_format(format: u32, oldest: u32, newest: u32) -> bool {
+    (oldest..=newest).contains(&format)
+}
+
+/// The one sentence for state on disk this build cannot read: written by an
+/// older release (0.9.10 reads no older state, by design) or damaged. It
+/// names the fix. Every client that finds such state says this, in these
+/// words ([`state_refusal`]).
+pub const UNREADABLE_STATE: &str = "the state on this device was written by an older release or is damaged, \
+and this build cannot read it: run `tunlion down`, then `tunlion reset`, then `tunlion setup` \
+(or `tunlion join <code>`)";
+
+/// THE decision "this build can read the state on disk at `config_dir`":
+/// `Some(UNREADABLE_STATE)` when an access store is there whose local state
+/// does not parse, whose log has a frame no log of this build has, or whose
+/// log holds an object this build cannot decode (what an older release
+/// wrote: 0.9.10 reads none of it, and such an object makes the store
+/// corrupt whatever its kind). No store (a device not set up yet) is not a
+/// refusal. Every reader that must not run on a half-read identity asks this
+/// first: the CLI before any command but the ones that fix it, the daemon
+/// before it serves, and `update` of the build it is about to install.
+/// Before it, the owner's Mac ran a 0.9.10 daemon on 0.9.9 state: its status
+/// showed known devices and "names start after setup", it cut its own
+/// devices as "device revoked" and it dropped the others every 3 s.
+///
+/// `depth` says how far it looks ([`StateCheck`]). `Format` is cheap and
+/// lock-free, because every command asks it: the files are read once and
+/// each object is decoded, never verified (verifying the whole log costs
+/// 0.2 s for 5k objects, release build, on build-1). A torn last frame is what
+/// an append in progress or a crash leaves, and every open recovers it, so it
+/// is not a refusal. A file it is not allowed to read is not this decision's
+/// to answer (the reader that needs it says so). `Verified` is that, then
+/// the full open every store reader makes (each signature verified, the
+/// genesis and mesh an active store needs, the root and log generation
+/// parsed): what the daemon asks before it serves, since a store whose
+/// objects decode but do not verify would otherwise start a daemon that
+/// refuses every link forever. Either way a store another program holds
+/// locked is busy, never unreadable, so nothing tells a person to reset a
+/// healthy identity.
+pub fn state_refusal(config_dir: &Path, depth: StateCheck) -> Option<&'static str> {
+    if config_dir.as_os_str().is_empty() || !PersistentAccessStore::exists(config_dir) {
+        return None;
+    }
+    // The format first: state a newer build wrote is refused by version,
+    // before any of it is decoded the way this build would.
+    if let Some(format) = state_format_at_blocking(config_dir) {
+        if !reads_state_format(format, OLDEST_STATE_FORMAT, STATE_FORMAT) {
+            return Some(if format > STATE_FORMAT { NEWER_STATE } else { UNREADABLE_STATE });
+        }
+    }
+    if !store_format_readable_blocking(&config_dir.join(ACCESS_DIR)) {
+        return Some(UNREADABLE_STATE);
+    }
+    match depth {
+        StateCheck::Format => None,
+        StateCheck::Verified => match PersistentAccessStore::open(config_dir) {
+            Ok(_) => None,
+            Err(e) if is_busy(&e) => None,
+            Err(_) => Some(UNREADABLE_STATE),
+        },
+    }
+}
+
+/// How far [`state_refusal`] looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateCheck {
+    /// Every object decodes and the local state parses: cheap, for every
+    /// command.
+    Format,
+    /// And the store opens as every reader opens it, each signature
+    /// verified: for the daemon before it serves, and `id`, which `update`
+    /// asks of the build it is about to install.
+    Verified,
+}
+
+/// [`state_refusal`]'s reading of the store directory `dir`. Pure over the
+/// bytes of its two files.
+fn store_format_readable_blocking(dir: &Path) -> bool {
+    match fs::read_to_string(dir.join(LOCAL_FILE)) {
+        Ok(raw) if serde_json::from_str::<LocalState>(&raw).is_err() => return false,
+        _ => {}
+    }
+    let Ok(buf) = fs::read(dir.join(OBJECTS_LOG)) else { return true };
+    // A torn tail is cut off on open, so it is readable; corrupt bytes are not.
+    let (frames, _, tail) = scan_log(&buf);
+    !matches!(tail, LogTail::Corrupt(_)) && frames.into_iter().all(|r| Signed::decode(&buf[r]).is_ok())
+}
+
 /// Non-blocking snapshot of cut device keys published for event-loop reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum CutSnapshot {
@@ -4558,14 +5149,65 @@ pub enum CutSnapshot {
 }
 
 impl CutSnapshot {
-    pub fn is_cut(&self, peer: &DeviceKey) -> bool {
+    /// What this snapshot says of `peer` ([`PeerStanding`]). The one reading
+    /// of a snapshot: there is no yes-or-no "is it cut", because a store that
+    /// could not be read says neither.
+    pub fn standing(&self, peer: &DeviceKey) -> PeerStanding {
         match self {
-            CutSnapshot::Inactive => false,
-            CutSnapshot::FailClosed => true,
-            CutSnapshot::Active(set) => set.contains(peer),
+            CutSnapshot::Inactive => PeerStanding::Admitted,
+            CutSnapshot::FailClosed => PeerStanding::Unknown,
+            CutSnapshot::Active(set) if set.contains(peer) => PeerStanding::Cut,
+            CutSnapshot::Active(_) => PeerStanding::Admitted,
         }
     }
 }
+
+/// A peer's standing in the published cut snapshot, with its reason. It
+/// replaces a yes-or-no "is the peer cut", which read a store this device
+/// could not read (older state, damage, or busy) as a cut: the owner's Mac
+/// on 0.9.9 state told build-1 "device revoked", refused joiners as
+/// "frozen or removed", and dropped its links as revoked.
+///
+/// - `Cut`: the owner removed or froze the device. Only this is ever told
+///   to a peer as a revocation (`cert_revoked_frame`) or to a joiner as
+///   "frozen or removed".
+/// - `Unknown`: the store was not read just now. Fail closed: the peer is
+///   refused like a cut one (`refuses`), but in words of its own, never as
+///   revoked or removed, and nothing is recorded against its key.
+/// - `Admitted`: neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerStanding {
+    Admitted,
+    Cut,
+    Unknown,
+}
+
+impl PeerStanding {
+    /// Is the peer kept out (fail closed: `Cut` or `Unknown`)? For the
+    /// decision to refuse. What the refusal SAYS is never decided from this:
+    /// match on the standing for that.
+    pub fn refuses(self) -> bool {
+        !matches!(self, PeerStanding::Admitted)
+    }
+}
+
+/// The words a log line says of a standing.
+impl std::fmt::Display for PeerStanding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            PeerStanding::Admitted => "admitted by the access store",
+            PeerStanding::Cut => "frozen or removed in access store",
+            PeerStanding::Unknown => "the access store was not read just now",
+        })
+    }
+}
+
+/// What a joiner or a peer refused because this device could not read its
+/// access store just now is told: no revocation, no remedy (a busy store
+/// needs none; state that is truly unreadable is refused with its remedy
+/// before the daemon starts, `state_refusal`).
+pub const STANDING_UNKNOWN: &str =
+    "this device could not read its access store just now, so it admits no device until it can";
 
 pub struct PersistentAccessStore {
     dir: PathBuf,
@@ -4686,7 +5328,7 @@ impl SharedAccessStore {
     /// member too)? Never touches the store or its file lock. Unknown is no.
     pub fn mesh_vouches_now(&self, peer: &DeviceKey) -> bool {
         matches!(self.cut_snapshot(), CutSnapshot::Active(_))
-            && !self.is_peer_cut(peer)
+            && self.peer_standing(peer) == PeerStanding::Admitted
             && self
                 .mesh_members
                 .read()
@@ -4769,12 +5411,13 @@ impl SharedAccessStore {
         }
     }
 
-    /// Lock-free read of the latest published cut set (never hits disk or waits on store locks).
-    pub fn is_peer_cut(&self, peer: &DeviceKey) -> bool {
+    /// Lock-free read of `peer`'s standing in the latest published cut
+    /// snapshot (never hits disk or waits on store locks).
+    pub fn peer_standing(&self, peer: &DeviceKey) -> PeerStanding {
         self.cut_state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_cut(peer)
+            .standing(peer)
     }
 
     /// Lock-free: does `objects` carry at least one object this store does
@@ -4834,7 +5477,15 @@ impl SharedAccessStore {
             .clone()
     }
 
+    /// Tests only: put `snap` as if a publisher had. Production publishes
+    /// through [`Self::publish_read`], [`Self::publish_unreadable`] and
+    /// [`Self::publish_no_store`] (guard `the_cut_snapshot_has_one_publisher`).
+    #[doc(hidden)]
     pub fn set_cut_snapshot(&self, snap: CutSnapshot) {
+        self.put_snapshot(snap)
+    }
+
+    fn put_snapshot(&self, snap: CutSnapshot) {
         if !matches!(snap, CutSnapshot::Active(_)) {
             self.set_mesh_members(None);
             self.self_member
@@ -4862,7 +5513,7 @@ impl SharedAccessStore {
         *guard = snap;
     }
 
-    pub fn set_snapshots(
+    fn set_snapshots(
         &self,
         snap: CutSnapshot,
         privileged: BTreeSet<PublicKey>,
@@ -4894,7 +5545,7 @@ impl SharedAccessStore {
         *guard = snap;
     }
 
-    pub fn set_snapshots_for_rev(
+    fn set_snapshots_for_rev(
         &self,
         snap: CutSnapshot,
         privileged: BTreeSet<PublicKey>,
@@ -4921,36 +5572,63 @@ impl SharedAccessStore {
         meta.0 == rev && meta.0 != 0 && now.saturating_sub(meta.1) < max_age_secs
     }
 
-    /// Refresh and publish the cut and privileged-signer snapshots off the event loop.
+    /// Read the store at `config_dir` and publish what it says
+    /// ([`Self::publish_read`], [`Self::publish_unreadable`],
+    /// [`Self::publish_no_store`]): the snapshot published, or `None` when
+    /// there is no store.
     pub fn refresh_cut_snapshot(
         &self,
         config_dir: &Path,
         self_key: Option<&DeviceKey>,
         now: u64,
-    ) -> CutSnapshot {
+    ) -> Option<CutSnapshot> {
         if config_dir.as_os_str().is_empty() || !PersistentAccessStore::exists(config_dir) {
-            self.set_cut_snapshot(CutSnapshot::Inactive);
-            return CutSnapshot::Inactive;
+            self.publish_no_store();
+            return None;
         }
         match self.with_store(config_dir, |ps| {
-            let cuts: BTreeSet<DeviceKey> =
-                all_cut_devices(ps.store(), self_key, ps.local_state(), now)
-                    .into_iter()
-                    .collect();
-            let privs = privileged_signers(ps.store(), self_key, ps.local_state(), now);
-            let held = held_hashes_from_store(ps.store());
-            self.publish_mesh(ps.store(), self_key, ps.local_state(), now);
-            Ok((CutSnapshot::Active(cuts), privs, held, ps.revision()))
+            self.publish_read(ps.store(), ps.local_state(), ps.revision(), self_key, now);
+            Ok(())
         }) {
-            Ok((snap, privs, held, rev)) => {
-                self.set_snapshots_for_rev(snap.clone(), privs, held, rev, now);
-                snap
-            }
-            Err(_) => {
-                self.set_cut_snapshot(CutSnapshot::FailClosed);
-                CutSnapshot::FailClosed
-            }
+            Ok(()) => {}
+            Err(_) => self.publish_unreadable(),
         }
+        Some(self.cut_snapshot())
+    }
+
+    /// THE one publisher of the cut snapshot from a store that was read: the
+    /// devices it cuts, its privileged signers, the objects it holds and the
+    /// mesh it vouches for, all of one read at `rev`. Returns the cut devices.
+    /// Every store reader that changes or rereads the store publishes
+    /// through this (or, when it could not read the store, through
+    /// [`Self::publish_unreadable`]; with no store, [`Self::publish_no_store`]):
+    /// one owner, so no reader publishes a snapshot that says something the
+    /// others' do not (guard `the_cut_snapshot_has_one_publisher`).
+    pub fn publish_read(
+        &self,
+        store: &Store,
+        local: &LocalState,
+        rev: u64,
+        self_key: Option<&DeviceKey>,
+        now: u64,
+    ) -> Vec<DeviceKey> {
+        let cuts = all_cut_devices(store, self_key, local, now);
+        let privs = privileged_signers(store, self_key, local, now);
+        let held = held_hashes_from_store(store);
+        self.publish_mesh(store, self_key, local, now);
+        self.set_snapshots_for_rev(CutSnapshot::Active(cuts.iter().copied().collect()), privs, held, rev, now);
+        cuts
+    }
+
+    /// Publish that the store is there and could not be read just now (busy
+    /// or failed): every standing is `Unknown` ([`PeerStanding`]).
+    pub fn publish_unreadable(&self) {
+        self.put_snapshot(CutSnapshot::FailClosed);
+    }
+
+    /// Publish that there is no access store: nobody is cut.
+    pub fn publish_no_store(&self) {
+        self.put_snapshot(CutSnapshot::Inactive);
     }
 
     pub fn with_store<R>(
@@ -5608,6 +6286,50 @@ impl PersistentAccessStore {
     pub fn insert_many_raw(&mut self, raws: &[Vec<u8>]) -> Result<(Vec<Hash>, Vec<(usize, Refusal)>)> {
         let _lock = AccessLock::acquire(&self.lock_path)?;
         self.refresh_unlocked()?;
+        self.insert_many_locked(raws)
+    }
+
+    /// Insert every one of `signed`, or none: ending or extending a device's
+    /// access here (a new grant and its old grant's revoke) is one change,
+    /// never half of one.
+    /// - In memory: under one lock, each is inserted into a copy of the store
+    ///   first; a refused one writes nothing.
+    /// - On disk: the new objects are appended as ONE group, in the given
+    ///   order, durable before this returns; a write torn by power loss is
+    ///   cut off whole on the next open ([`scan_log`]), never leaving the
+    ///   revoke without the grant that replaced it.
+    /// - The copy becomes the store only once the append succeeded: a failed
+    ///   write (a full disk) leaves memory as the disk is.
+    pub fn insert_all_or_none(&mut self, signed: &[Signed]) -> Result<Vec<Hash>> {
+        let _lock = AccessLock::acquire(&self.lock_path)?;
+        self.refresh_unlocked()?;
+        let mut probe = self.store.clone();
+        let mut new: Vec<(Hash, Vec<u8>)> = Vec::new();
+        for s in signed {
+            let raw = s.encode();
+            if let Inserted::New(h) = probe.insert(&raw, self.verifier.as_ref()).map_err(|r| anyhow!("object refused: {}", r.as_str()))? {
+                new.push((h, raw));
+            }
+        }
+        if new.is_empty() {
+            return Ok(Vec::new());
+        }
+        let frames: Vec<&[u8]> = new.iter().map(|(_, raw)| raw.as_slice()).collect();
+        let written = append_object_group(&self.objects_path, &frames)?;
+        self.store = probe;
+        self.loaded_log_offset += written;
+        if self.loaded_log_ino.is_none() {
+            self.loaded_log_ino = file_ino(&self.objects_path);
+        }
+        self.cached_store = Arc::new(self.store.clone());
+        self.revision = self.revision.saturating_add(1);
+        let inserted: Vec<Hash> = new.into_iter().map(|(h, _)| h).collect();
+        self.note_redeem_sights(&inserted)?;
+        self.retire_pairings_of_new_enrols(&inserted)?;
+        Ok(inserted)
+    }
+
+    fn insert_many_locked(&mut self, raws: &[Vec<u8>]) -> Result<(Vec<Hash>, Vec<(usize, Refusal)>)> {
         let before: BTreeSet<Hash> = self.store.iter().map(|(h, _)| *h).collect();
         let refs: Vec<&[u8]> = raws.iter().map(|b| b.as_slice()).collect();
         let refused = self.store.insert_many(&refs, self.verifier.as_ref());
@@ -5636,9 +6358,17 @@ impl PersistentAccessStore {
     /// One key, one relationship, at the one place an accepted object becomes
     /// effective here: a device whose `Enrol` was just applied is a member, so
     /// the pairing this device held for its key is retired (the device store
-    /// beside this one; a revoked record stays). Every write path that
+    /// beside this one; a revoked record stays). And removal forgets: a
+    /// device whose `Remove` was just applied is dropped from this device's
+    /// records (`DeviceStore::forget_removed_keys`). Every write path that
     /// appends objects calls it; a guard keeps a new one from skipping it.
     fn retire_pairings_of_new_enrols(&self, hashes: &[Hash]) -> Result<()> {
+        let removes: Vec<[u8; 32]> = hashes.iter().filter_map(|h| self.store.get(h)).flat_map(|s| removed_in(&s.object)).collect();
+        if !removes.is_empty() {
+            if let Some(config_dir) = self.dir.parent() {
+                crate::recv::store::DeviceStore::open(config_dir).forget_removed_keys(self, &removes, now_utc_secs())?;
+            }
+        }
         let keys: Vec<[u8; 32]> = hashes
             .iter()
             .filter_map(|h| match self.store.get(h).map(|s| &s.object) {
@@ -5913,7 +6643,7 @@ impl PersistentAccessStore {
         if let Inserted::New(_) = ins {
             // This device's own audit record: durable in the next batch, so
             // neither the exec it records nor the store's lock waits on the
-            // disk for it (docs/design-access.md, section 6).
+            // disk for it (docs/design/access.md, section 6).
             self.loaded_log_offset +=
                 append_object_log_as(&self.objects_path, &[raw.as_slice()], Durability::Batched)?;
             if self.loaded_log_ino.is_none() {
@@ -6025,7 +6755,7 @@ impl PersistentAccessStore {
         // batch, like this device's own; anything that can change a decision
         // is durable before the append returns. A gossip apply fsynced every
         // peer's history record, one per exec per device, under the store's
-        // lock (docs/design-access.md, section 6).
+        // lock (docs/design/access.md, section 6).
         let durability = if inserted
             .iter()
             .filter_map(|h| self.store.get(h))
@@ -6300,116 +7030,15 @@ fn read_local_state(path: &Path) -> Result<LocalState> {
     }
 }
 
+/// THE writer of the local state file, and so of the state format: every
+/// write stamps [`STATE_FORMAT`], whatever the struct held.
 fn write_local_state(path: &Path, state: &LocalState) -> Result<()> {
-    let raw = serde_json::to_string_pretty(state)?;
+    let stamped = LocalState { format: STATE_FORMAT, ..state.clone() };
+    let raw = serde_json::to_string_pretty(&stamped)?;
     SecretFile::write_str(path, &raw)
         .with_context(|| format!("write {}", path.display()))
 }
 
-/// Whether an object only takes authority away: a revocation, a removal, a
-/// freeze, a never, a key revocation, a departure, or a batch of only those.
-/// A credential removal that keeps keys can rescue them, so it counts as a
-/// grant here. Pure.
-fn takes_authority_away(obj: &Object) -> bool {
-    match obj {
-        Object::CredRm { keep, .. } => keep.is_empty(),
-        Object::Revoke { .. }
-        | Object::Remove { .. }
-        | Object::Freeze { .. }
-        | Object::Never { .. }
-        | Object::KeyRevoke { .. }
-        | Object::Left { .. } => true,
-        Object::Batch { items } => !items.is_empty() && items.iter().all(|i| takes_authority_away(&i.object)),
-        _ => false,
-    }
-}
-
-/// Whether loading this device's own log may leave out a stored object the
-/// store refused with `why`, `kind` being what its envelope names (`None`:
-/// not even the envelope reads), without calling the log corrupt. The ONE
-/// answer for every load (open, reload, refresh, compaction).
-///
-/// Yes only where the object grants and this build cannot read it: its body
-/// is in a format this build does not have (`Malformed`: a 0.9.7 join key
-/// names its groups by text, 0.9.8 by id), or it rests on such an object (a
-/// redemption of that join key: `UnknownAuthKey`, since the log held the key
-/// when the redemption was taken). Leaving out an object that only grants
-/// takes authority away, never adds it, so the store opens on what it reads
-/// instead of not at all (every reader then saw no mesh). Anything else,
-/// and any unread object of a kind that can take authority away, stays
-/// corruption.
-fn left_out_on_load(kind: Option<Kind>, why: Refusal) -> bool {
-    let Some(kind) = kind else { return false };
-    match why {
-        Refusal::Malformed | Refusal::UnknownAuthKey => only_grants(kind),
-        Refusal::NonCanonical
-        | Refusal::Version
-        | Refusal::Signature
-        | Refusal::UnknownSigner
-        | Refusal::SignerNotAllowed
-        | Refusal::RedeemProof
-        | Refusal::BatchCredential => false,
-    }
-}
-
-/// Whether an object of `kind`, whatever its body, can only add authority
-/// or say something of no consequence to a decision: one the store may be
-/// without and decide no more permissively. Every kind is listed, so a new
-/// kind is decided here when it is added.
-fn only_grants(kind: Kind) -> bool {
-    match kind {
-        Kind::Grant
-        | Kind::Exception
-        | Kind::AuthKey
-        | Kind::OwnedKey
-        | Kind::Redeem
-        | Kind::Pair
-        | Kind::Publish
-        | Kind::Link
-        | Kind::Request
-        | Kind::Answer
-        | Kind::History
-        | Kind::OwnerAsk => true,
-        // Membership and names select who a never or a cut reaches (a tag, a
-        // group's name, a device's name), the mesh itself, credentials and
-        // every restriction: without one, a decision could come out wider.
-        Kind::Genesis
-        | Kind::Mesh
-        | Kind::MeshName
-        | Kind::CredAdd
-        | Kind::CredRm
-        | Kind::Enrol
-        | Kind::Rename
-        | Kind::Remove
-        | Kind::Freeze
-        | Kind::Unfreeze
-        | Kind::GroupMake
-        | Kind::GroupRename
-        | Kind::Tag
-        | Kind::Untag
-        | Kind::SvcTag
-        | Kind::Revoke
-        | Kind::Never
-        | Kind::KeyRevoke
-        | Kind::Left
-        | Kind::Batch => false,
-    }
-}
-
-/// Load a store's own log into `store`. A refusal is corruption (the
-/// caller bails), except where the policy changed under the log: an object
-/// whose signature is the signer's but that the verifier's policy no longer
-/// accepts (a passkey signature without user verification, from before that
-/// was required) does not stop the store from opening, and the log is left
-/// untouched. The rule, so the upgrade never fails open:
-///
-/// **A stored, integrity-valid restriction always stands.** Such an object
-/// that only takes authority away (a revocation, a removal, a freeze, ...)
-/// is loaded on its signature alone, so a key or device it cut stays cut.
-/// One that grants authority is ignored, reported once on stderr. This is
-/// the load path only: gossip still refuses every new such object.
-///
-/// Returns how many objects were ignored.
 /// What [`PersistentAccessStore::open_shared`] compares: the identity of each
 /// file a write changes (`None`: the file is not there).
 pub(crate) type SharedFingerprint = [Option<(Option<u64>, u64, Option<std::time::SystemTime>)>; 4];
@@ -6424,86 +7053,96 @@ pub(crate) fn shared_fingerprint(config_dir: &Path) -> SharedFingerprint {
     [one(OBJECTS_LOG), one(LOG_GEN_FILE), one(LOCAL_FILE), one(ACTIVE_MARKER)]
 }
 
+/// Load a store's own log into `store`. Any refusal is corruption: the
+/// caller bails with the index of the first refused object and its reason.
 fn load_own_log<B: AsRef<[u8]>>(
     store: &mut Store,
     raws: &[B],
     verifier: &(dyn Verifier + Send + Sync),
-) -> std::result::Result<usize, (usize, tunlion_objects::Refusal)> {
+) -> std::result::Result<(), (usize, tunlion_objects::Refusal)> {
     if raws.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
     note_verified(raws.len());
-    let all: Vec<&[u8]> = raws.iter().map(|b| b.as_ref()).collect();
-    let refused = store.insert_many(&all, verifier);
-    // Objects this build cannot read, and what rests on them, are left out
-    // (`left_out_on_load`); the rest of the load judges what remains.
-    let (unread, refused): (Vec<(usize, Refusal)>, Vec<(usize, Refusal)>) =
-        refused.into_iter().partition(|(i, why)| left_out_on_load(Signed::kind_of(all[*i]), *why));
-    let unread: BTreeSet<usize> = unread.into_iter().map(|(i, _)| i).collect();
-    if !unread.is_empty() {
-        static UNREAD_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !UNREAD_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            eprintln!(
-                "warning: {} object(s) in the access log are in a format this build does not read (or rest on one) and \
-                 only grant; they are ignored and kept in the log",
-                unread.len()
-            );
+    let refs: Vec<&[u8]> = raws.iter().map(|b| b.as_ref()).collect();
+    match store.insert_many(&refs, verifier).first() {
+        Some(first) => Err(*first),
+        None => Ok(()),
+    }
+}
+
+/// The length tag that opens a group of frames in the object log: objects
+/// written as one change (`insert_all_or_none`), all of them or none.
+/// `[GROUP_TAG][count][count frames][sha256 of those frames' bytes]`.
+const GROUP_TAG: u32 = u32::MAX;
+
+/// What a scan of the object log's bytes found after its last whole entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LogTail {
+    /// Every byte belongs to a whole entry.
+    Clean,
+    /// A frame or group the write did not finish (power loss): from `end`
+    /// on, nothing counts, and a reopen cuts it off.
+    Torn,
+    /// Bytes that are no torn write: `why`.
+    Corrupt(String),
+}
+
+/// The object log's entries in `buf`: every frame of every whole entry, in
+/// order (a group's frames only when the whole group and its checksum are
+/// there), where the whole entries end, and what follows them. One reader of
+/// the format for the store, the format check and repair. Pure.
+fn scan_log(buf: &[u8]) -> (Vec<std::ops::Range<usize>>, usize, LogTail) {
+    let mut frames = Vec::new();
+    let mut pos = 0usize;
+    // One frame at `at`: its range and where the next entry starts.
+    let frame_at = |at: usize| -> Result<(std::ops::Range<usize>, usize), LogTail> {
+        let Some(head) = buf.get(at..at + 4) else { return Err(LogTail::Torn) };
+        let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        if len == 0 || len > MAX_OBJECT {
+            return Err(LogTail::Corrupt(format!("invalid frame length {len}")));
         }
-    }
-    let Some(first) = refused.first().copied() else { return Ok(unread.len()) };
-    let Some(integrity) = verifier.integrity_only() else { return Err(first) };
-    // The integrity check below runs over what remains; indexes stay `all`'s.
-    let kept_idx: Vec<usize> = (0..all.len()).filter(|i| !unread.contains(i)).collect();
-    let refs: Vec<&[u8]> = kept_idx.iter().map(|i| all[*i]).collect();
-    let refused: Vec<(usize, Refusal)> = refused
-        .into_iter()
-        .map(|(i, why)| (kept_idx.binary_search(&i).expect("a refused object not left out is kept"), why))
-        .collect();
-    // Every object must still load when only signatures are checked: then
-    // each refusal above is the policy's (or rests on an object that is).
-    let mut check = Store::new(*store.root());
-    if let Some((i, why)) = check.insert_many(&refs, integrity.as_ref()).first().copied() {
-        return Err((kept_idx[i], why));
-    }
-    // A stored restriction stands on its signature alone, and so do the
-    // credential declarations its signer rests on (the key that froze a
-    // device must still be a key, or the freeze would count for nothing):
-    // a restriction stands whenever its signer was ever valid on integrity.
-    let decoded: Vec<(usize, Signed)> =
-        refused.iter().filter_map(|(i, _)| Signed::decode(refs[*i]).ok().map(|s| (*i, s))).collect();
-    let mut keep: BTreeSet<usize> =
-        decoded.iter().filter(|(_, s)| takes_authority_away(&s.object)).map(|(i, _)| *i).collect();
-    let mut signers: BTreeSet<PublicKey> =
-        decoded.iter().filter(|(i, _)| keep.contains(i)).map(|(_, s)| s.signer.clone()).collect();
-    loop {
-        let mut grew = false;
-        for (i, s) in &decoded {
-            if let Object::CredAdd { cred } = &s.object {
-                if signers.contains(&cred.key) && keep.insert(*i) {
-                    signers.insert(s.signer.clone());
-                    grew = true;
+        if buf.len() - (at + 4) < len {
+            return Err(LogTail::Torn);
+        }
+        Ok((at + 4..at + 4 + len, at + 4 + len))
+    };
+    while pos < buf.len() {
+        let Some(head) = buf.get(pos..pos + 4) else { return (frames, pos, LogTail::Torn) };
+        if u32::from_be_bytes([head[0], head[1], head[2], head[3]]) != GROUP_TAG {
+            match frame_at(pos) {
+                Ok((r, next)) => {
+                    frames.push(r);
+                    pos = next;
                 }
+                Err(t) => return (frames, pos, t),
+            }
+            continue;
+        }
+        let Some(c) = buf.get(pos + 4..pos + 8) else { return (frames, pos, LogTail::Torn) };
+        let count = u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as usize;
+        if count == 0 {
+            return (frames, pos, LogTail::Corrupt("empty group".into()));
+        }
+        let mut at = pos + 8;
+        let mut group = Vec::with_capacity(count);
+        for _ in 0..count {
+            match frame_at(at) {
+                Ok((r, next)) => {
+                    group.push(r);
+                    at = next;
+                }
+                Err(t) => return (frames, pos, t),
             }
         }
-        if !grew {
-            break;
+        let Some(sum) = buf.get(at..at + 32) else { return (frames, pos, LogTail::Torn) };
+        if digest::digest(&digest::SHA256, &buf[pos + 8..at]).as_ref() != sum {
+            return (frames, pos, LogTail::Corrupt("group checksum mismatch".into()));
         }
+        frames.extend(group);
+        pos = at + 32;
     }
-    let kept_raws: Vec<&[u8]> = keep.iter().map(|i| refs[*i]).collect();
-    let kept = if kept_raws.is_empty() {
-        0
-    } else {
-        kept_raws.len() - store.insert_many(&kept_raws, integrity.as_ref()).len()
-    };
-    let ignored = refused.len() - kept;
-    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if ignored > 0 && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        eprintln!(
-            "warning: {ignored} owner object(s) in the access log were signed by a passkey without user verification (a \
-             PIN or fingerprint) and grant something; they are ignored and kept in the log"
-        );
-    }
-    Ok(ignored + unread.len())
+    (frames, pos, LogTail::Clean)
 }
 
 fn read_object_log_from(
@@ -6532,40 +7171,22 @@ fn read_object_log_from(
     f.read_to_end(&mut buf)
         .with_context(|| format!("read {}", path.display()))?;
 
-    let mut pos = 0usize;
-    let mut out = Vec::new();
+    let (frames, end, tail) = scan_log(&buf);
     let mut truncated = 0u64;
-    while pos < buf.len() {
-        let remaining = buf.len() - pos;
-        if remaining < 4 {
-            if truncate_tail {
-                truncated = remaining as u64;
-                let valid_end = start_offset + pos as u64;
-                f.set_len(valid_end)?;
-                sync_all_sim(&f)?;
-                break;
-            }
-            bail!("corrupt access object log {}: truncated frame length", path.display());
+    match tail {
+        LogTail::Clean => {}
+        // A write the process did not finish: cut it off, whole entries
+        // stay (a group is one entry: all of it, or none).
+        LogTail::Torn if truncate_tail => {
+            truncated = (buf.len() - end) as u64;
+            f.set_len(start_offset + end as u64)?;
+            sync_all_sim(&f)?;
         }
-        let len = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
-        if len == 0 || len > MAX_OBJECT {
-            bail!("corrupt access object log {}: invalid frame length {len}", path.display());
-        }
-        if remaining - 4 < len {
-            if truncate_tail {
-                truncated = remaining as u64;
-                let valid_end = start_offset + pos as u64;
-                f.set_len(valid_end)?;
-                sync_all_sim(&f)?;
-                break;
-            }
-            bail!("corrupt access object log {}: invalid frame length {len}", path.display());
-        }
-        pos += 4;
-        out.push(buf[pos..pos + len].to_vec());
-        pos += len;
+        LogTail::Torn => bail!("corrupt access object log {}: truncated frame", path.display()),
+        LogTail::Corrupt(why) => bail!("corrupt access object log {}: {why}", path.display()),
     }
-    Ok((out, start_offset + pos as u64, truncated))
+    let out = frames.into_iter().map(|r| buf[r].to_vec()).collect();
+    Ok((out, start_offset + end as u64, truncated))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6717,28 +7338,15 @@ pub fn repair_store(
     let mut valid_frames: Vec<Vec<u8>> = Vec::new();
     let mut dropped_frames = 0usize;
     let mut quarantined_bytes: Vec<u8> = Vec::new();
-    let mut pos = 0usize;
-    while pos < raw_bytes.len() {
-        let remaining = raw_bytes.len() - pos;
-        if remaining < 4 {
-            dropped_frames += 1;
-            append_length_prefixed(&mut quarantined_bytes, &raw_bytes[pos..]);
-            break;
-        }
-        let len = u32::from_be_bytes([
-            raw_bytes[pos],
-            raw_bytes[pos + 1],
-            raw_bytes[pos + 2],
-            raw_bytes[pos + 3],
-        ]) as usize;
-        if len == 0 || len > MAX_OBJECT || remaining - 4 < len {
-            dropped_frames += 1;
-            append_length_prefixed(&mut quarantined_bytes, &raw_bytes[pos..]);
-            break;
-        }
-        pos += 4;
-        let frame = &raw_bytes[pos..pos + len];
-        pos += len;
+    let (frames, end, tail) = scan_log(&raw_bytes);
+    if tail != LogTail::Clean {
+        // What follows the last whole entry (a torn or corrupt tail, a group
+        // that is not whole) is quarantined as one piece.
+        dropped_frames += 1;
+        append_length_prefixed(&mut quarantined_bytes, &raw_bytes[end..]);
+    }
+    for r in frames {
+        let frame = &raw_bytes[r];
         match Signed::decode(frame) {
             Ok(signed) if signed.verify_signature(verifier).is_ok() => {
                 if root.is_none() {
@@ -6962,7 +7570,7 @@ enum Durability {
 
 /// How long a batched append may wait to be made durable. The records of a
 /// box that loses power within it are lost; a crash of the daemon alone
-/// loses nothing (the kernel holds the write). docs/design-access.md, section 6.
+/// loses nothing (the kernel holds the write). docs/design/access.md, section 6.
 pub const HISTORY_SYNC_BATCH: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Object logs written past their last fsync, made durable by the batch
@@ -7007,10 +7615,12 @@ fn append_object_log_as(path: &Path, frames: &[&[u8]], durability: Durability) -
     if frames.is_empty() {
         return Ok(0);
     }
-    if let Some(parent) = path.parent() {
-        crate::recv::store::create_private_dir_all(parent)?;
-    }
-    let was_new = !path.exists();
+    let batch = frame_bytes(frames)?;
+    write_log_bytes(path, &batch, durability)
+}
+
+/// `frames` as the log writes them: each length-prefixed, in order.
+fn frame_bytes(frames: &[&[u8]]) -> Result<Vec<u8>> {
     let total: usize = frames.iter().map(|r| 4 + r.len()).sum();
     let mut batch = Vec::with_capacity(total);
     for raw in frames {
@@ -7021,6 +7631,42 @@ fn append_object_log_as(path: &Path, frames: &[&[u8]], durability: Durability) -
         batch.extend_from_slice(&len.to_be_bytes());
         batch.extend_from_slice(raw);
     }
+    Ok(batch)
+}
+
+/// Append `frames` as ONE group ([`GROUP_TAG`]), in the given order, durable
+/// before it returns: a reopen reads all of them or, when the write was torn,
+/// none ([`scan_log`]).
+fn append_object_group(path: &Path, frames: &[&[u8]]) -> Result<u64> {
+    if frames.is_empty() {
+        return Ok(0);
+    }
+    let body = frame_bytes(frames)?;
+    let count: u32 = frames.len().try_into().map_err(|_| anyhow!("too many objects in one change"))?;
+    let mut group = Vec::with_capacity(8 + body.len() + 32);
+    group.extend_from_slice(&GROUP_TAG.to_be_bytes());
+    group.extend_from_slice(&count.to_be_bytes());
+    group.extend_from_slice(&body);
+    group.extend_from_slice(digest::digest(&digest::SHA256, &body).as_ref());
+    write_log_bytes(path, &group, Durability::Now)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the next log write fails, as a full disk makes it.
+    static FAIL_NEXT_LOG_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Append `batch` (already framed) to the log at `path`.
+fn write_log_bytes(path: &Path, batch: &[u8], durability: Durability) -> Result<u64> {
+    if let Some(parent) = path.parent() {
+        crate::recv::store::create_private_dir_all(parent)?;
+    }
+    #[cfg(test)]
+    if FAIL_NEXT_LOG_WRITE.with(|f| f.replace(false)) {
+        bail!("write {}: no space left on device", path.display());
+    }
+    let was_new = !path.exists();
     #[allow(unused_mut)]
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
@@ -7030,7 +7676,7 @@ fn append_object_log_as(path: &Path, frames: &[&[u8]], durability: Durability) -
         opts.mode(0o600);
     }
     let mut f = opts.open(path).with_context(|| format!("open {}", path.display()))?;
-    f.write_all(&batch)?;
+    f.write_all(batch)?;
     f.flush()?;
     // A new log is made durable at once (with its directory entry); after
     // that, a batched append waits for the batch.
@@ -7053,6 +7699,28 @@ fn append_object_log_as(path: &Path, frames: &[&[u8]], durability: Durability) -
 }
 
 // ---- Tests -----------------------------------------------------------------
+
+#[cfg(test)]
+mod release_removed_names_tests {
+    use super::*;
+
+    /// A removed device keeps its name while no other device holds it, and
+    /// gives it up to a device given the same name since: the name then
+    /// resolves to that device alone.
+    #[test]
+    fn a_removed_device_gives_its_name_up_to_the_device_that_takes_it() {
+        let (gone, new, other) = ([0x11u8; 32], [0x22u8; 32], [0x33u8; 32]);
+        let removed: BTreeSet<DeviceKey> = [gone].into();
+        let mut names: BTreeMap<DeviceKey, String> = [(gone, "dev-c".to_string()), (other, "dev-d".to_string())].into();
+        release_removed_names(&mut names, &removed);
+        assert_eq!(names.get(&gone).map(String::as_str), Some("dev-c"), "kept while no one holds it");
+        names.insert(new, "dev-c".to_string());
+        release_removed_names(&mut names, &removed);
+        assert_eq!(names.get(&gone), None);
+        assert_eq!(names.get(&new).map(String::as_str), Some("dev-c"));
+        assert_eq!(names.get(&other).map(String::as_str), Some("dev-d"));
+    }
+}
 
 #[cfg(test)]
 mod given_name_tests {
@@ -7320,14 +7988,144 @@ mod tests {
         Signed::sign(obj, pk, |m| sk.sign(m).to_vec())
     }
 
-    /// Owner objects signed by a passkey with a touch alone (no user
-    /// verification), accepted before verification was required, do not
-    /// stop the store from opening, and the log is left as it was. A stored
-    /// restriction (here a revocation) still stands, so the upgrade never
-    /// fails open; one that grants (a grant, a tag) is ignored. A broken
-    /// signature is still corruption.
+    /// A rename signed after another holds on every device, even in the same
+    /// second and whatever order the two hashes fall in. The owner renamed
+    /// dev-c to dev-c-r1 and then to dev-c-r2 within one second; both were
+    /// dated that second and the tie went by hash, so every device, the owner
+    /// included, kept dev-c-r1 (mesh-matrix fuzz, netns/root seed 1061).
+    /// A revoke signed by the grantee of an owner grant counts for nothing:
+    /// the grant is not revoked, it names no counting revoker, and a removal
+    /// plan still offers it. The owner's own revoke counts.
     #[test]
-    fn a_touch_only_passkey_object_is_ignored_and_the_store_opens() {
+    fn a_grantees_revoke_of_an_owner_grant_counts_for_nothing() {
+        let dir = TempDir::new("grantee-revoke");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (srv_kp, srv) = gen_ed25519();
+        let (c_kp, c) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None } },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: srv, until: None, name: Some("srv".into()) },
+            Object::Enrol { device: c, until: None, name: Some("dev-c".into()) },
+        ] {
+            ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+        }
+        let grant = Object::Grant(Grant {
+            accounts: None,
+            intro: None,
+            from: Grantee::Device(c),
+            verb: GrantVerb::Use(Verb::Shell),
+            target: Target::Device(srv),
+            until: None,
+        });
+        let signed = sign_phrase(&phrase, grant.clone());
+        let name = signed.hash();
+        ps.insert_signed(&signed).unwrap();
+        ps.insert_signed(&sign_ed(&c_kp, Object::Revoke { grant: name })).unwrap();
+        let _ = &srv_kp;
+        let now = 100;
+        let row = |ps: &PersistentAccessStore| grant_rows(ps.store(), Some(&srv), ps.local_state(), now).into_iter().find(|r| r.name == name).unwrap();
+        assert!(!row(&ps).revoked, "the grantee's revoke does not end the owner's grant");
+        assert!(counting_revokers(ps.store(), Some(&srv), ps.local_state(), now, &name).is_empty());
+        let item = AddedItem { name, object: grant, signer: phrase_pk.clone() };
+        let revoked: BTreeSet<Hash> = grant_rows(ps.store(), Some(&srv), ps.local_state(), now).into_iter().filter(|r| r.revoked).map(|r| r.name).collect();
+        assert!(!crate::owner_plan::undone(ps.store(), &item, &revoked), "a removal still offers the grant");
+        ps.insert_signed(&sign_phrase(&phrase, Object::Revoke { grant: name })).unwrap();
+        assert!(row(&ps).revoked);
+        assert_eq!(counting_revokers(ps.store(), Some(&srv), ps.local_state(), now, &name), vec![phrase_pk]);
+    }
+
+    #[test]
+    fn a_rename_signed_after_another_holds_within_one_second() {
+        let dir = TempDir::new("rename-same-second");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, srv) = gen_ed25519();
+        let (_, c) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None } },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: srv, until: None, name: Some("srv".into()) },
+            Object::Enrol { device: c, until: None, name: Some("dev-c".into()) },
+        ] {
+            ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+        }
+        let rename = |ps: &PersistentAccessStore, want: &str| {
+            crate::owner_plan::rename_object(ps.store(), &BTreeMap::new(), c, want, 100).unwrap()
+        };
+        let at = |o: &Object| match o {
+            Object::Rename { at, .. } => *at,
+            _ => unreachable!("rename_object makes a Rename"),
+        };
+        let first = rename(&ps, "dev-c-r1");
+        ps.insert_signed(&sign_phrase(&phrase, first.clone())).unwrap();
+        let second = rename(&ps, "dev-c-r2");
+        for (h1, h2) in [([1u8; 32], [2u8; 32]), ([2u8; 32], [1u8; 32])] {
+            let renames = vec![(h1, c, "dev-c-r1".to_string(), at(&first)), (h2, c, "dev-c-r2".to_string(), at(&second))];
+            let got = given_names(&[c], Vec::new(), renames);
+            assert_eq!(got.get(&c).map(String::as_str), Some("dev-c-r2"), "the later rename holds, hashes {h1:?} {h2:?}");
+        }
+        ps.insert_signed(&sign_phrase(&phrase, second)).unwrap();
+        let names = owner_given_names(ps.store(), Some(&srv), ps.local_state(), 100);
+        assert_eq!(names.get(&c).map(String::as_str), Some("dev-c-r2"));
+    }
+
+    /// One name per device: the name a device answers as
+    /// ([`crate::device_name::my_name`], its `name` setting beside it) is the
+    /// name a second device lists it by, before a rename and after one. The
+    /// 2027-01-01 fault: the Mac's setting said `mac` while every other device
+    /// listed the signed `macs-macbook-pro`; a setting alone never forks the
+    /// name, a rename is the signed object both devices read.
+    #[test]
+    fn the_name_a_device_answers_as_is_the_one_another_lists() {
+        let (mac_dir, dovm_dir) = (TempDir::new("own-name-mac"), TempDir::new("own-name-dovm"));
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, mac) = gen_ed25519();
+        let (_, dovm) = gen_ed25519();
+        let mut on_mac = PersistentAccessStore::open(&mac_dir.0).unwrap();
+        let mut on_dovm = PersistentAccessStore::open(&dovm_dir.0).unwrap();
+        let both = |a: &mut PersistentAccessStore, b: &mut PersistentAccessStore, signed: &Signed| {
+            a.insert_signed(signed).unwrap();
+            b.insert_signed(signed).unwrap();
+        };
+        on_mac.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        on_dovm.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None } },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: mac, until: None, name: Some("macs-macbook-pro".into()) },
+            Object::Enrol { device: dovm, until: None, name: Some("dovm".into()) },
+        ] {
+            both(&mut on_mac, &mut on_dovm, &sign_phrase(&phrase, o));
+        }
+        let answers_as = |ps: &PersistentAccessStore, setting: Option<&str>| {
+            let signed = owner_given_names(ps.store(), Some(&mac), ps.local_state(), 100).remove(&mac);
+            crate::device_name::my_name(signed.as_deref(), setting, "Macs-MacBook-Pro", Some(&mac))
+        };
+        let listed = |ps: &PersistentAccessStore| owner_given_names(ps.store(), Some(&dovm), ps.local_state(), 100).remove(&mac);
+        // The setting changed on its own: the Mac still answers as the signed name.
+        assert_eq!(answers_as(&on_mac, Some("mac")), "macs-macbook-pro");
+        assert_eq!(listed(&on_dovm).as_deref(), Some("macs-macbook-pro"));
+        // The rename, the one way the name changes, reaches the other device.
+        let rename = crate::owner_plan::rename_object(on_mac.store(), &BTreeMap::new(), mac, "mac", 100).unwrap();
+        both(&mut on_mac, &mut on_dovm, &sign_phrase(&phrase, rename));
+        assert_eq!(answers_as(&on_mac, Some("mac")), "mac");
+        assert_eq!(listed(&on_dovm).as_deref(), Some("mac"));
+        assert_eq!(answers_as(&on_mac, None), listed(&on_dovm).unwrap(), "one name, whatever the setting holds");
+    }
+
+    /// A passkey signature with a touch alone (no user verification) is
+    /// refused when the store loads its own log, like any invalid
+    /// signature: the store does not open. The same object signed with
+    /// verification loads, and a broken signature is corruption too.
+    #[test]
+    fn a_stored_touch_only_passkey_signature_refuses_the_load() {
         use base64::Engine as _;
         use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
         use sha2::{Digest as _, Sha256};
@@ -7363,10 +8161,8 @@ mod tests {
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
         let (_, dev) = gen_ed25519();
-        // Written under the old policy: a verifier that takes a touch alone.
-        let old_policy = OwnerVerifier { rp: RelyingParty::tunlion(), check: UserCheck::Presence };
         {
-            let mut ps = PersistentAccessStore::open_with_verifier(dir.0.as_path(), Arc::new(old_policy)).unwrap();
+            let mut ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
             ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
             let cred = |kind, key| Credential { kind, key, label: "k".into(), held_on: None };
             for o in [
@@ -7377,103 +8173,48 @@ mod tests {
             ] {
                 ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
             }
-            ps.insert_signed(&by_passkey(Object::Tag { device: dev, group: tunlion_objects::test_group("touched"), nonce: [0; 16] }, 0x01)).unwrap();
-            let shell = Grant { accounts: None,
-                intro: None,
-                from: Grantee::All,
-                verb: GrantVerb::Use(Verb::Shell),
-                target: Target::All,
-                until: None,
-            };
-            let granted = sign_phrase(&phrase, Object::Grant(shell.clone()));
-            ps.insert_signed(&granted).unwrap();
-            ps.insert_signed(&by_passkey(Object::Revoke { grant: granted.hash() }, 0x01)).unwrap();
-            ps.insert_signed(&by_passkey(Object::Grant(Grant { verb: GrantVerb::Use(Verb::Files), ..shell }), 0x01)).unwrap();
-            ps.insert_signed(&by_passkey(Object::Tag { device: dev, group: tunlion_objects::test_group("verified"), nonce: [0; 16] }, 0x05)).unwrap();
+            // Touch and verification (UP | UV): the current policy takes it.
+            let verified = Object::Tag { device: dev, group: tunlion_objects::test_group("verified"), nonce: [0; 16] };
+            ps.insert_signed(&by_passkey(verified, 0x05)).unwrap();
+            // A touch alone: the current policy refuses it at insert.
+            let touched = Object::Tag { device: dev, group: tunlion_objects::test_group("touched"), nonce: [0; 16] };
+            assert!(ps.insert_signed(&by_passkey(touched, 0x01)).is_err(), "a touch alone is refused at insert");
         }
-        let log_before = fs::read(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG)).unwrap();
+        let log = dir.0.join(ACCESS_DIR).join(OBJECTS_LOG);
+        let good = fs::read(&log).unwrap();
+        assert_eq!(PersistentAccessStore::open(dir.0.as_path()).unwrap().store().len(), 5, "the verified log loads");
 
-        // The current policy (UV required) opens it, without the touch-only tag.
-        let ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
-        let groups: Vec<tunlion_objects::GroupId> = ps
-            .store()
-            .of_kind(Kind::Tag)
-            .filter_map(|(_, s)| match &s.object {
-                Object::Tag { group, .. } => Some(group.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(groups, [tunlion_objects::test_group("verified")], "the touch-only tag is ignored, the verified one kept");
-        assert_eq!(ps.store().of_kind(Kind::Revoke).count(), 1, "the touch-only revocation still stands");
-        let grants: Vec<GrantVerb> = ps
-            .store()
-            .of_kind(Kind::Grant)
-            .filter_map(|(_, s)| match &s.object {
-                Object::Grant(g) => Some(g.verb.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(grants, [GrantVerb::Use(Verb::Shell)], "the touch-only grant is ignored; the phrase's grant stays");
-        assert_eq!(
-            ps.store().len(),
-            7,
-            "genesis, mesh, enrol, the passkey, the phrase's grant, the revocation and the verified tag"
-        );
-        drop(ps);
-        assert_eq!(fs::read(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG)).unwrap(), log_before, "the log is untouched");
+        // The same refused signature written into the log by a verifier that
+        // took a touch alone: the store does not open.
+        {
+            let presence = OwnerVerifier { rp: RelyingParty::tunlion(), check: UserCheck::Presence };
+            let mut ps = PersistentAccessStore::open_with_verifier(dir.0.as_path(), Arc::new(presence)).unwrap();
+            let touched = Object::Tag { device: dev, group: tunlion_objects::test_group("touched"), nonce: [0; 16] };
+            ps.insert_signed(&by_passkey(touched, 0x01)).unwrap();
+        }
+        assert!(fs::read(&log).unwrap().len() > good.len(), "the touch-only object is in the log");
+        let e = PersistentAccessStore::open(dir.0.as_path()).err().expect("a touch-only passkey signature does not load");
+        assert!(e.to_string().contains("corrupt access object log"), "{e}");
 
-        // A broken signature is corruption, as before: flip a byte of the last
-        // frame's signature and the store refuses to open.
-        let mut broken = log_before.clone();
+        // A broken signature is corruption too.
+        let mut broken = good.clone();
         let n = broken.len();
         broken[n - 3] ^= 1;
-        fs::write(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG), &broken).unwrap();
+        fs::write(&log, &broken).unwrap();
         let e = PersistentAccessStore::open(dir.0.as_path()).err().expect("a broken signature does not load");
         assert!(e.to_string().contains("corrupt access object log"), "{e}");
     }
 
-
-    /// An owner-signed object whose body this build does not read (the 0.9.7
-    /// join key, its groups stored as names, where 0.9.8 stores group ids).
-    /// Signed over its own encoding, as the old build wrote it.
-    fn legacy_owner_object(phrase: &RecoveryPhrase, kind: &str, body: tunlion_objects::cbor::Value) -> Vec<u8> {
-        use tunlion_objects::cbor::{encode, Value as C};
-        let sk = phrase.signing_key();
-        let mut env = vec![
-            ("v".to_string(), C::Uint(tunlion_objects::VERSION)),
-            ("kind".to_string(), C::Text(kind.into())),
-            ("body".to_string(), body),
-            ("signer".to_string(), sk.public_key().value()),
-        ];
-        let mut signing = tunlion_objects::OBJECT_DOMAIN.to_vec();
-        signing.extend(encode(&C::Map(env.clone())));
-        env.push(("sig".to_string(), C::Bytes(sk.sign(&signing).to_vec())));
-        encode(&C::Map(env))
-    }
-
-    fn append_frame(dir: &Path, raw: &[u8]) {
-        let mut f = OpenOptions::new().append(true).open(dir.join(ACCESS_DIR).join(OBJECTS_LOG)).unwrap();
-        f.write_all(&(raw.len() as u32).to_be_bytes()).unwrap();
-        f.write_all(raw).unwrap();
-    }
-
-    /// 0.9.8 on build-1 (2026-12-27): the mesh's log held the CI join key
-    /// written by 0.9.7, `groups: ["ci"]` as text, and the redemptions of it.
-    /// 0.9.8 reads a group as a 16-byte id, refused that one object as
-    /// malformed and with it the whole store, so every reader saw no mesh: no
-    /// names, no fleet, `exec dovm` "no known device". An object this build
-    /// cannot read, of a kind that only grants, is left out (it grants
-    /// nothing here), with what rests on it; the store opens and the log is
-    /// untouched. One that takes authority away, unread, is still corruption,
-    /// so a format change never fails open.
+    /// An object in the log this build cannot read (a validly signed
+    /// envelope whose body is in no shape this build has) is corruption,
+    /// whatever its kind: the store does not open without it.
     #[test]
-    fn an_unreadable_join_key_from_an_older_build_leaves_the_mesh_readable() {
-        use tunlion_objects::cbor::Value as C;
-        let dir = TempDir::new("unreadable-authkey");
+    fn an_object_this_build_cannot_read_refuses_the_load() {
+        use tunlion_objects::cbor::{encode, Value as C};
+        let dir = TempDir::new("unreadable-object");
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
         let (_, dev) = gen_ed25519();
-        let (ci_kp, ci_dev) = gen_ed25519();
         {
             let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
             ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
@@ -7486,291 +8227,217 @@ mod tests {
             }
             ps.mark_setup_complete_and_activate(&dev).unwrap();
         }
-        let now = now_utc_secs();
-        let label = mesh_names_in(&dir.0, now);
-        assert_eq!(label.len(), 1, "the mesh label, before the old object");
-
-        // The 0.9.7 join key: this build's AuthKey body with its groups as names.
-        let key_id: KeyId = [7u8; 8];
-        let seed = authkey_seed(&key_id, &[9u8; 16]);
-        let ak_kp = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
-        let ak_pub: [u8; 32] = ak_kp.public_key().as_ref().try_into().unwrap();
-        let C::Map(mut body) =
-            Object::AuthKey { key_id, public: ak_pub, groups: Vec::new(), uses: None, expires: now + 86_400, ephemeral: true }.body()
-        else {
-            panic!("an object body is a map")
-        };
-        for (k, v) in body.iter_mut() {
-            if k == "groups" {
-                *v = C::Array(vec![C::Text("ci".into())]);
-            }
+        let log = dir.0.join(ACCESS_DIR).join(OBJECTS_LOG);
+        let good = fs::read(&log).unwrap();
+        let sk = phrase.signing_key();
+        for kind in ["authkey", "never"] {
+            let mut env = vec![
+                ("v".to_string(), C::Uint(tunlion_objects::VERSION)),
+                ("kind".to_string(), C::Text(kind.into())),
+                ("body".to_string(), C::Map(vec![("groups".into(), C::Array(vec![C::Text("ci".into())]))])),
+                ("signer".to_string(), sk.public_key().value()),
+            ];
+            let mut signing = tunlion_objects::OBJECT_DOMAIN.to_vec();
+            signing.extend(encode(&C::Map(env.clone())));
+            env.push(("sig".to_string(), C::Bytes(sk.sign(&signing).to_vec())));
+            let raw = encode(&C::Map(env));
+            assert_eq!(Signed::decode(&raw).err(), Some(Refusal::Malformed), "{kind}: this build does not read it");
+            let mut with = good.clone();
+            with.extend((raw.len() as u32).to_be_bytes());
+            with.extend(&raw);
+            fs::write(&log, &with).unwrap();
+            let e = PersistentAccessStore::open(&dir.0).err().expect("an unread object does not load");
+            assert!(e.to_string().contains("corrupt access object log") && e.to_string().contains("(malformed)"), "{kind}: {e}");
         }
-        let old_key = legacy_owner_object(&phrase, "authkey", C::Map(body));
-        assert_eq!(Signed::decode(&old_key).err(), Some(Refusal::Malformed), "this build does not read the old join key");
-        append_frame(&dir.0, &old_key);
-        // A CI box's redemption of it, valid when it was written.
-        let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &ci_dev, 42, 1000)).as_ref().try_into().unwrap();
-        append_frame(&dir.0, &sign_ed(&ci_kp, Object::Redeem { key_id, device: ci_dev, nonce: 42, at: 1000, proof }).encode());
-        let log_before = fs::read(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG)).unwrap();
-
-        let ps = PersistentAccessStore::open(&dir.0).expect("the store opens past an object it cannot read");
-        assert!(ps.is_self_member(&dev), "this device is still in its mesh");
-        assert_eq!(ps.store().of_kind(Kind::AuthKey).count(), 0, "the unread join key grants nothing here");
-        assert_eq!(ps.store().of_kind(Kind::Redeem).count(), 0, "nor does a redemption resting on it");
-        drop(ps);
-        assert_eq!(mesh_names_in(&dir.0, now), label, "the mesh names are read as before");
-        assert_eq!(fs::read(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG)).unwrap(), log_before, "the log is untouched");
-
-        // Denied arm: the 0.9.7 never (`device`, where 0.9.8 has `who`/`on`)
-        // takes authority away, so unread it is corruption, as any refusal.
-        let old_never = legacy_owner_object(
-            &phrase,
-            "never",
-            C::Map(vec![("device".into(), C::Bytes(ci_dev.to_vec())), ("verb".into(), C::Text("shell".into()))]),
-        );
-        assert_eq!(Signed::decode(&old_never).err(), Some(Refusal::Malformed));
-        append_frame(&dir.0, &old_never);
-        let e = PersistentAccessStore::open(&dir.0).err().expect("an unread restriction does not load");
-        assert!(e.to_string().contains("corrupt access object log"), "{e}");
     }
 
-
-    /// The release whose store `tests/fixtures/released-store` holds. Bump it
-    /// with the fixture.
-    const RELEASED: &str = "0.9.7";
-
-    /// The access store as the LAST RELEASED binary leaves it opens on this
-    /// build, with its members and names. Nothing else opens a store an older
-    /// binary wrote, so a wire-shape change that leaves the previous
-    /// release's store unreadable passed every gate: 0.9.8 refused 0.9.7's
-    /// join key (its group as text) and with it the whole store, and every
-    /// device saw no mesh.
-    ///
-    /// The fixture is the real binary's output, not shaped bytes: a scratch
-    /// mesh made by `cli/tests/gen-release-store-fixture.sh` (throwaway keys)
-    /// with an owner (alpha), an enrolled member (bravo, renamed `bravo-two`
-    /// by the owner), a join key with the group `ci`, and a device that
-    /// joined with it (charlie). `never.tail` is the frame the owner's
-    /// `never bravo-two shell` appended after that. At each release:
-    ///
-    ///   cli/tests/gen-release-store-fixture.sh <the released tunlion> \
-    ///     crates/filament-peerloop/tests/fixtures/released-store
-    ///
-    /// then set [`RELEASED`] and the expectations below to what that store
-    /// should mean on the new build. A changed expectation is a decision about
-    /// the owner's existing devices: say it in the release notes.
+    /// The cut snapshot has one publisher: `put_snapshot` is called by
+    /// `set_cut_snapshot`, `publish_unreadable` and `publish_no_store` only,
+    /// and only `publish_read` publishes a read. That no code outside this
+    /// file builds or puts a snapshot is the whole-tree guard
+    /// crates/tunlion-source-guards/tests/cut_standing_guard.rs.
     #[test]
-    fn the_last_releases_store_opens() {
-        // Embedded, not opened by a computed path, so the build knows exactly
-        // which files the test reads.
-        let read = |f: &str| -> Vec<u8> {
-            match f {
-                "keys.json" => include_bytes!("../tests/fixtures/released-store/keys.json").to_vec(),
-                "local.json" => include_bytes!("../tests/fixtures/released-store/local.json").to_vec(),
-                "objects.log" => include_bytes!("../tests/fixtures/released-store/objects.log").to_vec(),
-                "never.tail" => include_bytes!("../tests/fixtures/released-store/never.tail").to_vec(),
-                other => panic!("no fixture file {other}"),
-            }
-        };
-        let keys: serde_json::Value = serde_json::from_slice(&read("keys.json")).unwrap();
-        assert_eq!(keys["release"], RELEASED, "the fixture is the release the test says");
-        let key = |n: &str| -> DeviceKey { hex::decode(keys[n].as_str().unwrap()).unwrap().try_into().unwrap() };
-        let (alpha, bravo, charlie) = (key("alpha"), key("bravo"), key("charlie"));
-        let store_with = |name: &str, log: &[u8]| {
-            let dir = TempDir::new(name);
-            let access = dir.0.join(ACCESS_DIR);
-            fs::create_dir_all(&access).unwrap();
-            fs::write(access.join(OBJECTS_LOG), log).unwrap();
-            fs::write(access.join(LOCAL_FILE), read("local.json")).unwrap();
-            fs::write(access.join(ACTIVE_MARKER), b"v1\n").unwrap();
-            dir
-        };
-        let now = now_utc_secs();
-
-        let dir = store_with("released", &read("objects.log"));
-        let ps = PersistentAccessStore::open(&dir.0).expect("the last release's store opens on this build");
-        let (standing, _) = standings_until(ps.store(), Some(&alpha), ps.local_state(), &[alpha, bravo], now);
-        assert_eq!(standing, [Standing::InMesh, Standing::InMesh], "the owner and its member are in the mesh");
-        let names = owner_given_names(ps.store(), Some(&alpha), ps.local_state(), now);
-        assert_eq!(names.get(&bravo).map(String::as_str), Some("bravo-two"), "the owner's rename stands");
-        assert!(ps.store().of_kind(Kind::Genesis).next().is_some() && ps.store().of_kind(Kind::Mesh).next().is_some());
-        // The rule's known loss (`left_out_on_load`): 0.9.7's join key names
-        // its group as text, which this build does not read, so the key and
-        // charlie's redemption of it are left out. Charlie is no member here.
-        assert_eq!(ps.store().of_kind(Kind::AuthKey).count(), 0, "the 0.9.7 join key is left out");
-        assert_eq!(ps.store().of_kind(Kind::Redeem).count(), 0, "and the redemption resting on it");
-        assert!(!ps.is_self_member(&charlie));
-        drop(ps);
-        assert_eq!(mesh_names_in(&dir.0, now).len(), 1, "the mesh label");
-
-        // The known boundary: 0.9.7's never (`device`, where this build has
-        // `who`/`on`) takes authority away, so unread it fails the load, never
-        // opens without it.
-        let mut with_never = read("objects.log");
-        with_never.extend(read("never.tail"));
-        let dir = store_with("released-never", &with_never);
-        let e = PersistentAccessStore::open(&dir.0).err().expect("an unread never does not load");
-        assert!(e.to_string().contains("corrupt access object log") && e.to_string().contains("(malformed)"), "{e}");
+    fn the_cut_snapshot_has_one_publisher() {
+        let this = tunlion_source_scan::production(&tunlion_source_scan::source!("access_store.rs"));
+        let puts = this.matches("self.put_snapshot(").count();
+        assert_eq!(puts, 3, "put_snapshot is called by set_cut_snapshot, publish_unreadable and publish_no_store only");
+        assert_eq!(this.matches("self.set_snapshots_for_rev(").count(), 1, "only publish_read publishes a read");
+        let refresh = tunlion_source_scan::body_of(&this, "    pub fn refresh_cut_snapshot(", "    }");
+        assert!(refresh.contains("self.publish_read(") && refresh.contains("self.publish_unreadable()") && refresh.contains("self.publish_no_store()"));
+        let admitted = tunlion_source_scan::body_of(&this, "pub fn check_peer_admitted(", "}");
+        assert!(admitted.contains(".refresh_cut_snapshot("), "check_peer_admitted refreshes the snapshot a second way:\n{admitted}");
     }
 
-    /// A stored restriction stands even when its signer was added by a
-    /// touch-only passkey: owner key D, added by passkey P with a touch
-    /// alone, froze device Y; after the upgrade Y is still frozen.
+    /// The cut verdict is a standing with its reason, never a yes-or-no
+    /// that reads an unreadable store as a cut: `FailClosed` is `Unknown`,
+    /// which refuses, and `CutSnapshot` answers no bool. Where the
+    /// revocation frame may be built is the whole-tree guard
+    /// crates/tunlion-source-guards/tests/cut_standing_guard.rs.
     #[test]
-    fn a_stored_freeze_by_a_key_a_touch_only_passkey_added_still_stands() {
-        use base64::Engine as _;
-        use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
-        use sha2::{Digest as _, Sha256};
-        use tunlion_owner_proof::webauthn::{Assertion, RelyingParty, UserCheck, TUNLION_RP_ID};
+    fn no_caller_maps_an_unreadable_store_to_a_revocation() {
+        assert_eq!(CutSnapshot::FailClosed.standing(&[1; 32]), PeerStanding::Unknown);
+        assert_eq!(CutSnapshot::Inactive.standing(&[1; 32]), PeerStanding::Admitted);
+        assert_eq!(CutSnapshot::Active([[1u8; 32]].into_iter().collect()).standing(&[1; 32]), PeerStanding::Cut);
+        assert!(PeerStanding::Unknown.refuses() && PeerStanding::Cut.refuses() && !PeerStanding::Admitted.refuses());
+        let this = tunlion_source_scan::production(&tunlion_source_scan::source!("access_store.rs"));
+        let snap = tunlion_source_scan::body_of(&this, "impl CutSnapshot {", "}");
+        assert!(!snap.contains("-> bool"), "CutSnapshot answers a bool again:\n{snap}");
+    }
 
-        let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
-        let un = kp.public_key().as_ref();
-        let mut compressed = vec![if un[64] & 1 == 1 { 0x03 } else { 0x02 }];
-        compressed.extend_from_slice(&un[1..33]);
-        let passkey = PublicKey { alg: Alg::P256, key: compressed };
-        let touch_only = |obj: Object| {
-            let sb = Signed::sign(obj.clone(), passkey.clone(), |_| Vec::new()).signing_bytes();
-            let cdj = serde_json::to_vec(&serde_json::json!({
-                "type": "webauthn.get",
-                "challenge": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tunlion_owner_proof::challenge(&sb)),
-                "origin": format!("https://{TUNLION_RP_ID}"),
-                "crossOrigin": false,
-            }))
-            .unwrap();
-            let mut ad = Sha256::digest(TUNLION_RP_ID.as_bytes()).to_vec();
-            ad.push(0x01);
-            ad.extend_from_slice(&0u32.to_be_bytes());
-            let mut m = ad.clone();
-            m.extend_from_slice(&Sha256::digest(&cdj));
-            let sig = kp.sign(&rng, &m).unwrap().as_ref().to_vec();
-            let enc = Assertion { authenticator_data: ad, client_data_json: cdj, signature: sig }.encode().unwrap();
-            Signed { object: obj, signer: passkey.clone(), sig: enc }
-        };
-
-        let dir = TempDir::new("touch-only-chain");
+    /// The state carries its format, stamped by the one writer, and a build
+    /// refuses state of a format it does not know by version: newer state in
+    /// the newer-build sentence, before any of it is decoded. State from
+    /// before the format was numbered (no `format`) is read as format 0.
+    #[test]
+    fn state_carries_its_format_and_a_newer_one_is_refused_by_version() {
+        let dir = TempDir::new("state-format");
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
-        let (_, x) = gen_ed25519();
-        let (_, y) = gen_ed25519();
-        let (d_kp, d_pub) = gen_ed25519();
-        let d = PublicKey::ed25519(d_pub);
-        let old_policy = OwnerVerifier { rp: RelyingParty::tunlion(), check: UserCheck::Presence };
+        let (_, dev) = gen_ed25519();
         {
-            let mut ps = PersistentAccessStore::open_with_verifier(dir.0.as_path(), Arc::new(old_policy)).unwrap();
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
             ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
-            let cred = |kind, key, held_on| Credential { kind, key, label: "k".into(), held_on };
             for o in [
-                Object::Genesis { cred: cred(CredKind::Phrase, phrase_pk.clone(), None) },
+                Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None } },
                 Object::Mesh { window: 3600, until: None },
-                Object::Enrol { device: x, until: None, name: None },
-                Object::Enrol { device: y, until: None, name: None },
-                Object::CredAdd { cred: cred(CredKind::Passkey, passkey.clone(), None) },
+                Object::Enrol { device: dev, until: None, name: None },
             ] {
                 ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
             }
-            // P adds owner key D (held on X) with a touch alone; D declares
-            // itself; D freezes Y.
-            let d_cred = Object::CredAdd { cred: cred(CredKind::Device, d.clone(), Some(x)) };
-            ps.insert_signed(&touch_only(d_cred.clone())).unwrap();
-            ps.insert_signed(&sign_ed(&d_kp, d_cred)).unwrap();
-            ps.insert_signed(&sign_ed(&d_kp, Object::Freeze { device: y })).unwrap();
-            let b = ps.bridge(Some(&x), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
-            assert!(Engine::new(&b.objects, &b.local, &b.world, 2500).is_frozen(&device_id(&y)), "frozen before");
+            ps.mark_setup_complete_and_activate(&dev).unwrap();
         }
-        let ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
-        let b = ps.bridge(Some(&x), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
-        assert!(
-            Engine::new(&b.objects, &b.local, &b.world, 2500).is_frozen(&device_id(&y)),
-            "after the upgrade the freeze still stands"
-        );
-        assert_eq!(ps.store().of_kind(Kind::Freeze).count(), 1);
+        assert_eq!(state_format_at_blocking(&dir.0), Some(STATE_FORMAT), "the writer did not stamp the format");
+        assert_eq!(state_refusal(&dir.0, StateCheck::Verified), None);
+        let local = dir.0.join(ACCESS_DIR).join(LOCAL_FILE);
+        let kept = fs::read_to_string(&local).unwrap();
+        let with = |format: Option<u64>| {
+            let mut v: serde_json::Value = serde_json::from_str(&kept).unwrap();
+            match format {
+                Some(f) => v["format"] = serde_json::json!(f),
+                None => {
+                    v.as_object_mut().unwrap().remove("format");
+                }
+            }
+            fs::write(&local, serde_json::to_string(&v).unwrap()).unwrap();
+        };
+        with(Some(u64::from(STATE_FORMAT) + 1));
+        assert_eq!(state_refusal(&dir.0, StateCheck::Format), Some(NEWER_STATE));
+        assert_eq!(state_refusal(&dir.0, StateCheck::Verified), Some(NEWER_STATE));
+        with(None);
+        assert_eq!(state_format_at_blocking(&dir.0), Some(0), "unnumbered state reads as format 0");
+        assert_eq!(state_refusal(&dir.0, StateCheck::Verified), None, "0.9.10 state is a format this build reads");
+        assert!(reads_state_format(0, OLDEST_STATE_FORMAT, STATE_FORMAT));
+        assert!(!reads_state_format(STATE_FORMAT + 1, OLDEST_STATE_FORMAT, STATE_FORMAT));
+        // The one writer stamps it, whatever the struct held.
+        let body = tunlion_source_scan::production(&tunlion_source_scan::source!("access_store.rs"));
+        assert_eq!(body.matches("format: STATE_FORMAT").count(), 1, "the format is stamped somewhere besides write_local_state");
+        let writer = body.split("fn write_local_state(").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(writer.contains("format: STATE_FORMAT"), "write_local_state does not stamp the format");
     }
 
-    /// A stored revocation by a device whose enrolment was a touch-only
-    /// passkey object (ignored after the upgrade) still revokes: a device's
-    /// revocation of a grant that opens it rests on the device not being cut,
-    /// not on its enrolment, so the walk need not keep the enrolment.
+    /// State this build cannot read is refused by the one decision, in the
+    /// one sentence that names the fix; no store (not set up) and a store
+    /// that reads are not refused. And a store that cannot be read cuts
+    /// nobody as revoked: its snapshot is FailClosed, which `Conn::cut_link`
+    /// closes without telling the peer "device revoked".
     #[test]
-    fn a_stored_revoke_by_a_device_a_touch_only_passkey_enrolled_still_revokes() {
-        use base64::Engine as _;
-        use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
-        use sha2::{Digest as _, Sha256};
-        use tunlion_owner_proof::webauthn::{Assertion, RelyingParty, UserCheck, TUNLION_RP_ID};
-
-        let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
-        let un = kp.public_key().as_ref();
-        let mut compressed = vec![if un[64] & 1 == 1 { 0x03 } else { 0x02 }];
-        compressed.extend_from_slice(&un[1..33]);
-        let passkey = PublicKey { alg: Alg::P256, key: compressed };
-        let touch_only = |obj: Object| {
-            let sb = Signed::sign(obj.clone(), passkey.clone(), |_| Vec::new()).signing_bytes();
-            let cdj = serde_json::to_vec(&serde_json::json!({
-                "type": "webauthn.get",
-                "challenge": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tunlion_owner_proof::challenge(&sb)),
-                "origin": format!("https://{TUNLION_RP_ID}"),
-                "crossOrigin": false,
-            }))
-            .unwrap();
-            let mut ad = Sha256::digest(TUNLION_RP_ID.as_bytes()).to_vec();
-            ad.push(0x01);
-            ad.extend_from_slice(&0u32.to_be_bytes());
-            let mut m = ad.clone();
-            m.extend_from_slice(&Sha256::digest(&cdj));
-            let sig = kp.sign(&rng, &m).unwrap().as_ref().to_vec();
-            let enc = Assertion { authenticator_data: ad, client_data_json: cdj, signature: sig }.encode().unwrap();
-            Signed { object: obj, signer: passkey.clone(), sig: enc }
+    fn state_this_build_cannot_read_is_refused_in_one_sentence() {
+        use tunlion_objects::cbor::{encode, Value as C};
+        let dir = TempDir::new("state-refusal");
+        let both = |dir: &Path| {
+            let f = state_refusal(dir, StateCheck::Format);
+            let v = state_refusal(dir, StateCheck::Verified);
+            assert!(f.is_none() || v.is_some(), "the verified check passed what the format check refused");
+            (f, v)
         };
-
-        let dir = TempDir::new("touch-only-enrol");
+        assert_eq!(both(&dir.0), (None, None), "a device not set up is not refused");
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
-        let (x_kp, x) = gen_ed25519();
-        let (_, y) = gen_ed25519();
-        let old_policy = OwnerVerifier { rp: RelyingParty::tunlion(), check: UserCheck::Presence };
-        let revoked_here = |ps: &PersistentAccessStore| {
-            let b = ps.bridge(Some(&y), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
-            let e = Engine::new(&b.objects, &b.local, &b.world, 2500);
-            b.objects.iter().any(|o| matches!(o, tunlion_access::Object::Grant(g) if e.is_revoked(g)))
-        };
+        let (_, dev) = gen_ed25519();
         {
-            let mut ps = PersistentAccessStore::open_with_verifier(dir.0.as_path(), Arc::new(old_policy)).unwrap();
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
             ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
-            let cred = |kind, key| Credential { kind, key, label: "k".into(), held_on: None };
             for o in [
-                Object::Genesis { cred: cred(CredKind::Phrase, phrase_pk.clone()) },
+                Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None } },
                 Object::Mesh { window: 3600, until: None },
-                Object::Enrol { device: y, until: None, name: None },
-                Object::CredAdd { cred: cred(CredKind::Passkey, passkey.clone()) },
+                Object::Enrol { device: dev, until: None, name: None },
             ] {
                 ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
             }
-            // P enrols X with a touch alone; the phrase grants a shell on X;
-            // X revokes that grant.
-            ps.insert_signed(&touch_only(Object::Enrol { device: x, until: None, name: None })).unwrap();
-            let granted = sign_phrase(
-                &phrase,
-                Object::Grant(Grant { accounts: None,
-                    intro: None,
-                    from: Grantee::All,
-                    verb: GrantVerb::Use(Verb::Shell),
-                    target: Target::Device(x),
-                    until: None,
-                }),
-            );
-            ps.insert_signed(&granted).unwrap();
-            ps.insert_signed(&sign_ed(&x_kp, Object::Revoke { grant: granted.hash() })).unwrap();
-            assert!(revoked_here(&ps), "revoked before the upgrade");
+            ps.mark_setup_complete_and_activate(&dev).unwrap();
         }
-        let ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
-        assert!(
-            !ps.store().of_kind(Kind::Enrol).any(|(_, s)| matches!(s.object, Object::Enrol { device, .. } if device == x)),
-            "the touch-only enrolment is ignored"
-        );
-        assert!(revoked_here(&ps), "after the upgrade the device's revocation still stands");
+        assert_eq!(both(&dir.0), (None, None), "a store this build reads is not refused");
+        // A store another process holds (the daemon mid-write) is busy, never
+        // unreadable: the reset advice would wipe a healthy identity.
+        {
+            let _held = AccessLock::acquire(&dir.0.join(ACCESS_DIR).join(LOCK_FILE)).unwrap();
+            assert_eq!(state_refusal(&dir.0, StateCheck::Format), None, "a busy store read as unreadable");
+        }
+        let log = dir.0.join(ACCESS_DIR).join(OBJECTS_LOG);
+        let good = fs::read(&log).unwrap();
+        // A torn last frame (an append in progress, a crash) is recovered by
+        // every open: not a refusal.
+        let mut torn = good.clone();
+        torn.extend(200u32.to_be_bytes());
+        torn.extend([1u8; 10]);
+        fs::write(&log, &torn).unwrap();
+        assert_eq!(both(&dir.0), (None, None), "a torn tail read as unreadable");
+        fs::write(&log, &good).unwrap();
+        // Local state this build cannot parse.
+        let local = dir.0.join(ACCESS_DIR).join(LOCAL_FILE);
+        let kept = fs::read(&local).unwrap();
+        fs::write(&local, b"{not json").unwrap();
+        assert_eq!(both(&dir.0), (Some(UNREADABLE_STATE), Some(UNREADABLE_STATE)));
+        fs::write(&local, &kept).unwrap();
+        assert_eq!(both(&dir.0), (None, None));
+        // An object that decodes but does not verify (one bit of its
+        // signature): the format check passes it, the verified check, the
+        // daemon's, refuses it. Started on it, the daemon refused every link
+        // forever as a store it "could not read just now".
+        let mut bad = good.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        fs::write(&log, &bad).unwrap();
+        assert_eq!(both(&dir.0), (None, Some(UNREADABLE_STATE)), "a bad signature");
+        fs::write(&log, &good).unwrap();
+        assert_eq!(both(&dir.0), (None, None));
+        // An active store with no genesis or mesh.
+        let bare = TempDir::new("state-refusal-bare");
+        fs::create_dir_all(bare.0.join(ACCESS_DIR)).unwrap();
+        fs::write(bare.0.join(ACCESS_DIR).join(ACTIVE_MARKER), b"1\n").unwrap();
+        assert!(PersistentAccessStore::exists(&bare.0), "fixture: an active store");
+        assert_eq!(both(&bare.0), (None, Some(UNREADABLE_STATE)), "active without genesis");
+        // The daemon asks the verified check before it serves, so neither
+        // store above starts one.
+        let recv = tunlion_source_scan::source!("recv/dispatch.rs");
+        let body = recv.split("async fn recv_run(").nth(1).unwrap();
+        let asked = body.find("crate::access_store::StateCheck::Verified").expect("the daemon's start asks the verified check");
+        assert!(asked < body.find("let opened_flow").unwrap(), "the check comes after the daemon started serving");
+        // An object an older release wrote, in a shape this build has not.
+        let sk = phrase.signing_key();
+        let mut env = vec![
+            ("v".to_string(), C::Uint(tunlion_objects::VERSION)),
+            ("kind".to_string(), C::Text("authkey".into())),
+            ("body".to_string(), C::Map(vec![("groups".into(), C::Array(vec![C::Text("ci".into())]))])),
+            ("signer".to_string(), sk.public_key().value()),
+        ];
+        let mut signing = tunlion_objects::OBJECT_DOMAIN.to_vec();
+        signing.extend(encode(&C::Map(env.clone())));
+        env.push(("sig".to_string(), C::Bytes(sk.sign(&signing).to_vec())));
+        let raw = encode(&C::Map(env));
+        let mut with = good.clone();
+        with.extend((raw.len() as u32).to_be_bytes());
+        with.extend(&raw);
+        fs::write(&log, &with).unwrap();
+        let line = state_refusal(&dir.0, StateCheck::Format).expect("state this build cannot read is refused");
+        assert_eq!(state_refusal(&dir.0, StateCheck::Verified), Some(line));
+        assert_eq!(line, UNREADABLE_STATE);
+        for fix in ["`tunlion down`", "`tunlion reset`", "`tunlion setup`", "`tunlion join"] {
+            assert!(line.contains(fix), "the sentence names {fix}: {line}");
+        }
+        assert!(!line.contains('\u{2014}') && !line.contains("revoked"), "{line}");
+        let cache = SharedAccessStore::new();
+        assert_eq!(cache.refresh_cut_snapshot(&dir.0, Some(&dev), 100), Some(CutSnapshot::FailClosed));
     }
 
     /// The snapshot holds the owner keys of this mesh (the live owner
@@ -8092,7 +8759,7 @@ mod tests {
         let mut pstore = PersistentAccessStore::open(dir.0.as_path()).unwrap();
         pstore.set_root(root).unwrap();
 
-        // Genesis (rank 2 phrase), Mesh window, rank-1 owner-device key on Mac.
+        // Genesis (the rank-3 phrase), Mesh window, rank-1 owner-device key on Mac.
         pstore
             .insert_signed(&sign_phrase(
                 &phrase,
@@ -8876,6 +9543,90 @@ mod tests {
         assert_eq!(held(&dir), (false, true), "apply_gossip");
     }
 
+    /// Removal forgets: when the owner's `Remove` of a device applies here,
+    /// whichever way it arrives (signed here, stored in a batch, applied from
+    /// gossip), this device drops every record of it, a pairing and a fleet
+    /// index entry alike; the `Remove` stays in the store. Another device's
+    /// record stays, and a record left from before is dropped by the sweep.
+    #[test]
+    fn a_remove_forgets_the_device_whichever_way_it_arrives() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_b_kp, b_dev) = gen_ed25519();
+        let (_c_kp, c_dev) = gen_ed25519();
+        let (_d_kp, d_dev) = gen_ed25519();
+        let (_e_kp, e_dev) = gen_ed25519();
+        let genesis = sign_phrase(
+            &phrase,
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } },
+        );
+        let mesh = sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None });
+        let enrol = |d: DeviceKey| sign_phrase(&phrase, Object::Enrol { device: d, until: None, name: None });
+        let remove = |d: DeviceKey| sign_phrase(&phrase, Object::Remove { device: d });
+        // c: a fleet index entry (the owner's certificate, no secret); e: a
+        // pairing (a secret); d: another device's pairing, which stays.
+        let records = |dir: &TempDir| {
+            let cert = filament_id::DeviceCert::certify_with(&a_kp, c_dev, 1, u64::MAX / 2).unwrap();
+            let recs = serde_json::json!([
+                {"label": "win-test", "deviceKey": hex::encode(c_dev), "deviceCert": cert.to_json()},
+                {"label": "e", "secret": "s-e", "deviceKey": hex::encode(e_dev)},
+                {"label": "d", "secret": "s-d", "deviceKey": hex::encode(d_dev)},
+            ]);
+            crate::recv::store::write_devices_json(&dir.0, serde_json::to_vec(&recs).unwrap()).unwrap();
+            let me = filament_id::DeviceCert::certify_with(&a_kp, a_dev, 1, u64::MAX / 2).unwrap();
+            crate::recv::store::DeviceStore::open(&dir.0)
+                .write_local_device_cert_record(&serde_json::json!({"name": "a", "cert": me.to_json()}))
+                .unwrap();
+        };
+        let labels = |dir: &TempDir| {
+            let mut l: Vec<String> = crate::recv::store::DeviceStore::open(&dir.0)
+                .devices_records_in(None, 1)
+                .iter()
+                .filter_map(|r| crate::recv::store::record_label(r).map(str::to_string))
+                .collect();
+            l.sort();
+            l
+        };
+        let open = |tag: &str| {
+            let dir = TempDir::new(tag);
+            let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+            ps.set_root(root).unwrap();
+            for o in [&genesis, &mesh, &enrol(a_dev), &enrol(b_dev), &enrol(c_dev), &enrol(e_dev), &enrol(d_dev)] {
+                ps.insert_signed(o).unwrap();
+            }
+            records(&dir);
+            (dir, ps)
+        };
+        let all = ["d", "e", "win-test"].map(String::from).to_vec();
+        let kept = ["d".to_string()].to_vec();
+
+        let (dir, mut ps) = open("forget-signed");
+        assert_eq!(labels(&dir), all);
+        ps.insert_signed(&remove(c_dev)).unwrap();
+        ps.insert_signed(&remove(e_dev)).unwrap();
+        assert_eq!(labels(&dir), kept, "insert_signed");
+        assert_eq!(removed_devices_named(ps.store()).len(), 2, "the Remove objects stay in the store");
+
+        let (dir, mut ps) = open("forget-batch");
+        ps.insert_many_raw(&[remove(c_dev).encode(), remove(e_dev).encode()]).unwrap();
+        assert_eq!(labels(&dir), kept, "insert_many_raw");
+
+        let (dir, mut ps) = open("forget-gossip");
+        let push = GossipMsg::Objects { root, objects: vec![remove(c_dev).encode(), remove(e_dev).encode()] };
+        ps.apply_gossip(Some(&b_dev), Some(&a_dev), GossipPeerScope::OwnerEnrolled, push, 500).unwrap();
+        assert_eq!(labels(&dir), kept, "apply_gossip");
+
+        // Records left from before removal forgot: the start-up sweep.
+        let (dir, mut ps) = open("forget-sweep");
+        ps.insert_signed(&remove(c_dev)).unwrap();
+        records(&dir);
+        assert_eq!(labels(&dir), all);
+        let gone = crate::recv::store::DeviceStore::open(&dir.0).forget_all_removed(&ps, 500).unwrap();
+        assert_eq!((gone, labels(&dir)), (1, ["d", "e"].map(String::from).to_vec()));
+    }
+
     /// A device that is not itself a member (a runner box that took its owner's
     /// mesh, not enrolled) keeps its pairing to the owner's device when the
     /// mesh's Enrol of that device arrives: only a member reaches members as
@@ -9225,7 +9976,7 @@ mod tests {
         let _ = a_dev;
         let lane = |msg: &GossipMsg| {
             let v = msg.to_json();
-            lane_of(Frame::Control { msg_type: v["type"].as_str().unwrap(), wrote_on: None }, true)
+            lane_of(Frame::Control { msg_type: v["type"].as_str().unwrap(), wrote_on: None })
         };
         let mut raws = history.clone();
         raws.insert(17, remove.clone());
@@ -9257,6 +10008,65 @@ mod tests {
         let writes: Vec<&str> = text.lines().filter(|l| l.contains("\"type\": GOSSIP_OBJS_TYPE") || l.contains("\"type\": GOSSIP_DECIDING_TYPE")).collect();
         assert!(writes.is_empty(), "an objects message names its type outside objects_msg_type: {writes:?}");
         assert!(text.contains("\"type\": objects_msg_type(objects),"));
+    }
+
+    /// One change on disk (`insert_all_or_none`: Extend's new grant and the
+    /// old grant's revoke) is all or nothing. A write torn by power loss is cut
+    /// off whole on the next open (never the revoke kept without its grant);
+    /// a write that fails (a full disk) leaves memory as the disk is; and the
+    /// objects are written in the order given.
+    #[test]
+    fn one_change_is_all_or_nothing_on_disk() {
+        let dir = TempDir::new("all-or-none");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (kp, me) = gen_ed25519();
+        let (_, peer) = gen_ed25519();
+        let by_me = |o: Object| Signed::sign(o, PublicKey::ed25519(me), |m| kp.sign(m).as_ref().to_vec());
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "paper".into(), held_on: None } }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: me, until: None, name: None }),
+            sign_phrase(&phrase, Object::Enrol { device: peer, until: None, name: None }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let grant = |until| Object::Grant(Grant { accounts: None, intro: None, from: Grantee::Device(peer), verb: GrantVerb::Use(Verb::Shell), target: Target::Device(me), until: Some(until) });
+        let old = by_me(grant(1_000));
+        ps.insert_signed(&old).unwrap();
+        let log = dir.0.join(ACCESS_DIR).join(OBJECTS_LOG);
+        let before = fs::metadata(&log).unwrap().len();
+        let (new, revoke) = (by_me(grant(2_000)), by_me(Object::Revoke { grant: old.hash() }));
+
+        // A failed write: nothing in memory, nothing on disk.
+        FAIL_NEXT_LOG_WRITE.with(|f| f.set(true));
+        assert!(ps.insert_all_or_none(&[new.clone(), revoke.clone()]).is_err());
+        assert!(ps.store().get(&new.hash()).is_none() && ps.store().get(&revoke.hash()).is_none(), "memory went ahead of the disk");
+        assert_eq!(fs::metadata(&log).unwrap().len(), before);
+
+        // Written: in the order given, as one group.
+        assert_eq!(ps.insert_all_or_none(&[new.clone(), revoke.clone()]).unwrap(), [new.hash(), revoke.hash()]);
+        let bytes = fs::read(&log).unwrap();
+        let (frames, _, tail) = scan_log(&bytes);
+        assert_eq!(tail, LogTail::Clean);
+        let hashes: Vec<Hash> = frames.iter().map(|r| Signed::decode(&bytes[r.clone()]).unwrap().hash()).collect();
+        assert_eq!(hashes[hashes.len() - 2..], [new.hash(), revoke.hash()], "the grant before the revoke");
+        drop(ps);
+
+        // Torn anywhere inside the group (even with the grant whole and the
+        // revoke cut): a reopen keeps neither, and everything before it.
+        for cut in [1u64, 20, (bytes.len() as u64 - before) / 2, bytes.len() as u64 - before - 1] {
+            fs::write(&log, &bytes[..(bytes.len() as u64 - cut) as usize]).unwrap();
+            let ps = PersistentAccessStore::open(&dir.0).unwrap();
+            assert!(ps.store().get(&old.hash()).is_some(), "an earlier object was lost (cut {cut})");
+            assert!(ps.store().get(&new.hash()).is_none() && ps.store().get(&revoke.hash()).is_none(), "half a change survived (cut {cut})");
+            assert_eq!(fs::metadata(&log).unwrap().len(), before, "the torn group was not cut off whole (cut {cut})");
+        }
+        fs::write(&log, &bytes).unwrap();
+        let ps = PersistentAccessStore::open(&dir.0).unwrap();
+        assert!(ps.store().get(&new.hash()).is_some() && ps.store().get(&revoke.hash()).is_some(), "a whole group reads back");
     }
 
     /// A peer's history entries applied from gossip wait for no fsync of the
@@ -9447,11 +10257,16 @@ mod tests {
         let adv = b.audit_and_record_peer_history(&a_dev, Some(head3), 200).unwrap();
         assert_eq!(adv, HistoryAudit::Advanced(head3));
 
-        // 1. Peer reports truncated head (len=2 < held len=3).
+        // 1. A shorter head on the chain held here is a report built before
+        // the newer entries: lagging, not evidence (`reported_head_contradicts`).
         let head2 = Head { len: 2, hash: links[1].hash };
-        let trunc = b.audit_and_record_peer_history(&a_dev, Some(head2), 210).unwrap();
-        assert_eq!(trunc, HistoryAudit::Tampered { seq: 2, kind: "truncated" });
-        assert_eq!(b.local_state().tamper_alerts[&device_id(&a_dev)].kind, "truncated");
+        let lag = b.audit_and_record_peer_history(&a_dev, Some(head2), 210).unwrap();
+        assert_eq!(lag, HistoryAudit::Unchanged);
+        assert!(b.local_state().tamper_alerts.is_empty());
+        // A shorter head off the chain held here is: no honest device built it.
+        let off_chain = Head { len: 2, hash: [0x66; 32] };
+        let rew = b.audit_and_record_peer_history(&a_dev, Some(off_chain), 215).unwrap();
+        assert_eq!(rew, HistoryAudit::Tampered { seq: 1, kind: "rewritten" });
 
         // 2. Peer reports rewritten head at same length with different hash.
         let fake_head = Head { len: 3, hash: [0x55; 32] };
@@ -9679,6 +10494,66 @@ mod tests {
         );
     }
 
+    /// The 2027-01-01 false alarm: a peer's newest entry reached this device
+    /// relayed by a third device, a later exchange with the peer advanced the
+    /// held head past it, and then a fingerprint the peer built before that
+    /// entry arrived. Its head is shorter than the held one only because it is
+    /// older: no alert. A report off the chain held here still alerts.
+    #[test]
+    fn a_fingerprint_built_before_a_relayed_entry_is_not_a_truncation() {
+        let dir_a = TempDir::new("hist-stale-a");
+        let dir_b = TempDir::new("hist-stale-b");
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_, b_dev) = gen_ed25519();
+        let mut a = PersistentAccessStore::open(&dir_a.0).unwrap();
+        let mut b = PersistentAccessStore::open(&dir_b.0).unwrap();
+        for i in 0..3 {
+            a.append_history(&a_dev, 100 + i, b_dev, "shell", "allowed", |m| a_kp.sign(m).as_ref().to_vec())
+                .unwrap();
+        }
+        for (_, s) in a.store().iter() {
+            b.insert_signed(s).unwrap();
+        }
+        let held3 = chain::head(&a.store().history(&a_dev)).unwrap();
+        assert_eq!(b.audit_and_record_peer_history(&a_dev, Some(held3), 200).unwrap(), HistoryAudit::Advanced(held3));
+
+        // The peer builds a fingerprint (head 3), then serves a command.
+        let stale = make_fingerprint_msg(a.store(), Some(&a_dev), GossipPeerScope::OwnerEnrolled, 201);
+        assert!(matches!(stale, GossipMsg::Fingerprint { history_head: Some(h), .. } if h == held3));
+        let seq3 = a
+            .append_history(&a_dev, 202, b_dev, "shell", "allowed", |m| a_kp.sign(m).as_ref().to_vec())
+            .unwrap()
+            .unwrap();
+        // The new entry reaches this device relayed, and a message from the
+        // peer that carries no head moves the held head past it.
+        b.insert_signed(a.store().get(&seq3).unwrap()).unwrap();
+        let held4 = chain::head(&b.store().history(&a_dev)).unwrap();
+        assert_eq!(held4.len, 4);
+        assert_eq!(b.audit_and_record_peer_history(&a_dev, None, 203).unwrap(), HistoryAudit::Advanced(held4));
+
+        // The older fingerprint arrives now.
+        let (_, audit) = b
+            .apply_gossip(Some(&b_dev), Some(&a_dev), GossipPeerScope::OwnerEnrolled, stale, 204)
+            .unwrap();
+        assert_eq!(audit, Some(HistoryAudit::Unchanged), "an older report read as tampering");
+        assert!(b.local_state().tamper_alerts.is_empty(), "{:?}", b.local_state().tamper_alerts);
+        assert_eq!(b.local_state().held_heads[&device_id(&a_dev)].to_head(), Some(held4), "the held head moved back");
+    }
+
+    /// One decision, one function: a reported head is judged only in
+    /// `reported_head_contradicts`. A second comparison of a reported head
+    /// against the held one (the rule that raised the false alarm) fails here.
+    #[test]
+    fn a_reported_head_is_judged_in_one_place() {
+        let src = tunlion_source_scan::source!("access_store.rs");
+        let src = &src[..src.find(concat!("// ---- Tests ", "---")).expect("tests marker")];
+        let callers = src.matches(concat!("reported_head_", "contradicts(")).count();
+        assert_eq!(callers, 2, "the definition and its one caller");
+        for needle in [concat!("r.len < ", "h.len"), concat!("reported.len < ", "h.len"), concat!("r.len == ", "h.len")] {
+            assert!(!src.contains(needle), "a second judgement of a reported head: {needle}");
+        }
+    }
+
     #[test]
     fn a_gap_above_the_held_head_still_checks_the_reported_head() {
         let dir = TempDir::new("hist-gap-reported");
@@ -9710,8 +10585,21 @@ mod tests {
                 500,
                 HISTORY_RETENTION_SECS,
             ),
-            HistoryAudit::Tampered { seq: 1, kind: "truncated" },
-            "a reported shorter head alerts even with a gap above the held head"
+            HistoryAudit::Unchanged,
+            "a reported shorter head on the held chain is lagging, gap or not"
+        );
+        assert_eq!(
+            audit_peer_history_at(
+                &subset,
+                &dev,
+                Some(held),
+                None,
+                Some(Head { len: 1, hash: [0x55; 32] }),
+                500,
+                HISTORY_RETENTION_SECS,
+            ),
+            HistoryAudit::Tampered { seq: 0, kind: "rewritten" },
+            "a reported shorter head off the held chain alerts even with a gap above the held head"
         );
         assert_eq!(
             audit_peer_history_at(
@@ -10686,6 +11574,62 @@ mod tests {
         assert_eq!(at(&ps, &a), Standing::Frozen);
         ps.insert_signed(&sign_phrase(&phrase, Object::Remove { device: b })).unwrap();
         assert_eq!(at(&ps, &b), Standing::Removed);
+    }
+
+    /// A frozen device is still the owner's for a listing
+    /// (`is_owner_device_listed`), whether it joined by a code (its own
+    /// Enrol) or by a join key (an owned key's admission), read on the
+    /// owner's device or on another member; it is never enrolled for access.
+    /// A removed device, and a frozen key the owner never enrolled, are not.
+    #[test]
+    fn a_frozen_owner_device_is_still_listed_as_the_owners() {
+        let dir = TempDir::new("frozen-listed");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (rec_kp, rec) = gen_ed25519();
+        let (_, member) = gen_ed25519();
+        let (_, by_code) = gen_ed25519();
+        let (_, by_key) = gen_ed25519();
+        let (_, gone) = gen_ed25519();
+        let (_, stranger) = gen_ed25519();
+        let (ak_kp, ak_pub) = gen_ed25519();
+        let key_id: KeyId = [0x46; 8];
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: rec, until: None, name: Some("owner".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: member, until: None, name: Some("member".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: by_code, until: None, name: Some("laptop".into()) }),
+            sign_phrase(&phrase, Object::Enrol { device: gone, until: None, name: Some("old".into()) }),
+            sign_phrase(&phrase, Object::OwnedKey { key_id, public: ak_pub, name: "win".into(), expires: 10_000 }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &by_key, 1, 50)).as_ref().try_into().unwrap();
+        ps.insert_signed(&sign_ed(&rec_kp, Object::Redeem { key_id, device: by_key, nonce: 1, at: 50, proof })).unwrap();
+        for viewer in [rec, member] {
+            let listed = |ps: &PersistentAccessStore, d: &DeviceKey| is_owner_device_listed(ps.store(), Some(&viewer), ps.local_state(), d, 100);
+            assert!(listed(&ps, &by_code) && listed(&ps, &by_key), "in good standing, both are the owner's");
+        }
+        for d in [by_code, by_key, stranger] {
+            ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: d })).unwrap();
+        }
+        ps.insert_signed(&sign_phrase(&phrase, Object::Remove { device: gone })).unwrap();
+        for viewer in [rec, member] {
+            let listed = |d: &DeviceKey| is_owner_device_listed(ps.store(), Some(&viewer), ps.local_state(), d, 100);
+            let enrolled = |d: &DeviceKey| is_owner_enrolled(ps.store(), Some(&viewer), ps.local_state(), d, 100);
+            for (how, d) in [("a code", by_code), ("a join key", by_key)] {
+                assert_eq!(standing_of(ps.store(), Some(&viewer), ps.local_state(), &d, 100), Standing::Frozen);
+                assert!(listed(&d), "a frozen device joined by {how} left the owner's devices");
+                assert!(!enrolled(&d), "a frozen device joined by {how} is enrolled for access");
+            }
+            assert!(!listed(&gone), "a removed device is listed as the owner's");
+            assert!(!listed(&stranger), "a frozen key the owner never enrolled is listed as the owner's");
+        }
     }
 
     /// A sibling is admitted by the access store alone, by the key it proves:
@@ -11774,9 +12718,9 @@ mod tests {
         }
 
         let snap = cache.refresh_cut_snapshot(&dir.0, Some(&a_dev), 100);
-        assert!(matches!(snap, CutSnapshot::Active(_)));
-        assert!(cache.is_peer_cut(&b_dev));
-        assert!(!cache.is_peer_cut(&a_dev));
+        assert!(matches!(snap, Some(CutSnapshot::Active(_))));
+        assert_eq!(cache.peer_standing(&b_dev), PeerStanding::Cut);
+        assert_eq!(cache.peer_standing(&a_dev), PeerStanding::Admitted);
 
         // Failing closure invalidates the cached handle instead of retaining uncommitted edits.
         let mut stale_gen = sign_phrase(&phrase, Object::Enrol { device: [0x99u8; 32], until: None, name: None });
@@ -12663,6 +13607,97 @@ mod tests {
         assert!(!engine.decide(&device_id(&other), &device_id(&asker), &Ask::Use(AccessVerb::Folders)).0);
     }
 
+    /// A request to use `router`'s network for `cidr`: a route grant from
+    /// the asker on the router, ending in an hour.
+    fn route_request(asker: DeviceKey, router: DeviceKey, cidr: &str, at: u64) -> (Object, Grant) {
+        let (addr, len) = cidr.split_once('/').unwrap();
+        let prefix = Prefix::new(addr.parse().unwrap(), len.parse().unwrap()).unwrap();
+        let grant = Grant {
+            accounts: None,
+            intro: None,
+            from: Grantee::Device(asker),
+            verb: GrantVerb::Route(prefix),
+            target: Target::Device(router),
+            until: Some(at + 3600),
+        };
+        let req = Object::Request { grant: grant.clone(), at, note: Some("ask:route for:1h".into()) };
+        (req, grant)
+    }
+
+    /// REQ-ROUTER and REQ-EXIT, bridge side: an `Answer` to a route request
+    /// becomes the router's route grant only while its request is accepted
+    /// by it. The router's own device key approves nothing (its claim about
+    /// what it reaches proves nothing); the rank-1 owner key approves a
+    /// subnet but never the exit; the phrase (rank 3) approves the exit, and
+    /// the receiver then sees a rank-2-or-more owner route grant.
+    #[test]
+    fn a_route_answer_grants_only_with_owner_proof_and_an_exit_at_rank_2() {
+        let dir = TempDir::new("route-answer");
+        let (asker_kp, asker) = gen_ed25519();
+        let (router_kp, router) = gen_ed25519();
+        let (exit_kp, exit) = gen_ed25519();
+        let (key_kp, key_pk) = gen_ed25519();
+        let (mut ps, phrase) = request_mesh(&dir, &[asker, router, exit]);
+        // The owner's rank-1 key, held on the router.
+        ps.insert_signed(&sign_phrase(&phrase, Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(key_pk), label: "k".into(), held_on: Some(router) },
+        }))
+        .unwrap();
+        let at = now_utc_secs();
+        let (subnet_req, subnet_grant) = route_request(asker, router, "192.168.1.0/24", at);
+        let (exit_req, exit_grant) = route_request(asker, exit, "0.0.0.0/0", at);
+        let subnet_req = sign_ed(&asker_kp, subnet_req);
+        let exit_req = sign_ed(&asker_kp, exit_req);
+        ps.insert_signed(&subnet_req).unwrap();
+        ps.insert_signed(&exit_req).unwrap();
+        let answer = |request: &Signed, g: &Grant| Object::Answer { request: request.hash(), scope: Some(g.clone()) };
+        let by_router = sign_ed(&router_kp, answer(&subnet_req, &subnet_grant));
+        let by_exit_key = sign_ed(&exit_kp, answer(&exit_req, &exit_grant));
+        let exit_by_rank1 = sign_ed(&key_kp, answer(&exit_req, &exit_grant));
+        for s in [&by_router, &by_exit_key, &exit_by_rank1] {
+            ps.insert_signed(s).unwrap();
+        }
+        let now = at + 30;
+        // The asker's engine: the owner rank behind the router's route
+        // grant (0: it does not count).
+        let route_on = |ps: &PersistentAccessStore, router: &DeviceKey, p: AccessPrefix| {
+            let b = ps.bridge(Some(&asker), BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+            let e = Engine::new(&b.objects, &b.local, &b.world, now as i64);
+            e.route_prefix_rank(&device_id(router), &device_id(&asker), p)
+        };
+        let subnet = AccessPrefix::new("192.168.1.0".parse().unwrap(), 24).unwrap();
+        let everything = AccessPrefix::new("0.0.0.0".parse().unwrap(), 0).unwrap();
+        let rows = request_rows(ps.store(), &asker, ps.local_state(), now);
+        assert_eq!(row_of(&rows, subnet_req.hash()).state, RequestState::Pending, "the router's key approved its own network");
+        assert_eq!(row_of(&rows, exit_req.hash()).state, RequestState::Pending, "a rank-1 key or the router approved the exit");
+        assert_eq!(row_of(&rows, exit_req.hash()).held.verb.word(), "exit");
+        assert_eq!(route_on(&ps, &router, subnet), 0, "an uncounted answer is a grant");
+        assert_eq!(route_on(&ps, &exit, everything), 0, "an uncounted answer is a grant");
+
+        // The rank-1 owner key approves the subnet: the grant counts, at rank 1.
+        let subnet_by_rank1 = sign_ed(&key_kp, answer(&subnet_req, &subnet_grant));
+        ps.insert_signed(&subnet_by_rank1).unwrap();
+        // The phrase approves the exit: rank 3.
+        let exit_by_phrase = sign_phrase(&phrase, answer(&exit_req, &exit_grant));
+        ps.insert_signed(&exit_by_phrase).unwrap();
+        let rows = request_rows(ps.store(), &asker, ps.local_state(), now);
+        assert_eq!(
+            row_of(&rows, subnet_req.hash()).state,
+            RequestState::Accepted { answer: hash_id(&subnet_by_rank1.hash()), until: (at + 3600) as i64 }
+        );
+        assert_eq!(
+            row_of(&rows, exit_req.hash()).state,
+            RequestState::Accepted { answer: hash_id(&exit_by_phrase.hash()), until: (at + 3600) as i64 }
+        );
+        assert_eq!(route_on(&ps, &router, subnet), 1);
+        assert_eq!(route_on(&ps, &exit, everything), 3);
+        let named: Vec<Hash> = grant_rows(ps.store(), Some(&asker), ps.local_state(), now).iter().map(|g| g.name).collect();
+        for (h, what) in [(by_router.hash(), "the router's own"), (by_exit_key.hash(), "the exit's own"), (exit_by_rank1.hash(), "the rank-1 exit")] {
+            assert!(!named.contains(&h), "{what} answer is a grant: {named:?}");
+        }
+        assert!(named.contains(&subnet_by_rank1.hash()) && named.contains(&exit_by_phrase.hash()), "{named:?}");
+    }
+
     /// REQ-WITHDRAW, bridge side: the asker's own `Answer` with no scope is
     /// the withdraw. It closes the request, and the accept it beats becomes no
     /// grant; another request's accept still stands.
@@ -12744,12 +13779,12 @@ mod tests {
         for h in [&req_hash, &decline_hash, &withdraw_hash] {
             let s = ps.store().get(h).unwrap();
             assert!(
-                object_visible_to_scope(ps.store(), h, s, GossipPeerScope::Outsider(asker), None),
+                object_visible_to_scope(ps.store(), h, s, GossipPeerScope::Outsider(asker), None, &BTreeSet::new()),
                 "the asker sees {}",
                 hex::encode(h)
             );
             assert!(
-                !object_visible_to_scope(ps.store(), h, s, GossipPeerScope::Outsider(outside), None),
+                !object_visible_to_scope(ps.store(), h, s, GossipPeerScope::Outsider(outside), None, &BTreeSet::new()),
                 "no one else sees {}",
                 hex::encode(h)
             );
@@ -12851,7 +13886,6 @@ mod tests {
         assert_eq!(mine_row.holder, Some(primary));
         assert!(mine_row.holder_is_mine);
         assert!(mine_row.target_is_here);
-        assert!(!mine_row.owner_key_here);
         assert!(!mine_row.mine);
         assert_eq!(mine_row.holds_until, None);
         assert_eq!(mine_row.answered_on, None);
@@ -12871,9 +13905,14 @@ mod tests {
         assert_eq!(other.holder, Some(person));
         assert!(!other.holder_is_mine);
 
-        // The primary holds the owner key: it can answer as the owner.
+        // The owner key here (owner_authority's answer) comes first in the
+        // order the owner approves with; with none, no rank-1 key is offered.
         let primary_rows = request_rows(ps.store(), &primary, ps.local_state(), now);
-        assert!(primary_rows.iter().find(|r| r.hash == mine_hash).unwrap().owner_key_here);
+        let row = primary_rows.iter().find(|r| r.hash == mine_hash).unwrap();
+        let key_here = crate::owner_authority::OwnerKeyHere { device_key: true, passkey: None };
+        assert!(matches!(row.approve_with, Some(ApproveWith::OwnerProof { .. })), "{:?}", row.approve_with);
+        assert_eq!(approval_order(row, &primary, &key_here, false).first(), Some(&AtHandKind::Primary));
+        assert!(!approval_order(row, &primary, &crate::owner_authority::OwnerKeyHere::default(), false).contains(&AtHandKind::Primary));
     }
 
     /// One ask for files and a shell is two signed requests with one `at`,
@@ -12999,7 +14038,7 @@ mod tests {
         let visible: Vec<Hash> = ps_asker
             .store()
             .iter()
-            .filter(|(h, s)| object_visible_to_scope(ps_asker.store(), h, s, GossipPeerScope::Outsider(target), None))
+            .filter(|(h, s)| object_visible_to_scope(ps_asker.store(), h, s, GossipPeerScope::Outsider(target), None, &BTreeSet::new()))
             .map(|(h, _)| *h)
             .collect();
         assert!(visible.contains(&withdraw_hash), "the withdraw is sent to the target");
@@ -13157,23 +14196,6 @@ mod tests {
             rows.iter().find(|r| r.hash == files_hash).unwrap().state,
             RequestState::Accepted { answer: hash_id(&accept_hash), until: (at + 600) as i64 }
         );
-    }
-
-    /// An old local.json (the fields from before the request lanes) still
-    /// loads: every field added since must be `serde(default)`.
-    #[test]
-    fn an_old_local_json_loads_without_new_fields() {
-        let dir = TempDir::new("old-local");
-        fs::create_dir_all(dir.0.join(ACCESS_DIR)).unwrap();
-        let old = format!(
-            "{{\"root\":\"{}\",\"last_heard\":7,\"never\":[\"shell\"],\"local_only\":false,\"held_heads\":{{}},\"tamper_alerts\":{{}}}}",
-            hex::encode([0x11u8; 32])
-        );
-        fs::write(dir.0.join(ACCESS_DIR).join(LOCAL_FILE), old).unwrap();
-        let ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
-        assert_eq!(ps.local_state().last_heard, 7);
-        assert!(ps.local_state().never.contains("shell"));
-        assert!(ps.local_state().held_heads.is_empty());
     }
 
     /// Opening a store checks every object's signature WITHOUT holding
@@ -13403,5 +14425,8 @@ mod tests {
             Some("laptop is frozen by its owner; nothing reaches it until it is unfrozen")
         );
         assert_eq!(Standing::Outside.said_of("x"), None);
+        // Only a removed device is left out of every list; a frozen one is still the owner's.
+        assert!(Standing::Removed.listed_apart());
+        assert!(!Standing::Frozen.listed_apart() && !Standing::InMesh.listed_apart() && !Standing::Outside.listed_apart());
     }
 }

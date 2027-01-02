@@ -43,7 +43,6 @@ internal fun mapRelationship(relationship: NativeDeviceRelationship): CoreRelati
     NativeDeviceRelationship.PAIRED -> CoreRelationship.PAIRED
     NativeDeviceRelationship.FLEET -> CoreRelationship.FLEET
     NativeDeviceRelationship.TEMPORARY -> CoreRelationship.TEMPORARY
-    NativeDeviceRelationship.UNKNOWN -> CoreRelationship.UNKNOWN
 }
 
 /** Presence is projected only from the core enum; the client never probes. */
@@ -124,6 +123,10 @@ internal fun mapDevicePolicy(policy: NativeDevicePolicy) = CoreDevicePolicy(
     enrollment = mapEnrollment(policy.enrollment),
     delivery = mapDelivery(policy.delivery),
     actions = policy.actions.map(::mapActionPolicy),
+    // The core's rows; a row's time is written in the phone's time words.
+    details = policy.details.map { row ->
+        row.label to listOfNotNull(row.value.takeIf { it.isNotEmpty() }, row.at?.let { whenWords(it.toLong()) }).joinToString(" ")
+    },
 )
 
 private fun mapLiftedBlock(block: NativeLiftedKeyBlock) = CoreLiftedKeyBlock(

@@ -28,7 +28,14 @@ pub use tunlion_client::ControlStream;
 #[derive(Clone)]
 pub enum ReqKind {
     /// Open one raw L2 stream to `peer`'s localhost:`rport` (nc/ssh/forward).
-    Open { peer: String, rport: u16 },
+    Open {
+        peer: String,
+        rport: u16,
+        /// When the daemon stops holding this request for a link still in
+        /// flight (set by the daemon the first time it holds it; a client
+        /// never sends it). See [`ReqKind::holdable`].
+        hold_until: Option<filament_transport::clock::Instant>,
+    },
     /// Dial `peer`'s OVERLAY address:`port` over L3 (reaches an `expose`d overlay
     /// service; the daemon resolves the peer to its verified overlay addr). The
     /// proxy device path uses this as a FALLBACK after the L2 `Open`.
@@ -118,7 +125,14 @@ pub enum ReqKind {
     /// `{"control": {...}}`, a frame to send once the ack is in) and bridges
     /// the raw bytes both ways. A member has no cold dial: this is how it is
     /// reached.
-    Stream { peer: String, open: serde_json::Value },
+    Stream {
+        peer: String,
+        open: serde_json::Value,
+        /// When the daemon stops holding this request for a link still in
+        /// flight (set by the daemon the first time it holds it; a client
+        /// never sends it). See [`ReqKind::holdable`].
+        hold_until: Option<filament_transport::clock::Instant>,
+    },
     /// Run the ssh `shell-bootstrap` over the daemon's warm link instead of a
     /// fresh cold establish: return `peer`'s ssh host keys + login. Nothing is
     /// installed on the peer. The reply is deferred (it awaits the
@@ -126,7 +140,15 @@ pub enum ReqKind {
     /// than answering inline. `ssh_port` is the port `tunlion ssh` will dial
     /// on the peer's loopback, so the peer can report whether an sshd is
     /// actually listening there (else ssh would fail blindly).
-    Bootstrap { peer: String, ssh_port: u16, account: Option<String> },
+    Bootstrap {
+        peer: String,
+        ssh_port: u16,
+        account: Option<String>,
+        /// When the daemon stops holding this request for a link still in
+        /// flight (set by the daemon the first time it holds it; a client
+        /// never sends it). See [`ReqKind::holdable`].
+        hold_until: Option<filament_transport::clock::Instant>,
+    },
     /// Report the daemon's live link to `peer` for `tunlion ping`: route,
     /// remote address, RTT, verified name. Answered INLINE (synchronous): all
     /// the facts are local to the daemon (quinn's RTT/addr, the link table), so
@@ -215,12 +237,20 @@ pub enum ReqKind {
 impl ReqKind {
     /// A warm request the daemon holds while the link to its peer is still in
     /// flight: the peer it is for and its hold deadline. One decision for
-    /// every verb that rides a warm link and has sent nothing yet.
+    /// every verb that rides a warm link and has sent nothing yet: shell
+    /// (`Pty`), exec, send, the ssh bootstrap, the raw stream of nc, ssh's
+    /// data link and forward (`Open`), and a member's stream (`Stream`,
+    /// mount). ssh once missed here where exec was held: right after a
+    /// daemon start a member's ssh said "the daemon holds no link" while an
+    /// exec in the same second waited for the link and ran.
     pub fn holdable(&mut self) -> Option<(&str, &mut Option<filament_transport::clock::Instant>)> {
         match self {
             ReqKind::Pty { peer, hold_until, .. }
             | ReqKind::Exec { peer, hold_until, .. }
-            | ReqKind::SendLink { peer, hold_until, .. } => Some((peer.as_str(), hold_until)),
+            | ReqKind::SendLink { peer, hold_until, .. }
+            | ReqKind::Open { peer, hold_until, .. }
+            | ReqKind::Stream { peer, hold_until, .. }
+            | ReqKind::Bootstrap { peer, hold_until, .. } => Some((peer.as_str(), hold_until)),
             _ => None,
         }
     }
@@ -271,6 +301,16 @@ pub struct Req {
 }
 
 impl Req {
+    /// Has the client that sent this request gone (its process closed the
+    /// control connection)? THE one check before a held request is served
+    /// ([`crate::conn::Conn::take_ready_held`]): a request whose client left
+    /// is never sent to the peer, so a command nobody waits for never runs.
+    /// Never blocks; a stream with no kernel handle to probe (an in-memory
+    /// pair) never reads as gone.
+    pub fn client_gone(&self) -> bool {
+        self.sock.hangup_probe().is_some_and(|p| p.peer_hung_up())
+    }
+
     /// Confirm the stream is opening; returns the socket for the bridge.
     pub async fn accept(mut self) -> ControlStream {
         let _ = self.sock.write_all(b"{\"ok\":true}\n").await;
@@ -290,10 +330,18 @@ impl Req {
         self.sock
     }
 
-    /// Decline (no warm link / not permitted); the client falls back to a
-    /// fresh establish. Best-effort; the socket drops on return.
+    /// Decline with this daemon's own no (not permitted, unknown, failed).
+    /// Best-effort; the socket drops on return.
     pub async fn reject(self, err: &str) {
         self.reject_with(serde_json::json!({ "ok": false, "err": err })).await;
+    }
+
+    /// Decline because this daemon holds no usable link for the request (no
+    /// warm link, no warm path, the link went unresponsive): a MISS, marked
+    /// `"miss": true`, so a client that has another way (a cold dial) takes
+    /// it on this answer alone and never on any other no.
+    pub async fn reject_miss(self, err: &str) {
+        self.reject_with(miss_reply(err)).await;
     }
 
     /// Decline with the peer's refusal: its words (`refused: <words>`) and the
@@ -317,6 +365,13 @@ impl Req {
     pub async fn reply(mut self, v: &Value) {
         send_reply(&mut self.sock, v).await;
     }
+}
+
+/// THE shape of a miss: this daemon holds no usable link for the request
+/// (`"miss": true`). Sent by [`Req::reject_miss`] and to a deferred-reply
+/// socket whose link never answered (`daemon_ctl::reap_warm_bootstraps`).
+pub fn miss_reply(err: &str) -> Value {
+    serde_json::json!({ "ok": false, "err": err, "miss": true })
 }
 
 /// Write one JSON reply line to a DEFERRED-reply socket (a `Bootstrap` request

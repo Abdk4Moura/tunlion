@@ -29,6 +29,7 @@
 //! PLATFORM: Unix control socket only. Windows has no control socket yet; the
 //! CLI's warm client returns `NoPath` there and every exec uses the cold path.
 
+use crate::link_manager::liveness::carries;
 use crate::conn::{warm_link_for, Conn};
 use crate::control;
 use crate::exec_frame::{
@@ -138,19 +139,19 @@ async fn run_warm_exec(
     // cannot fit is not a path, and falling back beats evicting somebody else's
     // stream.
     if mux.live_streams().await + 2 > crate::l2::MAX_STREAMS_PER_LINK {
-        req.reject("no warm path: too many streams on that link")
+        req.reject_miss("no warm path: too many streams on that link")
             .await;
         return;
     }
     let sid = mux.alloc_sid();
     let Some(mut out_pipe) = mux.register_stream(sid).await else {
-        req.reject("no warm path: exec sid already in use").await;
+        req.reject_miss("no warm path: exec sid already in use").await;
         return;
     };
     let err_sid = mux.alloc_sid();
     let Some(mut err_pipe) = mux.register_stream(err_sid).await else {
         mux.drop_stream(sid).await;
-        req.reject("no warm path: exec stderr sid already in use")
+        req.reject_miss("no warm path: exec stderr sid already in use")
             .await;
         return;
     };
@@ -217,7 +218,7 @@ async fn run_warm_exec(
             log.debug(&format!(
                 "warm-exec to '{peer}': the peer already uses sid {sid:#x}; cold fallback"
             ));
-            req.reject(&format!("no warm path: the peer already uses sid {sid:#x} on this link"))
+            req.reject_miss(&format!("no warm path: the peer already uses sid {sid:#x} on this link"))
                 .await;
             return;
         }
@@ -289,11 +290,14 @@ async fn run_warm_exec(
                 Out::Data(kind, bytes) => write_frame(&mut w, kind, bytes.as_ref()).await,
                 Out::Close(v) => {
                     let payload = v.to_string();
-                    write_frame(&mut w, FRAME_CLOSE, payload.as_bytes()).await
+                    let r = write_frame(&mut w, FRAME_CLOSE, payload.as_bytes()).await;
+                    crate::test_hooks::latmark("exec ctl-close-sent");
+                    r
                 }
                 Out::Exit(code) => {
                     let _ = write_frame(&mut w, FRAME_EXIT, &code.to_be_bytes()).await;
                     let _ = w.flush().await;
+                    crate::test_hooks::latmark("exec ctl-exit-sent");
                     return;
                 }
             };
@@ -490,7 +494,7 @@ async fn run_warm_exec(
                 None => err_open = false,
             },
             _ = ticker.tick() => {
-                if let Some(end) = link_ended_for_exec(&board, &pid, t.is_dead()) {
+                if let Some(end) = link_ended_for_exec(&board, &pid, !carries(&t)) {
                     terminal = Some(end.frame());
                     break;
                 }
@@ -595,7 +599,7 @@ async fn run_warm_exec(
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     // A stream that ended must not leave a half-live remote tree behind.
-    if t.is_dead() {
+    if !carries(&t) {
         let _ = tx.send(filament_transport::net::Ev::DropLink(pid));
     }
 }
@@ -733,7 +737,7 @@ async fn await_ack(
                 if let Some(v) = mux.link_revoked() {
                     return Ack::Refused(v);
                 }
-                if t.is_dead() {
+                if !carries(t) {
                     return Ack::Failed(crate::link_end::warm_link_died("before the peer answered", None));
                 }
             }
@@ -845,7 +849,7 @@ mod tests {
             }
             sites += prod.matches("hold_or_answer_miss(").count();
         }
-        assert_eq!(sites, 3, "exec, pty and send each take the one decision");
+        assert_eq!(sites, 6, "exec, pty, send, open (nc, ssh's data link, forward), stream (mount) and the ssh bootstrap each take the one decision");
     }
 
     /// The exec keeps no liveness timer of its own beside the link verdict.

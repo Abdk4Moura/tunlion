@@ -249,6 +249,13 @@ pub fn record_is_ephemeral(record: &Value) -> bool {
     record["ephemeral"].as_bool() == Some(true)
 }
 
+/// Whether a record names a runner for a device list (a CI lease, a
+/// borrowed box): it says ephemeral, or it was invited as a runner. The one
+/// test every list files a temporary device by. Pure.
+pub fn record_is_temporary(record: &Value) -> bool {
+    record_is_ephemeral(record) || record["invitedAs"].as_str() == Some("runner")
+}
+
 /// Has this ephemeral record ended: lapsed (offline past its budget, or
 /// departed), or past its lease or certificate end? A revoked ephemeral record
 /// is kept, because revoking is the owner's own explicit decision. Pure.
@@ -501,22 +508,12 @@ pub fn insert_new_peer_record(
     arr: &mut Vec<Value>,
     name: &str,
     secret: &str,
-    introduced_by: Option<&str>,
 ) -> Result<String> {
     if arr.iter().any(|d| d["secret"].as_str() == Some(secret)) {
         anyhow::bail!("refusing to store a pair secret another device record already holds");
     }
     let free = free_device_name(arr, name);
-    let stored = upsert_peer_record(arr, &free, Some(secret), None, None, None, None, None);
-    if let Some(hub) = introduced_by {
-        if let Some(rec) = arr
-            .iter_mut()
-            .find(|d| record_label(&d) == Some(stored.as_str()))
-        {
-            rec["introducedBy"] = json!(hub);
-        }
-    }
-    Ok(stored)
+    Ok(upsert_peer_record(arr, &free, Some(secret), None, None, None, None, None))
 }
 
 /// Record the fleet owner a join acknowledgement certified, without re-keying
@@ -613,6 +610,12 @@ pub fn sweep_stale_provisional(dir: &Path, now: u64) -> usize {
 
 /// The device key a record is bound to, from the record's one stored key. The
 /// only reader of that field: every other module asks the store.
+/// The device key a record is about: its stored key, else its
+/// certificate's device key. Pure.
+pub fn record_bound_key(record: &Value) -> Option<[u8; 32]> {
+    record_key(record).or_else(|| record_cert(record).map(|c| c.device_pub))
+}
+
 pub fn record_key(record: &Value) -> Option<[u8; 32]> {
     hex::decode(record["deviceKey"].as_str()?).ok()?.try_into().ok()
 }
@@ -653,6 +656,32 @@ pub fn set_record_key(record: &mut Value, key: &[u8; 32]) {
     record["deviceKey"] = json!(hex::encode(key));
 }
 
+/// The name `record` holds, under the key it is bound to. ONE NAME RULE: a
+/// name is held by a device, never by a device the owner removed (`removed`,
+/// its key's standing in the access store): a removed device's leftover
+/// record keeps its label but holds no name, so a device that joins under
+/// that name keeps it. None for a record bound to no key. The one answer for
+/// whether a record's label is taken, read by the naming of a new device
+/// (`device_names::taken_names_here`). Pure.
+pub fn record_held_name<'a>(record: &'a Value, removed: &std::collections::HashSet<[u8; 32]>) -> Option<([u8; 32], &'a str)> {
+    let key = record_key(record)?;
+    let label = record_label(record)?;
+    (!removed.contains(&key)).then_some((key, label))
+}
+
+/// Drop the leftover record bound to `key`, a device the owner removed
+/// (`removed`): it holds no name ([`record_held_name`]), so the device
+/// recorded under its old label next gets a record of its own instead of the
+/// removed one's being rewritten. The removed key stays refused by the
+/// owner's signed `Remove`, which the record never carried. A key in good
+/// standing keeps its record. Found by key: the caller found the record by
+/// its address. Pure.
+pub fn release_removed_record(arr: &mut Vec<Value>, key: &[u8; 32], removed: &std::collections::HashSet<[u8; 32]>) {
+    if removed.contains(key) {
+        arr.retain(|r| record_key(r).as_ref() != Some(key));
+    }
+}
+
 /// Bind the record `name`, stored with `secret` by an enrolling ceremony, to
 /// the device key that ceremony enrolled: the record's one stored key
 /// ([`record_key`]), with no certificate (the store's signed `Enrol` is what
@@ -684,6 +713,30 @@ pub fn bind_enrolled_key(arr: &mut [Value], name: &str, secret: &str, key: &[u8;
 #[cfg(test)]
 mod bind_enrolled_key_tests {
     use super::*;
+
+    /// ONE NAME RULE: a removed device's leftover record holds no name. Its
+    /// label is let go when another device is recorded under it, and the
+    /// joining device's record is then bound to its own key; a record bound to
+    /// no key, or to a key in good standing, keeps its name.
+    #[test]
+    fn a_removed_devices_record_holds_no_name_and_gives_it_up() {
+        let (gone, live, new) = ([0x11u8; 32], [0x22u8; 32], [0x33u8; 32]);
+        let removed: std::collections::HashSet<[u8; 32]> = [gone].into();
+        let old = json!({"label": "dev-c", "deviceKey": hex::encode(gone)});
+        assert_eq!(record_held_name(&old, &removed), None);
+        assert_eq!(record_held_name(&old, &Default::default()), Some((gone, "dev-c")));
+        assert_eq!(record_held_name(&json!({"label": "dev-c"}), &removed), None, "an unbound record names no key");
+        let mut arr = vec![old, json!({"label": "dev-d", "deviceKey": hex::encode(live)}), json!({"label": "dev-e", "secret": "s0"})];
+        // A live device's record is kept.
+        let before = arr.clone();
+        release_removed_record(&mut arr, &live, &removed);
+        assert_eq!(arr, before);
+        release_removed_record(&mut arr, &gone, &removed);
+        assert_eq!(arr.len(), 2, "{arr:?}");
+        assert!(arr.iter().all(|r| record_key(r) != Some(gone)), "{arr:?}");
+        upsert_peer_record(&mut arr, "dev-c", Some("s1"), None, None, None, None, None);
+        bind_enrolled_key(&mut arr, "dev-c", "s1", &new).unwrap();
+    }
 
     #[test]
     fn an_enrolled_record_is_bound_to_its_key_and_no_other() {

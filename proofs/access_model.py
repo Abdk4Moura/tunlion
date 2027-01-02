@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Reference model of the tunlion access rules (design, not yet built).
+"""Reference model of the tunlion access rules (built: crates/tunlion-access).
 
-Design: docs/design-access.md. Contract: CONTRACT.md "Access model (design
-for, not yet implemented)". The Rust engine (`tunlion-access`) must reproduce
+Design: docs/design/access.md. Contract: CONTRACT.md "Access model". The Rust engine (`tunlion-access`) must reproduce
 this model's decisions and reasons (proofs/access_vectors.json).
 
 `Engine.decide(t, s, verb, arg)` is the reference decision: it returns
@@ -206,6 +205,13 @@ Invariants:
               when the request was made; a new request restarts the clock
   REQ-UNTIL   a counted grant allows its verbs up to its end, and not after
   REQ-TEMP    the temporary guest's request and its grant end with its access
+  REQ-ROUTER  a request to use a router's network (a subnet or the exit) is
+              approved only with owner proof: the router's own device key
+              proves nothing about what it can reach, so its accept counts for
+              nothing (it may decline)
+  REQ-EXIT    an exit ask (0.0.0.0/0 or ::/0) is approved only at rank 2 or
+              more (a passkey, Touch ID, the phrase): the rank-1 owner key's
+              accept counts for nothing, and it is never the exit's one touch
   HISTORY     a peer holding a device's history head detects any rewrite or
               truncation below it
   ITEMNAME    each batch item is named by the hash it would have signed alone by
@@ -224,9 +230,15 @@ Invariants:
   GRANTUNTIL  grant_until names an end exactly when decide allows by a grant or an
               exception, and the same allow holds up to that end (a time-bound
               credential handed out on it never outlives the allow)
-  ROUTEPREFIX route_prefix_allowed(p) only when decide allows a route to every
-              routable address in p, unless the router is locked down (the
-              asker cannot know that; the router's filter refuses each packet)
+  ROUTEPREFIX route_prefix_rank(p) above 0 only when decide allows a route to
+              every routable address in p, unless the router is locked down
+              (the asker cannot know that; the router's filter refuses each
+              packet)
+  SERVE       a router serves (route_prefixes_on) a prefix only while an
+              owner-signed route grant naming it the router is live: its own
+              end, the end of the introduction it was made under and the
+              mesh's end all still ahead; and it serves every prefix a subject
+              may install through it
   LOOPBACK    a port reached on a device's loopback (a listener bound only to
               127.0.0.0/8 or ::1) is never allowed by the LAN rule: only a
               service that device published on that port, by grant, or to a
@@ -1164,18 +1176,26 @@ class Engine:
         return in_prefix(arg, gverb[len("route:"):])
 
     def grant_end(self, g, t, s):
+        """When grant g on t ends for subject s: its own end, capped by how
+        long s stays inside, by the introduction it was made under and, for a
+        grant t did not sign, by the mesh. With s None (a router asking what
+        it serves, no subject at hand) only the caps that do not depend on a
+        subject apply."""
         until, sg, intro = g[4], g[-1], intro_of(g)
         if MUTANT == "no-cascade":
             return until
-        inside = self.shares_mesh(t, s)
-        if self.any_intro(g):
-            intro_end = self.intro_until(t, s)
-        else:
-            intro_end = max(self.link_until(s), self.pair_until(intro, t, s))
-        base = self.member_until(s) if inside == "M" else FOREVER if inside == "L" else intro_end
-        end = min(until, base)
+        end = until
+        if s is not None:
+            inside = self.shares_mesh(t, s)
+            if self.any_intro(g):
+                intro_end = self.intro_until(t, s)
+            else:
+                intro_end = max(self.link_until(s), self.pair_until(intro, t, s))
+            base = self.member_until(s) if inside == "M" else FOREVER if inside == "L" else intro_end
+            end = min(until, base)
         if intro is not None and not self.any_intro(g):
-            end = min(end, self.pair_until(intro, t, s))   # it ends with the pair it was made under
+            # it ends with the pair it was made under
+            end = min(end, self.pair_until(intro, t, intro[2] if s is None else s))
         if sg != t:
             end = min(end, self.mesh_until())
         return end
@@ -1442,13 +1462,34 @@ class Engine:
             return min(self.member_until(t), self.member_until(s))
         return FOREVER if inside == "L" else self.intro_until(t, s)
 
-    def route_prefix_allowed(self, t, s, prefix):
-        """May s route all of `prefix` through t (asked before s installs a
-        route t advertised)? A live, unrevoked route grant on t from s whose
-        prefix holds all of it, and the two share a mesh."""
+    def live_route_rank(self, g, t, s=None):
+        """The one rule for a route grant on router t (ROUTEPREFIX, SERVE): an
+        owner-signed, unrevoked route grant naming t, its introduction held,
+        whose end (grant_end) is still ahead. For a subject s it must also
+        name s; with s None (the router asking what it serves) only the
+        subject-free caps on its end apply. The signer's live rank, 0 when the
+        grant does not count."""
+        if g[0] != "grant" or not g[2].startswith("route:") or self.rank(g[-1]) == 0:
+            return 0
+        if s is not None and not self.from_matches(g[1], s):
+            return 0
+        if not self.to_matches(g[3], t, None) or not self.signer_may(g[-1], t):
+            return 0
+        if g in self.revoked or not self.intro_held(g):
+            return 0
+        raw = MUTANT == "route-serve-raw-until" and s is None
+        end = g[4] if raw else self.grant_end(g, t, s)
+        return self.rank_live(g[-1]) if end > self.now else 0
+
+    def route_prefix_rank(self, t, s, prefix):
+        """The highest owner rank behind a live route grant on t from s that
+        holds all of `prefix` (asked before s installs a route t advertised);
+        0 when none does or the two share no mesh. The router's own device
+        signature is no proof to s: only an owner credential counts."""
         if not self.device_ok(t) or not self.device_ok(s) or not self.shares_mesh(t, s):
-            return False
+            return 0
         p = ipaddress.ip_network(prefix)
+        best = 0
         for g in self.of("grant"):
             if not g[2].startswith("route:"):
                 continue
@@ -1457,13 +1498,20 @@ class Engine:
                 continue
             if not (gp.overlaps(p) if MUTANT == "route-prefix-overlap" else p.subnet_of(gp)):
                 continue
-            if not self.from_matches(g[1], s) or not self.to_matches(g[3], t, None):
-                continue
-            if not self.signer_may(g[-1], t) or g in self.revoked or not self.intro_held(g):
-                continue
-            if self.grant_end(g, t, s) > self.now:
-                return True
-        return False
+            best = max(best, self.live_route_rank(g, t, s))
+        return best
+
+    def route_prefixes_on(self, t):
+        """The prefixes live owner-signed route grants name t the router for,
+        to anyone: what t serves (SERVE). Each once, in object order."""
+        if not self.device_ok(t):
+            return []
+        out = []
+        for g in self.of("grant"):
+            p = g[2][len("route:"):] if g[2].startswith("route:") else None
+            if p is not None and p not in out and self.live_route_rank(g, t) > 0:
+                out.append(p)
+        return out
 
 
 # --- scenarios ------------------------------------------------------------------------
@@ -1936,7 +1984,7 @@ def check_ended(e, q, got):
 
 
 def check_route_prefix(e, t, s, prefix):
-    if not e.route_prefix_allowed(t, s, prefix):
+    if not e.route_prefix_rank(t, s, prefix):
         return None
     # s cannot know t's lockdown when it installs a route; t's filter refuses
     # every routed packet while it lasts (LOCKDOWN), so nothing is owed here.
@@ -1945,6 +1993,40 @@ def check_route_prefix(e, t, s, prefix):
     for a in PREFIX_PROBES:
         if in_prefix(a, prefix) and not unroutable(t, a) and not e.decide(t, s, "route", a)[0]:
             return f"ROUTEPREFIX violated: {s} may install {prefix} via {t} but a route to {a} is refused"
+    return None
+
+
+def serve_end_cases():
+    """Route grants on pop signed by a passkey whose own end is far ahead but
+    which ended another way: with the introduction they were made under, or
+    with the mesh. Each (objects, local, why), decided at now 5."""
+    objs, local = genesis()
+    for d in local:
+        local[d]["last_heard"] = 5
+    pair = ("pair", "pop", "ana", 3, None, "pop")
+    intro = objs + [pair, ("grant", ("dev", "ana"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, pair, "pk1")]
+    mesh = [o for o in objs if o[0] != "mesh"] + [("mesh", 3, "phrase"),
+                                                 ("grant", ("dev", "dvps"), "route:10.9.0.0/16", ("dev", "pop"), FOREVER, "pk1")]
+    return [(intro, local, "ended with its introduction"), (mesh, local, "ended with the mesh")]
+
+
+def check_route_serve(e, t):
+    """SERVE, from raw objects: each prefix t serves rests on an unrevoked
+    owner-signed route grant on t whose own end, introduction and mesh are all
+    live; each prefix a subject may install through t is inside one it serves."""
+    served = e.route_prefixes_on(t)
+    for p in served:
+        if not any(g[2] == "route:" + p and e.rank(g[-1]) > 0 and g not in e.revoked
+                   and e.to_matches(g[3], t, None) and g[4] > e.now and e.mesh_until() > e.now
+                   and (intro_of(g) is None or (intro_of(g) in e.set and intro_of(g)[3] > e.now))
+                   for g in e.of("grant")):
+            return f"SERVE violated: {t} serves {p}, but no owner grant for it is live (its end, introduction or mesh ended)"
+    for s in DEVICES:
+        for p in ROUTE_PREFIXES:
+            if e.route_prefix_rank(t, s, p) and not any(in_prefix(str(ipaddress.ip_network(p)[0]), q) and
+                                                        ipaddress.ip_network(p).subnet_of(ipaddress.ip_network(q))
+                                                        for q in served if ipaddress.ip_network(q).version == ipaddress.ip_network(p).version):
+                return f"SERVE violated: {s} may install {p} via {t}, which serves only {served}"
     return None
 
 
@@ -2108,8 +2190,18 @@ def fixed_cases():
     err = check_route_prefix(e, "pop", "dvps", "192.168.0.0/16")
     if err:
         return err
-    if not e.route_prefix_allowed("pop", "dvps", "192.168.1.128/25"):
+    if e.route_prefix_rank("pop", "dvps", "192.168.1.128/25"):
+        return "ROUTEPREFIX violated: the router's own device signature is proof to the receiver"
+    e = Engine(objs + [("grant", ("dev", "dvps"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, "pk1")], local, 5)
+    if not e.route_prefix_rank("pop", "dvps", "192.168.1.128/25"):
         return "LIVE violated: a route grant for a /24 does not cover a /25 inside it"
+    # SERVE: a router stops serving when its grant ends with the introduction
+    # it was made under, or with the mesh, not only at the grant's own end
+    for o, loc5, why in serve_end_cases():
+        e = Engine(o, loc5, 5)
+        err = check_route_serve(e, "pop")
+        if err:
+            return f"{err} ({why})"
     # the unspecified address is never routed, even under a default route
     e = Engine(objs + [("grant", ("dev", "dvps"), "route:0.0.0.0/0", ("dev", "pop"), FOREVER, "pop")], local, 5)
     if e.decide("pop", "dvps", "route", "0.0.0.0")[0] or not e.decide("pop", "dvps", "route", "8.8.8.8")[0]:
@@ -2285,11 +2377,15 @@ def run_scenarios(n=300, steps=25, seed=20261202, collect=None):
                         if err:
                             return f"{err} [scenario {i} step {step}]"
                         if collect is not None:
-                            ok = e.route_prefix_allowed(t, s, prefix)
-                            rp = collect.setdefault("route_prefix", {True: [], False: []})[ok]
-                            if len(rp) < 25 and pick2.random() < (0.02 if ok else 0.0005):
+                            rank = e.route_prefix_rank(t, s, prefix)
+                            rp = collect.setdefault("route_prefix", {True: [], False: []})[rank > 0]
+                            if len(rp) < 25 and pick2.random() < (0.02 if rank else 0.0005):
                                 rp.append({"now": now, "objects": enc(objs), "local": enc_local(loc),
-                                           "via": t, "subject": s, "prefix": prefix, "allowed": ok})
+                                           "via": t, "subject": s, "prefix": prefix, "rank": rank,
+                                           "served": e.route_prefixes_on(t)})
+                err = check_route_serve(e, t)
+                if err:
+                    return f"{err} [scenario {i} step {step}]"
     return None
 
 
@@ -3697,6 +3793,21 @@ REQ_TARGETS = ("device_a", "device_b", "device_c", "device_d", "device_e", "devi
 REQ_CREDS = (("person_a", "primary"), ("person_a", "passkey"), ("person_b", "primary"), ("person_b", "passkey"))
 TEMP_END = 2
 
+# What a request asks for: the device verbs, or the use of the target's network
+# as its router. "route" is a subnet the router reaches (192.168.1.0/24), "exit"
+# the whole internet (0.0.0.0/0 or ::/0): a route grant from the asker on the
+# router, with the asked prefix exactly. Only the owner's credentials approve
+# one (REQ-ROUTER), and an exit only at rank 2 or more (REQ-EXIT).
+REQ_ROUTE_VERBS = frozenset({"route", "exit"})
+REQ_VERBS = VERBS + ("route", "exit")
+
+
+def owner_key(person):
+    """The signer name of `person`'s rank-1 owner-device key (the primary key
+    held in a file). `person` alone is a rank-2 or rank-3 credential of theirs
+    (a passkey, Touch ID, the phrase)."""
+    return person + ":key"
+
 # The card's lengths, from desktop/common/src/length.rs (the owner's decision):
 # the usual four are 1 hour, today, 7 days and 30 days; the asked length is
 # offered first when it is a plain length of at most a year (accept_window
@@ -3773,24 +3884,33 @@ REQ_ONE_CLICK = (
 # gives the ask's TTL here; the model's rule is the minimum over the set.
 # The life clock visits only the first hours, so the 24 h boundary is checked
 # by the expiry rows below and the 1 h boundary by the life search as well.
-REQ_TTL_HOURS = {"shell": 1, "files": 24, "folders": 24}
+REQ_TTL_HOURS = {"shell": 1, "files": 24, "folders": 24, "route": 24, "exit": 24}
 REQ_TTL_CASES = (
     (frozenset({"shell"}), 1),
     (frozenset({"files"}), 24),
     (frozenset({"folders"}), 24),
     (frozenset({"files", "shell"}), 1),
     (frozenset({"folders", "shell"}), 1),
+    (frozenset({"route"}), 24),
+    (frozenset({"exit"}), 24),
 )
 
 # Who may answer, per setup, stated here on its own: the target device (its
 # local person accepted on it) and the target owner's person. The asker, the
 # asker's own device and any other person may not.
 REQ_ANSWERERS = {
-    ("device_e", "device_c"): {"device_c", "person_a"},
-    ("device_e", "device_d"): {"device_d", "person_a"},
-    ("device_b", "device_f"): {"device_f", "person_b"},
-    ("guest", "device_c"): {"device_c", "person_a"},
-    ("device_e", "device_s"): {"device_s", "person_s"},
+    ("device_e", "device_c"): {"device_c", "person_a", "person_a:key"},
+    ("device_e", "device_d"): {"device_d", "person_a", "person_a:key"},
+    ("device_b", "device_f"): {"device_f", "person_b", "person_b:key"},
+    ("guest", "device_c"): {"device_c", "person_a", "person_a:key"},
+    ("device_e", "device_s"): {"device_s", "person_s", "person_s:key"},
+    ("device_b", "device_c"): {"device_c", "person_a", "person_a:key"},
+}
+# Who may APPROVE a request to use a router's network, stated on its own: the
+# router's owner only, never the router's device key; an exit only at rank 2
+# or more, never the rank-1 owner key. Each of REQ_ANSWERERS may decline.
+REQ_ROUTE_APPROVERS = {
+    ("device_b", "device_c"): {"route": {"person_a", "person_a:key"}, "exit": {"person_a"}},
 }
 
 # The one touch's signing order, stated here on its own: the primary key
@@ -4006,6 +4126,16 @@ def req_route_extra_cases(mutant=None):
     return None
 
 
+def one_touch_creds(creds, asker_device, target_owner, verb, mutant=None):
+    """The target owner's credentials at hand on the asker's device that can
+    sign the answer at once. An exit ask needs rank 2 (REQ-EXIT): the primary
+    key, the rank-1 owner key held in a file, is never its one touch."""
+    return [c for c in creds
+            if at_hand(c, asker_device, mutant)
+            and (c[0] == target_owner or mutant == "one-touch-any-target")
+            and not (verb == "exit" and c[1] == "primary" and mutant != "exit-one-touch-primary")]
+
+
 def route(asker_creds_at_hand, asker_device, target, target_owner, target_headless, lockdown, verb, mutant=None):
     """Where a refused ask goes: ("one_touch", asker_device), ("target_person",
     target), ("primary", the target owner's primary) or ("refused", "lockdown").
@@ -4018,8 +4148,7 @@ def route(asker_creds_at_hand, asker_device, target, target_owner, target_headle
         return ("refused", "lockdown")
     if lockdown and verb == "files" and mutant == "lock-blocks-files":
         return ("refused", "lockdown")
-    if any(at_hand(c, asker_device, mutant) and (c[0] == target_owner or mutant == "one-touch-any-target")
-           for c in asker_creds_at_hand):
+    if one_touch_creds(asker_creds_at_hand, asker_device, target_owner, verb, mutant):
         return ("one_touch", asker_device)
     if target_headless is not False and not (mutant == "unknown-is-live" and target_headless is None) \
             and mutant != "headless-to-person":
@@ -4039,8 +4168,7 @@ def sign_route(creds, asker_device, target, target_owner, headless, lockdown, ve
         r = route(creds, asker_device, target, target_owner, headless, lockdown, verb, mutant)
         if r[0] != "one_touch":
             return r
-        c = min((c for c in creds if at_hand(c, asker_device, mutant)
-                 and (c[0] == target_owner or mutant == "one-touch-any-target")),
+        c = min(one_touch_creds(creds, asker_device, target_owner, verb, mutant),
                 key=lambda c: (c[1] != "primary", c) if mutant != "sign-passkey-first" else (c[1] == "primary", c))
         if c not in fails or mutant == "sign-fail-grants":
             return ("granted", c)
@@ -4056,8 +4184,10 @@ def route_violation(creds, asker, target, headless, lock, verb, mutant):
         return None
     if got[0] == "refused":
         return f"REQ-LOCK violated: {verb} on {target} refused ({'files under lockdown' if lock else 'no lockdown'})"
-    can = [c for c in creds if c[0] == owner and hand(c, asker)]
+    can = [c for c in creds if c[0] == owner and hand(c, asker) and not (verb == "exit" and c[1] == "primary")]
     if got[0] == "one_touch":
+        if not can and verb == "exit" and any(c[0] == owner and hand(c, asker) for c in creds):
+            return f"REQ-EXIT violated: one touch from {asker} on {target}'s exit with only the rank-1 key at hand"
         if not can:
             return f"REQ-OWNER violated: one touch from {asker} on {target}, {owner}'s, with {sorted(creds)} at hand"
         for k in range(len(can) + 1):
@@ -4105,13 +4235,20 @@ def route_violation(creds, asker, target, headless, lock, verb, mutant):
 # primary-less case and asks files here.
 REQ_SHELL_ASKS = ((frozenset({"shell"}), "1h"), (frozenset({"files", "shell"}), "3d"))
 REQ_FILES_ASKS = ((frozenset({"files"}), "3d"),)
-REQ_SETUPS = (("device_e", "device_c", False, REQ_SHELL_ASKS),
+# device_b (person_a's phone) asks to use device_c's network: a subnet for 3
+# days, then device_c as its exit node for an hour (each ask supersedes the
+# one before, as any re-ask does).
+REQ_ROUTE_ASKS = ((frozenset({"route"}), "3d"), (frozenset({"exit"}), "1h"))
+REQ_SETUPS = (("device_b", "device_c", None, REQ_ROUTE_ASKS),
+              ("device_e", "device_c", False, REQ_SHELL_ASKS),
               ("device_e", "device_d", True, REQ_FILES_ASKS),
               ("device_b", "device_f", None, REQ_FILES_ASKS),
               ("guest", "device_c", False, REQ_FILES_ASKS),
               ("device_e", "device_s", False, REQ_FILES_ASKS))
 REQ_ANSWER_VERBS = (None, frozenset({"files"}), frozenset({"shell"}), frozenset({"files", "shell"}),
                     frozenset({"files", "folders", "shell"}))
+REQ_ROUTE_ANSWER_VERBS = (None, frozenset({"route"}), frozenset({"exit"}), frozenset({"route", "exit"}),
+                          frozenset({"files"}))
 REQ_ANSWER_LENGTHS = ("1h", "today", "2h", "3d", "7d", "30d", "45d")
 LIFE_CLOCK = 3
 
@@ -4137,7 +4274,8 @@ def req_answer(setup, st, ans, mutant=None):
         return st
     if now - made >= req_ttl(asked, mutant) and mutant != "answer-after-expiry":
         return st
-    if signer not in (target, REQ_PERSON[target]) and not (mutant == "asker-answers" and signer == asker) \
+    owner = REQ_PERSON[target]
+    if signer not in (target, owner, owner_key(owner)) and not (mutant == "asker-answers" and signer == asker) \
             and mutant != "owner-any-device":
         return st
     if asker == "guest" and now >= TEMP_END and mutant != "temp-after-end":
@@ -4148,6 +4286,12 @@ def req_answer(setup, st, ans, mutant=None):
         kept = grants if mutant == "accept-beats-decline" else frozenset(g for g in grants if g[0] != rid)
         return (now, reqs, lock, kept, withdrawn, answered | {rid}, declined | {rid})
     if not verbs <= asked and mutant != "card-widen":
+        return st
+    # REQ-ROUTER: the router's device key never approves the use of its
+    # network; REQ-EXIT: the rank-1 owner key never approves an exit.
+    if verbs & REQ_ROUTE_VERBS and signer == target and mutant != "router-key-grants":
+        return st
+    if "exit" in verbs and signer == owner_key(owner) and mutant != "exit-rank1-grants":
         return st
     if length not in req_lengths(wants, mutant) and not (length == "never" and mutant == "answer-never-accepted"):
         return st
@@ -4179,14 +4323,14 @@ def life_violation(setup, prev, ev, st, mutant):
             return (f"REQ-PRECEDENCE violated: request {rid} is withdrawn or declined "
                     f"and its grant still counts")
     if lock:
-        for verb in VERBS:
+        for verb in REQ_VERBS:
             if verb != "files" and req_allows(st, verb, mutant):
                 return f"REQ-LOCK violated: locked-down {target} lets {asker} {verb} on an answer"
         live_files = any("files" in v and u > now for _, v, u in grants)
         if live_files and not req_allows(st, "files", mutant):
             return "REQ-LOCK violated: lockdown changed files"
     else:
-        for verb in VERBS:
+        for verb in REQ_VERBS:
             live = any(verb in v and u > now for _, v, u in grants)
             if req_allows(st, verb, mutant) != live:
                 return (f"REQ-UNTIL violated: {target} lets {asker} {verb} at {now} "
@@ -4229,6 +4373,12 @@ def life_violation(setup, prev, ev, st, mutant):
         why = f"REQ-ONCE violated: an answer counted for declined request {rid}"
     elif signer not in REQ_ANSWERERS[(asker, target)]:
         why = f"REQ-OWNER violated: {signer}'s answer counted on {target}, which is {REQ_PERSON[target]}'s"
+    elif verbs is not None and verbs <= asked and verbs & REQ_ROUTE_VERBS and any(
+            signer not in REQ_ROUTE_APPROVERS[(asker, target)][v] for v in verbs & REQ_ROUTE_VERBS):
+        which = "exit" if "exit" in verbs and signer != target else "router"
+        why = (f"REQ-EXIT violated: the rank-1 owner key's approval of an exit through {target} counted"
+               if which == "exit" else
+               f"REQ-ROUTER violated: {target}'s own device key approved the use of its network")
     elif asker == "guest" and p_now >= TEMP_END:
         why = "REQ-TEMP violated: an answer counted after the temporary access ended"
     elif expired:
@@ -4273,6 +4423,12 @@ def req_ask(now, reqs, kept, wants, mutant=None):
 def life_check(setup, mutant=None):
     asker, target, headless, asks = setup
     other = "person_b" if REQ_PERSON[target] == "person_a" else "person_a"
+    routes = any(v & REQ_ROUTE_VERBS for v, _ in asks)
+    answer_verbs = REQ_ROUTE_ANSWER_VERBS if routes else REQ_ANSWER_VERBS
+    # The owner's rank-1 key answers a device verb exactly as the owner's
+    # person does (REQ-OWNER counts any live owner credential), so it is a
+    # signer of its own only where its rank decides: the route setup's exit.
+    signers = (target, REQ_PERSON[target]) + ((owner_key(REQ_PERSON[target]),) if routes else ()) + (other, asker)
     start = (0, (), False, frozenset(), frozenset(), frozenset(), frozenset())
     seen, stack = {start}, [start]
     while stack:
@@ -4290,8 +4446,8 @@ def life_check(setup, mutant=None):
         for rid in range(1, len(reqs) + 1):
             kept = grants if mutant == "accept-beats-withdraw" else frozenset(g for g in grants if g[0] != rid)
             succ.append((("withdraw", rid), (now, reqs, lock, kept, withdrawn | {rid}, answered, declined)))
-            for signer in (target, REQ_PERSON[target], other, asker):
-                for verbs in REQ_ANSWER_VERBS:
+            for signer in signers:
+                for verbs in answer_verbs:
                     for length in (REQ_ANSWER_LENGTHS if verbs else ("-",)):
                         ans = (rid, signer, verbs, length)
                         succ.append((("answer", ans), req_answer(setup, st, ans, mutant)))
@@ -4315,7 +4471,7 @@ def route_cases():
                         continue
                     for headless in (False, True, None):
                         for lock in (False, True):
-                            for verb in VERBS:
+                            for verb in REQ_VERBS:
                                 yield frozenset(creds), asker, target, headless, lock, verb
 
 
@@ -5231,6 +5387,7 @@ ENGINE_MUTANTS = [
     ("ended-revoked", "ENDED", "a revoked grant reads as one that ended"),
     ("ended-any-refusal", "ENDED", "a refusal for another reason (freeze, never) reads as an end"),
     ("route-prefix-overlap", "ROUTEPREFIX", "a route grant that only overlaps an advertised prefix installs it"),
+    ("route-serve-raw-until", "SERVE", "a router serves a prefix after its grant ended with its introduction or the mesh"),
     ("lan-covers-loopback", "LOOPBACK", "a member reaches a listener bound only to another host's loopback by the LAN rule"),
     ("loopback-without-shell-or-grant", "LOOPBACK", "a loopback port opens without a granted published service or shell"),
     ("grant-without-publish", "LOOPBACK", "a connect grant alone, with nothing published, opens a loopback port"),
@@ -5340,13 +5497,14 @@ REQ_ROUTE_MUTANTS = frozenset({
     "passkey-primary-only", "phrase-at-hand", "one-click-asked", "one-click-none",
     "usual-missing", "no-end-offered", "today-now", "length-hours-off", "ttl-hours-off",
     "answer-never-accepted", "sign-passkey-first", "sign-fail-grants", "answer-after-expiry",
+    "exit-one-touch-primary",
 })
 REQ_LIFE_MUTANTS = frozenset({
     "lock-routes-card", "one-touch-any-target", "lock-blocks-files", "lock-answer-overrides",
     "owner-any-device", "asker-answers", "ask-keeps-clock", "withdraw-ignored", "answer-replay",
     "decline-stays-open", "answer-superseded", "card-widen", "sign-wants-not-pick",
     "grant-ignores-end", "answer-after-expiry", "temp-after-end", "temp-outlives",
-    "accept-beats-withdraw", "accept-beats-decline",
+    "accept-beats-withdraw", "accept-beats-decline", "router-key-grants", "exit-rank1-grants",
 })
 REQ_MUTANTS = [
     ("lock-routes-card", "REQ-LOCK", "lockdown routes a forbidden request to a card"),
@@ -5385,6 +5543,9 @@ REQ_MUTANTS = [
     ("temp-outlives", "REQ-TEMP", "a temporary guest's grant outlives its access"),
     ("accept-beats-withdraw", "REQ-PRECEDENCE", "a withdraw leaves the grant an accept made"),
     ("accept-beats-decline", "REQ-PRECEDENCE", "a decline after an accept leaves its grant"),
+    ("router-key-grants", "REQ-ROUTER", "the router's own device key approves the use of its network"),
+    ("exit-rank1-grants", "REQ-EXIT", "the rank-1 owner key approves an exit ask"),
+    ("exit-one-touch-primary", "REQ-EXIT", "the rank-1 primary key is an exit ask's one touch"),
 ]
 FILTER_MUTANTS = [
     ("filter-icmp-any", "any ICMP error passes, not only those embedding our flows"),
@@ -5795,15 +5956,26 @@ def fixture_rows():
 
 
 def fixture_prefix_rows():
-    """Hand-made route-prefix cases: containment, not overlap, decides."""
+    """Hand-made route-prefix cases: containment, not overlap, decides; the
+    router's own signature proves nothing to the receiver; a grant ended with
+    its introduction or the mesh is neither installed nor served."""
     objs, local = genesis()
     for d in local:
         local[d]["last_heard"] = 5
-    o = objs + [("grant", ("dev", "dvps"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, "pop")]
-    e = Engine(o, local, 5)
-    return [{"fixture": "route-prefix", "now": 5, "objects": enc(o), "local": enc_local(local),
-             "via": "pop", "subject": "dvps", "prefix": p, "allowed": e.route_prefix_allowed("pop", "dvps", p)}
-            for p in ("192.168.1.0/24", "192.168.1.128/25", "192.168.0.0/16", "0.0.0.0/0")]
+    rows = []
+    for sg in ("pk1", "pop"):
+        o = objs + [("grant", ("dev", "dvps"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, sg)]
+        e = Engine(o, local, 5)
+        rows += [{"fixture": "route-prefix", "now": 5, "objects": enc(o), "local": enc_local(local),
+                  "via": "pop", "subject": "dvps", "prefix": p, "rank": e.route_prefix_rank("pop", "dvps", p),
+                  "served": e.route_prefixes_on("pop")}
+                 for p in ("192.168.1.0/24", "192.168.1.128/25", "192.168.0.0/16", "0.0.0.0/0")]
+    for (o, loc, why), (s, p) in zip(serve_end_cases(), (("ana", "192.168.1.0/24"), ("dvps", "10.9.0.0/16"))):
+        e = Engine(o, loc, 5)
+        rows.append({"fixture": "route-serve " + why, "now": 5, "objects": enc(o), "local": enc_local(loc),
+                     "via": "pop", "subject": s, "prefix": p, "rank": e.route_prefix_rank("pop", s, p),
+                     "served": e.route_prefixes_on("pop")})
+    return rows
 
 
 def filter_vectors_text():
@@ -5870,8 +6042,10 @@ def replay_rows():
             return f"VECTOR differs: selector {r['selector']} selects {sorted(e.members(_tup(r['selector'])))}"
     for r in data["route_prefix"]:
         e = Engine([_tup(o) for o in r["objects"]], loc_of(r), r["now"])
-        if e.route_prefix_allowed(r["via"], r["subject"], r["prefix"]) != r["allowed"]:
+        if e.route_prefix_rank(r["via"], r["subject"], r["prefix"]) != r["rank"]:
             return f"VECTOR differs: route prefix {r['prefix']} via {r['via']} for {r['subject']}"
+        if e.route_prefixes_on(r["via"]) != r["served"]:
+            return f"VECTOR differs: {r['via']} serves {e.route_prefixes_on(r['via'])}, the file says {r['served']}"
     return None
 
 

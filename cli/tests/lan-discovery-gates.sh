@@ -68,11 +68,12 @@ WORK="$(mktemp -d "${LAN_GATE_TMP:-${TMPDIR:-/tmp}}/wt-lan.XXXXXX")"
 DA="$WORK/A"; DB="$WORK/B"
 U="$(id -un)"
 SCENARIOS=("$@"); [ ${#SCENARIOS[@]} -gt 0 ] || SCENARIOS=(lan wg routed nat natrtc)
-# The ICE servers the local server hands out: the natrtc STUN server, which
-# runs only in that scenario (elsewhere nothing answers there, as with the
-# default public STUN from inside a namespace).
+# The STUN server both devices list (their `stun` setting, the only STUN a
+# client asks; a server's advertised STUN is ignored): the natrtc STUN
+# server, which runs only in that scenario (elsewhere nothing answers there,
+# as with the default public STUN from inside a namespace).
 STUN_PORT=3478
-export FIL_ICE_SERVERS="[{\"urls\": \"stun:10.88.2.254:$STUN_PORT\"}]"
+GATE_STUN="stun:10.88.2.254:$STUN_PORT"
 
 source "$HERE/lib/fixture.sh"
 
@@ -407,6 +408,10 @@ run_scenario() {
   # The pair made once in the host namespace (identities, the pairing, and
   # boxb's access store with boxa's files grant), fresh per scenario.
   cp -a "$WORK/tplA/." "$DA/"; cp -a "$WORK/tplB/." "$DB/"
+  for d in "$DA" "$DB"; do
+    TUNLION_CONFIG_DIR="$d" "$BIN" set stun "$GATE_STUN" >/dev/null 2>&1 \
+      || fixture_die "setup: could not set the gate's STUN list in $d"
+  done
   # The code pairing's secrets and every pair secret either device stores
   # now (stranger-blind checks no beacon carries any of them).
   SECRETS="$PAIR_SECRETS $(store_secrets "$DA"; store_secrets "$DB")"

@@ -19,7 +19,7 @@ use filament_overlay::Announce;
 use filament_transport::net::Transport;
 
 pub mod route;
-pub use route::{RouteAcceptance, RoutePolicy, accept_advertised};
+pub use route::{RouteAcceptance, RouteFacts, RouteNews, RouteRefusal, accept_advertised, decide_route, route_news};
 
 /// The TUN interface name the daemon creates for the overlay.
 pub const IFNAME: &str = "tunlion0";
@@ -119,6 +119,27 @@ pub fn overlay_mode(platform: OverlayPlatform, rights: KernelRights, preference:
     }
 }
 
+/// What gives this platform the kernel overlay and system-wide device names
+/// (both need the same privilege): the one hint every message prints. On
+/// Windows the per-user daemon is not elevated; the overlay service
+/// (`l3::tun::overlay_svc`), installed once with an administrator's
+/// approval, gives it both. Pure.
+pub const fn kernel_overlay_how(platform: OverlayPlatform) -> &'static str {
+    match platform {
+        OverlayPlatform::Linux => "the installed service (`tunlion up --install`, asks for sudo once)",
+        OverlayPlatform::Macos => "the network helper (`tunlion up --install`)",
+        // Never an elevated per-user install: a tunlion.exe in a folder the
+        // user can change, run as Administrator, lets any program the user
+        // runs act as Administrator (`l3::tun::user_writable_refusal`). The
+        // service runs its own copy from Program Files.
+        OverlayPlatform::Windows => {
+            "the overlay service (`tunlion up --install`, one administrator approval; the desktop installer offers it too)"
+        }
+        OverlayPlatform::Android => "the tunlion app's VPN, on in the app",
+        OverlayPlatform::Other => "nothing on this system yet",
+    }
+}
+
 /// The mode for this host with the rights it has now. A build without the
 /// l3 data plane has no kernel TUN backend to unlock.
 pub fn host_overlay_mode(preference: OverlayPreference) -> L3Mode {
@@ -133,11 +154,6 @@ fn host_kernel_rights() -> KernelRights {
 #[cfg(not(feature = "l3"))]
 fn host_kernel_rights() -> KernelRights {
     KernelRights::Unavailable
-}
-
-/// The host's platform for callers that make the same decision with injected rights.
-pub const fn host_platform() -> OverlayPlatform {
-    OverlayPlatform::host()
 }
 
 /// Machine-readable health of this node's L3 packet endpoint.
@@ -213,20 +229,6 @@ pub fn l3_mode_word(userspace: bool) -> &'static str {
     }
 }
 
-/// The prefixes this machine offers to carry, parsed from the setting.
-///
-/// One parser for every announce path, so a route cannot be forwarded by the
-/// kernel but omitted from the wire (or the reverse) because two call sites
-/// parsed the same setting differently.
-pub fn advertised_prefixes(setting: Option<&str>) -> Vec<String> {
-    setting
-        .unwrap_or_default()
-        .split(',')
-        .map(|c| c.trim().to_string())
-        .filter(|c| !c.is_empty())
-        .collect()
-}
-
 /// The device name for a peer's overlay entry: the name its link
 /// PROVED (a pair proof or a certificate), else the first 20 hex characters
 /// (80 bits, as strong as the overlay address) of its verified overlay key. A name a peer chose for itself in its signaling
@@ -283,43 +285,6 @@ pub fn sanitize_host(name: &str) -> String {
         })
         .collect();
     s.trim_matches('-').to_string()
-}
-
-/// Which advertised prefixes may actually be installed from one peer.
-///
-/// TWO GATES, both required, and they answer different questions:
-///
-/// - `accept_routes` is the RECEIVER's decision: "do I take routes from this
-///   device at all". Off by default, per peer.
-/// - `authorized` is the OWNER's decision, carried by a signed CAP_ROUTE grant
-///   naming that exact prefix as its resource.
-///
-/// Requiring both is not belt-and-braces. The grant says the owner designated
-/// this device to carry this prefix; accept-routes says this machine wants to
-/// route through it. A device can be legitimately granted a prefix that a given
-/// peer still has no business sending its traffic through, and a peer can want
-/// routes from a device the owner never authorized. Neither implies the other.
-///
-/// A verified signature on the advertisement is a THIRD, prior condition handled
-/// by the caller (`Announce::verify_routes`): it establishes who said it, which
-/// is what makes asking these two questions meaningful at all.
-pub fn installable_routes<F>(
-    advertised: &[String],
-    accept_routes: bool,
-    authorized: F,
-) -> Vec<String>
-where
-    F: Fn(&str) -> bool,
-{
-    if !accept_routes {
-        // Cheap and total: no grant can override the receiver declining.
-        return Vec::new();
-    }
-    advertised
-        .iter()
-        .filter(|c| authorized(c))
-        .cloned()
-        .collect()
 }
 
 /// One accepted overlay connection, however the host provides it: a kernel
@@ -385,6 +350,17 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn refresh_names(&self);
     /// Sign this node's address bound to `cb`; `None` without an identity.
     fn make_announce(&self, cb: &[u8]) -> Option<Announce>;
+    /// What this node serves and says about itself in its next announces
+    /// (`mesh::route::served_prefixes`). True when it changed.
+    fn set_served(&self, _served: route::Served) -> bool {
+        false
+    }
+    /// The `exit-node` setting, applied to the installed routes now.
+    async fn set_exit_pref(&self, _pref: route::ExitPref) {}
+    /// The routers whose exit route is installed here, and the one in use.
+    fn exits(&self) -> route::Exits {
+        route::Exits::default()
+    }
     /// Correct a peer's recorded name after its certificate names it.
     async fn rename_peer(&self, pid: &str, name: &str) -> bool;
     /// Every peer on the overlay with the transport its packets ride.
@@ -414,9 +390,10 @@ pub trait MeshTunnel: Send + Sync + 'static {
         device_key: Option<[u8; 32]>,
         t: Arc<dyn Transport>,
     );
-    /// Point the peer's host routes at link `pid`: called only with
-    /// `link_manager::route_link`'s answer (`recv::l3_route`).
-    async fn route_host(&self, pid: &str, v6: IpAddr, v4: Option<Ipv4Addr>, t: Arc<dyn Transport>);
+    /// Point the peer's host route at link `pid`: called only with
+    /// `link_manager::route_link`'s answer (`recv::l3_route`). Its v4 address
+    /// follows while its key holds it (`l3::v4_owner`).
+    async fn route_host(&self, pid: &str, v6: IpAddr, t: Arc<dyn Transport>);
     /// The inbound gate's drop counters and tracked flows (`status --json`).
     fn access_report(&self) -> serde_json::Value {
         serde_json::Value::Null

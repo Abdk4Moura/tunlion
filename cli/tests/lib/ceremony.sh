@@ -9,15 +9,17 @@
 #   own_device_by_code OWNER_CONFIG_DIR JOINER_CONFIG_DIR TAG
 # Logs are $WORK/TAG.owner.log and $WORK/TAG.join.log; returns 0 when the owner
 # said the device is one of its own. Needs $BIN, $SERVER and $WORK.
-_ceremony_wait() {  # $1 file, $2 regex, $3 seconds
+_ceremony_wait() {  # $1 file, $2 regex, $3 seconds, [$4 pid: give up when it exits]
   # Returns when the text is in the file, a prompt's last line included. The
   # bytes are read one at a time as `tail` hands them over, so a prompt that
   # ends without a newline matches the moment it is printed. (A line reader
   # matched it only when the timeout closed the pipe: every gate answered
   # "Add it?" at the full 60 s, exactly the pairing budget.) The read blocks
-  # until a byte or the deadline; nothing polls.
+  # until a byte or the deadline; nothing polls. With a pid, the read also
+  # ends when that process exits (tail --pid): text it never printed will not
+  # come, so the wait does not run to its deadline.
   local end=$((SECONDS + $3)) text="" c left rc=1 tfd tpid
-  exec {tfd}< <(exec tail -c +1 -F "$1" 2>/dev/null)
+  exec {tfd}< <(exec tail -c +1 -F ${4:+--pid="$4"} "$1" 2>/dev/null)
   tpid=$!
   while left=$((end - SECONDS)); [ "$left" -gt 0 ]; do
     IFS= read -r -N1 -t "$left" -u "$tfd" c || break
@@ -47,14 +49,18 @@ own_device_by_code() {
   local rc=1
   if [ -n "$code" ]; then
     OWN_CODE=$code
-    # CEREMONY_JOIN_BIN: the joining device's own binary, when a gate runs it
-    # on another release (fleet-automesh mixed mode).
-    jcmd=$(printf '%q ' env -u TUNLION_NONINTERACTIVE TUNLION_CONFIG_DIR="$jd" NO_COLOR=1 "${CEREMONY_JOIN_BIN:-$BIN}" --server "$SERVER" join "$code")
+    jcmd=$(printf '%q ' env -u TUNLION_NONINTERACTIVE TUNLION_CONFIG_DIR="$jd" NO_COLOR=1 "$BIN" --server "$SERVER" join "$code")
     script -qec "$jcmd" /dev/null <&"$jfd" >"$WORK/$tag.join.log" 2>&1 &
     cpids+=($!)
     _ceremony_wait "$WORK/$tag.owner.log" "Add it\\? \\[y/N\\]" 60 && printf 'y\r' >&"$ofd"
     _ceremony_wait "$WORK/$tag.join.log" "reachable when this window is closed" 60 && printf 'n' >&"$jfd"
     _ceremony_wait "$WORK/$tag.owner.log" "is one of your devices" 60 && rc=0
+    # The owner is asked the same question when no daemon serves its config
+    # dir, and is answered the same way. With a daemon it is not asked and
+    # exits, which ends the wait. Unanswered, the owner sat at the question
+    # until the reaping below killed it, 10 s of every ceremony.
+    [ "$rc" = 0 ] && _ceremony_wait "$WORK/$tag.owner.log" "reachable when this window is closed" 10 "${cpids[0]}" \
+      && printf 'n' >&"$ofd"
   fi
   # A gate never installs a background service (a CI runner, or a shared build
   # host, must not get one): the device answered "n", Not now.

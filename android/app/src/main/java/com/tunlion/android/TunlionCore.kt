@@ -10,7 +10,7 @@ interface TunlionCore {
     /** The core's VPN interface plan; null until the core has this phone's identity. */
     suspend fun vpnPlan(): CoreVpnPlan? = null
     /** Choose an exit node by device name, or clear it with null. Core decides the routes. */
-    suspend fun setExitNode(name: String?): CoreResult =
+    suspend fun setExitNode(choice: String): CoreResult =
         CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "this build has no VPN")
     suspend fun prepareIdentity(): String
     /** A servable name for this phone to start from, from the core. The person may edit it. */
@@ -123,11 +123,18 @@ interface TunlionCore {
     /** The one answer: consent and the kept items. The chip key signs once. Returns the core's result lines. */
     suspend fun ownerActionAnswer(request: CoreOwnerActionRequest, keep: List<String>, consent: Boolean): CoreOwnerActionResult<List<String>> =
         CoreOwnerActionResult.Failed("this build can't do owner actions")
-    /** Requests waiting on this phone's owner key (spec 5.1). Empty until the requests engine is linked. */
-    suspend fun ownerRequests(): List<CoreRequestCard> = emptyList()
-    /** Answer one request card; the core signs with the chip key and shows [CoreRequestCard.sentence]. */
-    suspend fun answerRequest(id: String, accept: Boolean): CoreResult =
-        CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "requests are not linked in this build")
+    /** Signed requests waiting for the owner (`tunlion requests`), as the core words them. */
+    suspend fun phoneRequests(): List<CorePhoneRequest> = emptyList()
+    /** Approve or decline one; an approval signs [length] with the chip key. Returns the core's line. */
+    suspend fun answerPhoneRequest(id: String, approve: Boolean, length: String?): CoreOwnerActionResult<String> =
+        CoreOwnerActionResult.Failed("this build can't answer requests")
+    /** File this phone's own ask for a router's network. Returns the core's line. */
+    suspend fun askNetwork(routerKey: String, cidr: String): CoreOwnerActionResult<String> =
+        CoreOwnerActionResult.Failed("this build can't ask")
+    /** The networks other devices share, and where this phone stands with each. */
+    suspend fun phoneNetworks(): List<CorePhoneNetwork> = emptyList()
+    /** A router's networks, who may use each, and what a grant may give; null when unknown. */
+    suspend fun routerPage(routerKey: String): CoreRouterPage? = null
 
     // Groups and rules (access brief, section 6): the same JSON the CLI's `--json` prints, read by
     // AccessJson. The native core answers them over FFI (AccessCore); a core without them answers the
@@ -144,7 +151,7 @@ interface TunlionCore {
     suspend fun accessLastRefusal(): String? = null
 }
 
-enum class CoreInviteKind { OWN_DEVICE, PERSON, JOIN_KEY }
+enum class CoreInviteKind { OWN_DEVICE, PERSON }
 /** A code to show: the code, the QR payload (exactly what the code carries), and its end in Unix seconds. */
 data class CoreInvite(val code: String, val qr: String, val expiresAt: Long)
 sealed interface CoreInviteResult {
@@ -214,18 +221,6 @@ data class CoreOwnerAskHistoryRow(val title: String, val outcome: String, val at
 /** Mirror of the core's `OwnerKeyState`, plus UNAVAILABLE for a build without the chip key. */
 enum class CoreOwnerKeyState { UNAVAILABLE, NO_MESH, NOT_SET_UP, READY, OTHER_KEY_HERE, NOT_COUNTING }
 
-/**
- * Approving other devices' requests from this phone (spec 5.1, 21.5). Off until the
- * requests engine (M2) gives the core a request list and an answer; the card data
- * and the switch exist so the Home section is one flag away.
- */
-object OwnerRequests {
-    const val ENABLED = false
-}
-
-/** One request card, as the core will word it. */
-data class CoreRequestCard(val id: String, val title: String, val sentence: String, val until: String?)
-
 /** One probe of a held link, as `tunlion reach` reads it. */
 sealed interface CoreProbe {
     data class Link(val relayed: Boolean, val route: String, val rttMs: Long?) : CoreProbe
@@ -251,8 +246,19 @@ data class CoreVpnPlan(
     val dnsServer: String,
     val searchDomains: List<String>,
     val exitNode: String?,
+    /** Why the chosen exit node carries nothing now; null while it does. */
+    val exitNodeRefusal: String?,
     val exitNodes: List<String>,
+    val exitRows: List<CoreExitRow>,
+    val exitPicked: String,
+    val exitRefused: List<CoreExitRefusal>,
 )
+
+/** One row of the exit node picker, as the core words and orders it. */
+data class CoreExitRow(val value: String, val label: String)
+
+/** A known device the core will not use as the exit node, and the core's words for why. */
+data class CoreExitRefusal(val name: String, val reason: String)
 
 data class CoreStatus(
     val statusLoaded: Boolean = false,
@@ -283,6 +289,11 @@ data class CoreStatus(
     /** The core's chosen exit node and the devices it offers as choices. */
     val vpnExitNode: String? = null,
     val vpnExitNodes: List<String> = emptyList(),
+    val vpnExitRows: List<CoreExitRow> = emptyList(),
+    val vpnExitPicked: String = "",
+    /** Why the chosen exit node carries nothing now (the core's words), and the devices it refuses. */
+    val vpnExitNodeRefusal: String? = null,
+    val vpnExitRefused: List<CoreExitRefusal> = emptyList(),
 ) {
     val identityState: CoreIdentityState get() = when {
         !statusLoaded -> CoreIdentityState.LOADING
@@ -363,17 +374,21 @@ data class CoreDevice(
     val plainLine: String,
     val canSendFiles: Boolean,
     val canOpenShell: Boolean,
-    val relationship: CoreRelationship = CoreRelationship.UNKNOWN,
+    val relationship: CoreRelationship = CoreRelationship.PAIRED,
     val expiry: String? = null,
     val revoked: Boolean = false,
     val actions: List<CoreAction> = emptyList(),
     val link: LinkState = linkFromPresence(online, route, null),
     /** The core's 64-hex device key; null when the core holds none. */
     val deviceKey: String? = null,
+    /** The heading of the section the core lists it under. */
+    val sectionHeading: String = "",
+    /** The core offers Forget for it (a person's or a paired device). */
+    val canForget: Boolean = false,
 ) : java.io.Serializable {
 }
 
-enum class CoreRelationship { PAIRED, FLEET, TEMPORARY, UNKNOWN }
+enum class CoreRelationship { PAIRED, FLEET, TEMPORARY }
 enum class CoreAccessState { AVAILABLE, PENDING, BLOCKED, UNSUPPORTED, UNKNOWN }
 enum class CoreActionKind { SEND, RECEIVE_INBOX, TERMINAL, FOLDER }
 /** One direction-named core action fact, preserved for rendering. */
@@ -394,6 +409,8 @@ data class CoreDevicePolicy(
     val enrollment: CoreEnrollment,
     val delivery: CoreDelivery,
     val actions: List<CoreActionPolicy>,
+    /** The Details rows (label, value) as the core says them; rendered, never made here. */
+    val details: List<Pair<String, String>> = emptyList(),
 ) : java.io.Serializable
 
 /** Which stored fact says how this device was admitted. */

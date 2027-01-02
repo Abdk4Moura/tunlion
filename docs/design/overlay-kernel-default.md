@@ -59,7 +59,11 @@ and `doctor` all call this same function.
 - Only an interactive consent step is attempted. Declined or no terminal
   leaves the right missing, so `overlay_mode` returns Userspace.
 - Doctor's overlay row calls the same decision and prints KERNEL or USERSPACE
-  from it. Userspace notes and name hints point at `tunlion up --install`.
+  from it. Userspace notes, name hints, the Wintun banner and the NRPT error
+  all print `mesh::kernel_overlay_how(platform)`, the one per-platform hint:
+  `tunlion up --install` on Linux and macOS; on Windows, which has no service
+  (#177), a daemon started as Administrator. See
+  [windows-overlay-service.md](windows-overlay-service.md).
 
 No new privileged mechanism is added: only the existing setcap command,
 polkit rule write, and macOS helper installer are reused.

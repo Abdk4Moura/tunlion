@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Access fixture for gates: what a device may do on another is the access
-# engine's decision over signed objects (docs/design-access.md). A gate that
+# engine's decision over signed objects (docs/design/access.md). A gate that
 # opens shells, exec, mounts, syncs or sends to a daemon sets that up here:
 #
 #   access_pair  A_DIR A_NAME B_DIR B_NAME   two identities paired with a code

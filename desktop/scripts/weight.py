@@ -296,9 +296,10 @@ def main():
     if SYS == "darwin" and os.path.isfile(helper):
         bins["tunlion-tray"] = os.path.normpath(helper)
     res["binaries_mb"] = {n: round(os.path.getsize(p) / MB, 2) for n, p in bins.items()}
-    # The Slint popover, beside the tray (in the helper app on macOS). Its
-    # memory is weighed by popover_bench.py (open_popover).
-    pop = os.path.join(os.path.dirname(bins["tunlion-tray"]), "tunlion-popover" + EXE)
+    # The Slint popover, beside the app's main binary (the main bundle's
+    # Contents/MacOS on macOS). Its memory is weighed by popover_bench.py
+    # (open_popover).
+    pop = os.path.join(a.bin_dir, "tunlion-popover" + EXE)
     if os.path.isfile(pop):
         res["binaries_mb"]["tunlion-popover"] = round(os.path.getsize(pop) / MB, 2)
     if a.installed_dir:

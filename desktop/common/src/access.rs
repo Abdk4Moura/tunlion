@@ -106,6 +106,9 @@ pub struct Rule {
     pub signed_by: String,
     /// counts, queued, ended, revoked.
     pub state: String,
+    /// Its verb routes an exit prefix: the CLI's `exit` (the core's rule),
+    /// never read here from the verb's text.
+    pub exit: bool,
 }
 
 fn names(v: &Value) -> Vec<String> {
@@ -135,10 +138,62 @@ pub fn rules(v: &Value) -> Option<Vec<Rule>> {
                     sentence: crate::clean_line(row["sentence"].as_str().unwrap_or_default()),
                     signed_by: row["signed_by"].as_str().unwrap_or_default().to_string(),
                     state: row["state"].as_str().unwrap_or("counts").to_string(),
+                    exit: row["exit"].as_bool() == Some(true),
                 })
             })
             .collect(),
     )
+}
+
+/// What the rule form may offer, as the CLI says it (`rules --json`
+/// `forms`, from the checks `grant` and `never` run): for a grant, each
+/// verb (`route` for any `route:CIDR`) with the kinds of `on` it takes; for
+/// a never, its verbs and the kinds of `on`. Nothing is decided here.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Forms {
+    pub grant: Vec<(String, Vec<String>)>,
+    pub never_verbs: Vec<String>,
+    pub never_on: Vec<String>,
+}
+
+impl Forms {
+    /// May the form offer `verb` (`never`: in a never)?
+    pub fn verb_ok(&self, never: bool, verb: &str) -> bool {
+        if never { self.never_verbs.iter().any(|v| v == verb) } else { self.grant.iter().any(|(v, _)| v == Self::key(verb)) }
+    }
+
+    /// May it offer `on` (a side of `kind`, in the words of a rule side's
+    /// `type`) with `verb`?
+    pub fn on_ok(&self, never: bool, verb: &str, kind: &str) -> bool {
+        if never {
+            return self.never_on.iter().any(|k| k == kind);
+        }
+        self.grant.iter().find(|(v, _)| v == Self::key(verb)).is_some_and(|(_, on)| on.iter().any(|k| k == kind))
+    }
+
+    fn key(verb: &str) -> &str {
+        if verb.starts_with("route:") { "route" } else { verb }
+    }
+}
+
+/// `rules --json` `forms`. None: the CLI gave none.
+pub fn forms(v: &Value) -> Option<Forms> {
+    let f = v.get("forms")?;
+    let list = |x: &Value| x.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+    Some(Forms {
+        grant: f["grant"].as_object()?.iter().map(|(k, on)| (k.clone(), list(on))).collect(),
+        never_verbs: list(&f["never"]["verbs"]),
+        never_on: list(&f["never"]["on"]),
+    })
+}
+
+/// The kind of `on` a picked side is, in the words of a rule side's
+/// `type`: a group of services is `service_group`.
+pub fn on_kind(sel: &Sel, groups: &[Group]) -> String {
+    if sel.kind == "group" && groups.iter().any(|g| g.name == sel.name && g.kind == "services") {
+        return "service_group".into();
+    }
+    sel.kind.clone()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,7 +258,7 @@ pub struct Preview {
 
 /// The CLI's own sentence for a refusal, or a plain one.
 pub fn refusal(v: &Value) -> String {
-    v.pointer("/error/message").and_then(Value::as_str).map(crate::clean_line).unwrap_or_else(|| "tunlion could not work out the effect.".into())
+    crate::cli_error(v).unwrap_or_else(|| "tunlion could not work out the effect.".into())
 }
 
 /// `... --preview --json`: the effect, or why there is none.
@@ -259,6 +314,23 @@ pub fn prep(verb: &str) -> &'static str {
 
 /// The verbs the composer offers, in its order.
 pub const VERBS: [&str; 4] = ["shell", "files", "folders", "connect"];
+
+/// The grant verb that lets a device use a prefix: `route:192.168.1.0/24`.
+pub fn route_verb(cidr: &str) -> String {
+    format!("route:{}", cidr.trim())
+}
+
+/// The composer's confirmation for a sentence whose verb is an exit route
+/// (`exit`: the CLI's word on the prefix), naming what it gives; None for any
+/// other verb.
+pub fn exit_line(exit: bool, who: Option<&Sel>, on: Option<&Sel>) -> Option<String> {
+    if !exit {
+        return None;
+    }
+    let who = who.filter(|w| !w.name.is_empty() || w.kind != "pattern").map_or_else(|| "who you pick".to_string(), Sel::word);
+    let on = on.map_or_else(|| "this device".to_string(), Sel::word);
+    Some(format!("This makes {on} an exit node: all internet traffic from {who} goes out through it, not just one network."))
+}
 
 /// The words between the two sides: "may open a shell on"; a never rule's
 /// "never" is its own tag, so here only "open a shell on".
@@ -446,20 +518,224 @@ pub fn draft_args(d: &Draft, preview: bool) -> Vec<String> {
     a
 }
 
-/// The same grant, ending an hour after its end (or now), for Extend; the
-/// old one is revoked after it.
-pub fn extend_args(r: &Rule, now: u64) -> Vec<Vec<String>> {
-    let d = Draft { never: false, who: r.who.clone(), verb: r.verb.clone(), on: r.on.clone(), until: Some(r.until.unwrap_or(now).max(now) + 3600) };
-    vec![draft_args(&d, false), revoke_args(&r.name)]
+/// `grants end-rule RULE --json`: End now and Revoke. The CLI ends the rule
+/// as it lists it at that moment (the one that replaced it, when Extend
+/// replaced it), as one change.
+pub fn end_rule_args(name: &str) -> Vec<String> {
+    vec!["grants".into(), "end-rule".into(), name.into(), "--json".into()]
 }
 
-pub fn revoke_args(name: &str) -> Vec<String> {
-    vec!["revoke".into(), name.into(), "--json".into()]
+/// `grants extend-rule RULE --json`: Extend 1 hour. The CLI signs the later
+/// rule and revokes the old one as one change, and says the end it gave.
+pub fn extend_rule_args(name: &str) -> Vec<String> {
+    vec!["grants".into(), "extend-rule".into(), name.into(), "--json".into()]
 }
 
 /// A queued rule, confirmed with owner proof or discarded: that one item.
 pub fn pending_args(confirm: bool, name: &str) -> Vec<String> {
     vec!["pending".into(), if confirm { "confirm" } else { "discard" }.into(), name.into(), "--json".into()]
+}
+
+/// A change that takes access away, asked about before it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Taking {
+    Revoke,
+    EndNow,
+}
+
+impl Taking {
+    /// The question, with the rule in words: "Revoke everyone may open a
+    /// shell on servers?", "End laptops may open folders on dovm now?".
+    pub fn question(self, r: &Rule) -> String {
+        match self {
+            Taking::Revoke => format!("Revoke {}?", sentence(r)),
+            Taking::EndNow => format!("End {} now?", sentence(r)),
+        }
+    }
+
+    /// The asked action's button.
+    pub fn action(self) -> &'static str {
+        match self {
+            Taking::Revoke => "Revoke",
+            Taking::EndNow => "End now",
+        }
+    }
+
+    /// What is said once it is done.
+    pub fn done(self, r: &Rule) -> String {
+        match self {
+            Taking::Revoke => format!("Revoked: {}.", sentence(r)),
+            Taking::EndNow => format!("Ended now: {}.", sentence(r)),
+        }
+    }
+}
+
+/// What a waiting group change does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitKind {
+    Create,
+    Add,
+    Remove,
+    Rename,
+}
+
+/// A group change queued for owner proof (`pending list --json`): on a device
+/// without primary-device proof, a create, add, remove or rename waits there
+/// until it is confirmed or discarded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waiting {
+    /// What `pending confirm` and `pending discard` take, in the order they
+    /// are confirmed: a create's group first, then its first device.
+    pub names: Vec<String>,
+    pub kind: WaitKind,
+    /// The group's id (32 hex), as the queued item names it.
+    pub group_id: String,
+    /// The group as shown: a create's own name, else its name here, else
+    /// its short id.
+    pub group: String,
+    /// The device moved (a create's first device); "" for a rename.
+    pub device: String,
+    /// A rename's new name.
+    pub to: String,
+}
+
+impl Waiting {
+    /// The row's key: its first item's name.
+    pub fn key(&self) -> &str {
+        self.names.first().map_or("", String::as_str)
+    }
+
+    /// The change in words: "Create lab with build-1", "pixel joins laptops",
+    /// "build-1 leaves servers", "servers becomes hosts".
+    pub fn words(&self) -> String {
+        match self.kind {
+            WaitKind::Create if self.device.is_empty() => format!("Create {}", self.group),
+            WaitKind::Create => format!("Create {} with {}", self.group, self.device),
+            WaitKind::Add => format!("{} joins {}", self.device, self.group),
+            WaitKind::Remove => format!("{} leaves {}", self.device, self.group),
+            WaitKind::Rename => format!("{} becomes {}", self.group, self.to),
+        }
+    }
+}
+
+fn hex32(s: &str) -> bool {
+    s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// One queued item as a group change, from the CLI's exact form of it (the
+/// item's `summary`): its kind, the group's id, and the device's first key
+/// digits (tag, untag) or the name (make, rename). None for any other item.
+fn group_item(summary: &str) -> Option<(&'static str, String, String)> {
+    let w: Vec<&str> = summary.split(' ').collect();
+    let (kind, id, arg) = match w.as_slice() {
+        ["make", "group", id, "named", name] => ("make", id, name),
+        ["rename", "group", id, "to", name] => ("rename", id, name),
+        ["tag", dev, "in", "group", id] => ("tag", id, dev),
+        ["untag", dev, "from", "group", id] => ("untag", id, dev),
+        _ => return None,
+    };
+    hex32(id).then(|| (kind, id.to_ascii_lowercase(), crate::safe_text(arg)))
+}
+
+/// A device named in a queued item: its name in `groups --json`'s devices
+/// (by the key digits the item gives), else the name in the CLI's own
+/// sentence ("Put pixel in group ..."), else its key digits.
+fn device_named(digits: &str, sentence: &str, devices: &[(String, String)]) -> String {
+    let d = digits.to_ascii_lowercase();
+    if let Some((name, _)) = devices.iter().find(|(_, key)| d.len() >= 8 && key.to_ascii_lowercase().starts_with(&d)) {
+        return name.clone();
+    }
+    let said = ["Put ", "Take "].iter().find_map(|p| sentence.strip_prefix(p)).and_then(|s| [" in group ", " out of group "].iter().find_map(|m| s.find(m).map(|i| s[..i].to_string())));
+    said.map(|s| crate::safe_text(&s)).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("a device (key {d})"))
+}
+
+/// `groups --json`'s devices: (name, key).
+pub fn devices(v: &Value) -> Vec<(String, String)> {
+    v["devices"].as_array().into_iter().flatten().filter_map(|row| Some((crate::safe_text(row["name"].as_str()?), row["key"].as_str()?.to_string()))).collect()
+}
+
+/// The name `rules` and `groups --json` call the device with `key` by: the
+/// one place the two lists meet (`devices --json` addresses a device by its
+/// key name, these by its label). None for no key, or a device not listed.
+pub fn rules_name<'a>(devices: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    devices.iter().find(|(_, k)| same_key(k, key)).map(|(n, _)| n.as_str())
+}
+
+/// The inverse of [`rules_name`]: of `rows` (the window's device rows, each
+/// with its key, `key_of`), the one the rules call `name`. Met at the key
+/// only, never by comparing a row's key name with the rules' label (two
+/// different namings: 8b3d8ed). None when the rules name no such device.
+pub fn device_of_rules_name<'a, D>(rows: &'a [D], key_of: impl Fn(&D) -> &str, devices: &[(String, String)], name: &str) -> Option<&'a D> {
+    let (_, key) = devices.iter().find(|(n, k)| n == name && !k.is_empty())?;
+    rows.iter().find(|d| same_key(key_of(d), key))
+}
+
+/// Two device keys are the same key: hex, in either case.
+fn same_key(a: &str, b: &str) -> bool {
+    !a.is_empty() && a.eq_ignore_ascii_case(b)
+}
+
+/// The group changes waiting in `pending list --json`, each once: a create
+/// is its group with the first devices queued into it. Items that are not
+/// group changes are left out.
+pub fn waiting(pending: &Value, groups: &[Group], devices: &[(String, String)]) -> Vec<Waiting> {
+    if pending["ok"].as_bool() != Some(true) {
+        return vec![];
+    }
+    let items: Vec<(String, (&'static str, String, String), String)> = pending["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| {
+            let name = i["name"].as_str().filter(|n| n.len() >= 6 && n.chars().all(|c| c.is_ascii_hexdigit()))?;
+            Some((name.to_string(), group_item(i["summary"].as_str()?)?, i["sentence"].as_str().unwrap_or_default().to_string()))
+        })
+        .collect();
+    let shown_as = |id: &str| groups.iter().find(|g| g.id == id).map(|g| g.name.clone()).unwrap_or_else(|| id[..8].to_string());
+    let mut out: Vec<Waiting> = items
+        .iter()
+        .filter(|(_, (kind, ..), _)| *kind == "make")
+        .map(|(name, (_, id, group), _)| Waiting { names: vec![name.clone()], kind: WaitKind::Create, group_id: id.clone(), group: group.clone(), device: String::new(), to: String::new() })
+        .collect();
+    for (name, (kind, id, arg), said) in items.iter().filter(|(_, (kind, ..), _)| *kind != "make") {
+        let w = |kind, device: String, to: String| Waiting { names: vec![name.clone()], kind, group_id: id.clone(), group: shown_as(id), device, to };
+        match *kind {
+            "tag" => match out.iter_mut().find(|c| c.kind == WaitKind::Create && &c.group_id == id) {
+                Some(c) => {
+                    let d = device_named(arg, said, devices);
+                    c.device = if c.device.is_empty() { d } else { format!("{}, {d}", c.device) };
+                    c.names.push(name.clone());
+                }
+                None => out.push(w(WaitKind::Add, device_named(arg, said, devices), String::new())),
+            },
+            "untag" => out.push(w(WaitKind::Remove, device_named(arg, said, devices), String::new())),
+            _ => out.push(w(WaitKind::Rename, String::new(), arg.clone())),
+        }
+    }
+    out
+}
+
+/// The create waiting under `name`, if any: Create a group with that name
+/// shows it instead of queuing a second one.
+pub fn waiting_create<'a>(all: &'a [Waiting], name: &str) -> Option<&'a Waiting> {
+    let n = name.trim();
+    all.iter().find(|w| w.kind == WaitKind::Create && !n.is_empty() && w.group == n)
+}
+
+/// The changes waiting for the group with this id (its view shows them).
+pub fn waiting_for_group<'a>(all: &'a [Waiting], id: &str) -> Vec<&'a Waiting> {
+    all.iter().filter(|w| w.kind != WaitKind::Create && !id.is_empty() && w.group_id == id).collect()
+}
+
+/// The moves waiting for `device` (its page shows them).
+pub fn waiting_for_device<'a>(all: &'a [Waiting], device: &str) -> Vec<&'a Waiting> {
+    all.iter().filter(|w| matches!(w.kind, WaitKind::Add | WaitKind::Remove) && w.device == device).collect()
+}
+
+/// `pending confirm|discard NAME` for each of a waiting change's items, in
+/// its order.
+pub fn waiting_args(w: &Waiting, confirm: bool) -> Vec<Vec<String>> {
+    w.names.iter().map(|n| pending_args(confirm, n)).collect()
 }
 
 /// `group NAME add|remove DEVICE [--preview] --json`. Groups are made on
@@ -487,6 +763,23 @@ pub fn rename_args(group: &str, to: &str, preview: bool) -> Vec<String> {
     }
     a.push("--json".into());
     a
+}
+
+/// `group ID delete [--preview] --json`: every member out and every rule
+/// that names it revoked, in one owner-proof change (the CLI decides what).
+pub fn delete_args(group: &str, preview: bool) -> Vec<String> {
+    let mut a = vec!["group".into(), group.into(), "delete".into()];
+    if preview {
+        a.push("--preview".into());
+    }
+    a.push("--json".into());
+    a
+}
+
+/// A delete's confirmation: the CLI's sentence (the members that leave and
+/// each rule revoked), then who loses what.
+pub fn delete_effect(p: &Preview) -> String {
+    format!("{}. {}", p.sentence.trim_end_matches('.'), effect_words(p))
 }
 
 /// A rename's effect: who reaches what does not change, only the name.
@@ -655,7 +948,7 @@ pub struct RuleRow {
     /// A never's grants it cuts now, by key, and in words.
     pub cuts: Vec<String>,
     pub cuts_words: String,
-    /// The head of each side's list: "Who", "Pattern web-*", "@all", "@default"; "On" likewise.
+    /// The head of each side's list: "From", "From pattern web-*", "From @all"; "On", "On @default" likewise.
     pub who_head: String,
     pub on_head: String,
     pub signed_by: String,
@@ -663,12 +956,16 @@ pub struct RuleRow {
     pub left: String,
 }
 
-fn head(s: &Sel, plain: &str) -> String {
+/// A side's head, led by the side's word as the rule sentence has it
+/// ("From @all", "On @all"): the two sides of "everyone may open folders on
+/// every device" match the same devices, and unlabelled they read as one
+/// row twice.
+fn head(s: &Sel, side: &str) -> String {
     match s.kind.as_str() {
-        "pattern" => format!("Pattern {}", s.name),
-        "all" => "@all".into(),
-        "default" => "@default".into(),
-        _ => plain.into(),
+        "pattern" => format!("{side} pattern {}", s.name),
+        "all" => format!("{side} @all"),
+        "default" => format!("{side} @default"),
+        _ => side.into(),
     }
 }
 
@@ -755,7 +1052,7 @@ pub fn rule_row(r: &Rule, all: &[Rule], now: u64) -> RuleRow {
         cut_by: r.overridden_by.iter().find(|n| all.iter().any(|x| &x.name == *n)).cloned().unwrap_or_default(),
         cuts: cuts_of(r, all).0,
         cuts_words: cuts_of(r, all).1,
-        who_head: if r.never && r.who.kind == "all" { "@all, including paired people".into() } else { head(&r.who, "Who") },
+        who_head: if r.never && r.who.kind == "all" { "From @all, including paired people".into() } else { head(&r.who, "From") },
         on_head: head(&r.on, "On"),
         signed_by: r.signed_by.clone(),
         left: r.until.filter(|_| !r.never).map(|t| left_words(t, now)).unwrap_or_default(),
@@ -931,6 +1228,33 @@ pub fn effect_parts(p: &Preview) -> (String, String) {
 mod tests {
     use super::*;
 
+
+    /// The rules' name meets a device row at its key only (any case): a row
+    /// whose key name happens to equal the rules' label is another device.
+    #[test]
+    fn a_rules_name_is_the_device_with_its_key() {
+        let rules = vec![("studio".to_string(), "AB12".to_string()), ("laptop".to_string(), String::new())];
+        // (key name, key)
+        let rows = vec![("studio".to_string(), "ffff".to_string()), ("desk-ab12".to_string(), "ab12".to_string())];
+        fn key(d: &(String, String)) -> &str {
+            &d.1
+        }
+        assert_eq!(device_of_rules_name(&rows, key, &rules, "studio").map(|d| d.0.as_str()), Some("desk-ab12"));
+        assert_eq!(device_of_rules_name(&rows, key, &rules, "laptop"), None, "no key: no device");
+        assert_eq!(device_of_rules_name(&rows, key, &rules, "nobody"), None);
+        assert_eq!(rules_name(&rules, "ab12"), Some("studio"));
+    }
+
+    /// A preview's refusal is read from the CLI's real `--json` failure
+    /// envelope through `cli_error`, cleaned; with no message, the fallback.
+    #[test]
+    fn a_preview_refusal_reads_the_cli_failure_envelope() {
+        let env: Value = serde_json::from_str(r#"{"ok":false,"verb":"grant","error":{"code":"usage","exit":2,"message":"no device named \u202ephone"}}"#).unwrap();
+        assert_eq!(preview(&env), Err("no device named phone".into()));
+        let bare: Value = serde_json::from_str(r#"{"ok":false,"verb":"grant","error":{"code":"usage","exit":2}}"#).unwrap();
+        assert_eq!(refusal(&bare), "tunlion could not work out the effect.");
+    }
+
     const RULES: &str = include_str!("../access-contract/rules.json");
     const GROUPS: &str = include_str!("../access-contract/groups.json");
     const PREVIEW: &str = include_str!("../access-contract/preview-grant.json");
@@ -978,13 +1302,14 @@ mod tests {
         assert_eq!(group_args("laptops", true, "build-1", true), ["group", "laptops", "add", "build-1", "--preview", "--json"]);
     }
 
+    /// End now, Revoke and Extend on the Rules page are the CLI's actions by
+    /// the rule's name: the CLI picks the rule as it lists it then, and signs
+    /// the change.
     #[test]
-    fn extend_regrants_an_hour_past_the_end_then_revokes_the_old() {
+    fn rule_actions_are_the_clis_by_name() {
         let r = all();
-        let steps = extend_args(&r[3], 1796394900);
-        assert_eq!(steps[0], ["grant", &format!("group:{}", r[3].who.id), "folders", "--on", "dovm", "--until", &(1796407200u64 + 3600).to_string(), "--json"]);
-        assert_eq!(r[3].who.id.len(), 32, "the rule names its group by id");
-        assert_eq!(steps[1], ["revoke", &r[3].name, "--json"]);
+        assert_eq!(end_rule_args(&r[3].name), ["grants", "end-rule", &r[3].name, "--json"]);
+        assert_eq!(extend_rule_args(&r[3].name), ["grants", "extend-rule", &r[3].name, "--json"]);
     }
 
     #[test]
@@ -1037,7 +1362,7 @@ mod tests {
         let rows = rule_rows(&r, 1796394900);
         let never = rows.iter().find(|x| x.key == "n1").unwrap();
         assert_eq!((never.who.as_str(), never.middle.as_str(), never.on.as_str()), ("everyone, including paired people", "opens a shell on", "build-1"));
-        assert_eq!(never.who_head, "@all, including paired people");
+        assert_eq!(never.who_head, "From @all, including paired people");
         assert_eq!(sentence(&r[0]), "everyone, including paired people, never opens a shell on build-1");
         assert_eq!(rows.iter().find(|x| x.key == "g1").unwrap().except, "except @all (never)");
     }
@@ -1060,7 +1385,7 @@ mod tests {
         assert_eq!(rows[1].cuts_words, "Cuts: everyone may open a shell on servers, for guest-ipad");
         assert_eq!(rows[1].cuts, [r[0].name.clone()]);
         assert_eq!(rows[0].cut_by, r[1].name);
-        assert_eq!((rows[2].who_head.as_str(), rows[2].on_head.as_str()), ("Pattern web-*", "@default"));
+        assert_eq!((rows[2].who_head.as_str(), rows[2].on_head.as_str()), ("From pattern web-*", "On @default"));
         assert_eq!(rows[3].left, "3 h 25 min left");
         assert_eq!(left_words(1000 + 45 * 60, 1000), "45 min left");
         let j = serde_json::to_value(&rows[0]).unwrap();
@@ -1104,6 +1429,24 @@ mod tests {
     }
 
     #[test]
+    fn an_exit_prefix_is_named_as_an_exit_node_everywhere() {
+        let phone = Sel::named("device", "phone");
+        let studio = Sel::named("device", "studio");
+        for cidr in ["0.0.0.0/0", "::/0"] {
+            let v = route_verb(cidr);
+            assert_eq!((verb_phrase(&v), prep(&v)), ("send all internet traffic (exit node)".to_string(), "via"));
+            let d = Draft { never: false, who: phone.clone(), verb: v.clone(), on: studio.clone(), until: None };
+            assert_eq!(d.sentence(), "phone may send all internet traffic (exit node) via studio");
+            assert_eq!(exit_line(true, Some(&phone), Some(&studio)).as_deref(), Some("This makes studio an exit node: all internet traffic from phone goes out through it, not just one network."));
+            assert!(exit_line(true, None, Some(&studio)).unwrap().contains("from who you pick"));
+        }
+        assert_eq!(exit_line(false, Some(&phone), Some(&studio)), None);
+        let d = Draft { never: false, who: phone, verb: route_verb("192.168.1.0/24"), on: studio, until: None };
+        assert_eq!(draft_args(&d, true), ["grant", "phone", "route:192.168.1.0/24", "--on", "studio", "--preview", "--json"]);
+        assert_eq!(d.sentence(), "phone may route 192.168.1.0/24 via studio");
+    }
+
+    #[test]
     fn groups_are_named_by_id_and_a_disputed_name_shows_both() {
         let id = "0123456789abcdef0123456789abcdef";
         let g = groups(&serde_json::json!({"ok": true, "groups": [
@@ -1124,5 +1467,61 @@ mod tests {
         assert_eq!(rename_effect(&p, "servers", "hosts"), "servers becomes hosts. dovm loses open a shell on build-1.");
         assert_eq!(rename_effect(&Preview::default(), "servers", "hosts"), "servers becomes hosts. No device gains or loses access; rules that name it follow the new name.");
         assert_eq!(rename_args("0123", "hosts", true), ["group", "0123", "rename", "hosts", "--preview", "--json"]);
+    }
+
+    #[test]
+    fn a_delete_says_the_clis_sentence_then_who_loses_what() {
+        let p = preview(&serde_json::from_str(include_str!("../access-contract/preview-group-delete.json")).unwrap()).unwrap();
+        assert_eq!(
+            delete_effect(&p),
+            "Delete servers: build-1, dovm leave it; the 2 rules that name it are revoked: \"everyone may open a shell on servers\", \"guests never open a shell on servers\". mac loses open a shell on build-1, dovm."
+        );
+        assert_eq!(delete_args("0123", true), ["group", "0123", "delete", "--preview", "--json"]);
+        assert_eq!(delete_args("0123", false), ["group", "0123", "delete", "--json"]);
+    }
+
+    #[test]
+    fn waiting_group_changes_are_read_from_pending_once_each() {
+        let g = groups(&serde_json::from_str(GROUPS).unwrap()).unwrap();
+        let devs = devices(&serde_json::from_str(GROUPS).unwrap());
+        let p: Value = serde_json::from_str(include_str!("../access-contract/pending-groups.json")).unwrap();
+        let w = waiting(&p, &g, &devs);
+        let words: Vec<String> = w.iter().map(Waiting::words).collect();
+        assert_eq!(words, ["Create media with pixel", "pixel joins laptops", "build-1 leaves servers", "servers becomes hosts"], "the grant is not a group change");
+        assert_eq!(w[0].names, ["1a".repeat(32), "2b".repeat(32)], "a create confirms its group, then its first device");
+        assert_eq!(waiting_args(&w[0], true), [pending_args(true, &"1a".repeat(32)), pending_args(true, &"2b".repeat(32))]);
+        assert_eq!(waiting_args(&w[1], false), [pending_args(false, &"3c".repeat(32))]);
+        assert_eq!(waiting_create(&w, "media").map(Waiting::key), Some("1a".repeat(32).as_str()));
+        assert!(waiting_create(&w, "laptops").is_none() && waiting_create(&w, "").is_none());
+        let servers = g.iter().find(|x| x.name == "servers").unwrap();
+        assert_eq!(waiting_for_group(&w, &servers.id).iter().map(|x| x.words()).collect::<Vec<_>>(), ["build-1 leaves servers", "servers becomes hosts"]);
+        assert_eq!(waiting_for_device(&w, "pixel").iter().map(|x| x.words()).collect::<Vec<_>>(), ["pixel joins laptops"], "a create shows on the Groups page");
+        assert!(waiting(&serde_json::json!({"ok": false}), &g, &devs).is_empty());
+    }
+
+    /// The shape the CLI printed on build-1 (0.9.9) for `group lab add
+    /// scratch-b` run twice on a device without primary-device proof.
+    #[test]
+    fn the_cli_queue_for_a_create_twice_reads_as_two_creates() {
+        let p = serde_json::json!({"count":4,"needs_review":false,"ok":true,"items":[
+            {"kind":"groupmake","name":"722361de970ecd86b9eb94261ef1f4834ac1e7b54a068595e48714b9b17f5b10","note":"queued just now","queued_by_name":"scratch-b","sentence":"Make the group lab","summary":"make group 18ca1e418d64b8b13e84711fbee84805 named lab"},
+            {"kind":"tag","name":"4963efa2bd83e5fd4bf51b76e5427ca490af6dd75884f2cc7c9efef9efc2f5a8","note":"queued just now","queued_by_name":"scratch-b","sentence":"Put scratch-b in group 18ca1e41","summary":"tag c9218d28 in group 18ca1e418d64b8b13e84711fbee84805"},
+            {"kind":"groupmake","name":"36d864aa13d8d276ef6a689d2ccf9f8562da1ac5279c0002985172a2cce453f2","note":"queued just now","queued_by_name":"scratch-b","sentence":"Make the group lab","summary":"make group ae3fd6cda1c380130c8d491dcc47840d named lab"},
+            {"kind":"tag","name":"9d8835e298557942c08d5094c06a45974bd959b696dd822a5188fd5e706a271e","note":"queued just now","queued_by_name":"scratch-b","sentence":"Put scratch-b in group ae3fd6cd","summary":"tag c9218d28 in group ae3fd6cda1c380130c8d491dcc47840d"}]});
+        // No device list: the name comes from the CLI's sentence.
+        let w = waiting(&p, &[], &[]);
+        assert_eq!(w.iter().map(Waiting::words).collect::<Vec<_>>(), ["Create lab with scratch-b", "Create lab with scratch-b"]);
+        assert_eq!(w[1].names.len(), 2);
+        let devs = [("scratch-b".to_string(), "c9218d287b262289c172206178d449e76887202884bb067cd11ec723e9c4285d".to_string())];
+        assert_eq!(waiting(&p, &[], &devs)[0].device, "scratch-b");
+    }
+
+    #[test]
+    fn revoke_and_end_now_ask_with_the_rule_in_words() {
+        let r = all();
+        assert_eq!(Taking::Revoke.question(&r[0]), "Revoke everyone may open a shell on servers?");
+        assert_eq!(Taking::EndNow.question(&r[3]), "End laptops may open folders on dovm now?");
+        assert_eq!((Taking::Revoke.action(), Taking::EndNow.action()), ("Revoke", "End now"));
+        assert_eq!(Taking::EndNow.done(&r[3]), "Ended now: laptops may open folders on dovm.");
     }
 }

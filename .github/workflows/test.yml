@@ -250,7 +250,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --profile ci-test --locked --test cli_integration l3_state_cli:: -- --nocapture | tee "$RUNNER_TEMP/l3-state-cli.log"
-          grep -q 'test result: ok. 3 passed' "$RUNNER_TEMP/l3-state-cli.log"
+          grep -q 'test result: ok. 4 passed' "$RUNNER_TEMP/l3-state-cli.log"
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
@@ -1425,11 +1425,9 @@ jobs:
 
   # Interactive flows through a real pty, including ConPTY on Windows.
   #
-  # Manual dispatch and non-gating on purpose. These cells currently include the
-  # #197 discriminator, whose Ctrl-C case is EXPECTED to fail on Windows: that
-  # failure is the finding. Gating on it would turn a diagnosis into a blocked
-  # board, and marking it green would hide the bug we are trying to name.
-  # Read the two cells together, per the header of cli/tests/pty_flows.rs.
+  # The two picker cells (cli/tests/pty_flows.rs) run in the default suites on
+  # Linux and Windows. This manual job also runs them on macOS, which has no
+  # default CLI test job, and shows their output with --nocapture.
   pty-flows:
     name: pty flows (${{ matrix.os }})
     if: github.event_name == 'workflow_dispatch'
@@ -1475,7 +1473,7 @@ jobs:
       - name: Interactive cells
         working-directory: cli
         shell: bash
-        run: cargo test --profile ci-test --locked --test pty_flows -- --ignored --nocapture --test-threads=1
+        run: cargo test --profile ci-test --locked --test pty_flows out_of_the_picker_draws_one_prompt -- --nocapture --test-threads=1
 
   # The deploy gate: the rule book on a real mesh (the fixed journeys, including the
   # fleet-shaped ones that start from the previous build, random sequences) and in the

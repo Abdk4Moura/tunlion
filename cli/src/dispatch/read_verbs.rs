@@ -60,7 +60,7 @@ pub(crate) async fn answer_status() -> Result<(Value, i32)> {
     // what status reports: the document is built here from the same gather
     // the text status uses (exit 6), instead of waiting on the daemon's socket.
     let silent = crate::daemon_alive().is_some()
-        && crate::ctl::daemon_responds(crate::daemon_health::PROBE).await != Some(true);
+        && !matches!(crate::ctl::daemon_responds(crate::daemon_health::PROBE).await, crate::ctl::DaemonReply::Answered(()));
     let v = if silent { build(&ReadVerb::Status).await? } else { answer(&ReadVerb::Status).await? };
     Ok((v["document"].clone(), v["code"].as_i64().unwrap_or(1) as i32))
 }
@@ -69,8 +69,14 @@ pub(crate) async fn answer_status() -> Result<(Value, i32)> {
 /// caller, whoever they are), built here only when none does.
 pub(crate) async fn answer(verb: &ReadVerb) -> Result<Value> {
     match crate::ctl::try_read(verb).await {
-        Some(reply) => reply,
-        None => build(verb).await,
+        crate::ctl::DaemonReply::Answered(value) => Ok(value),
+        // Its refusal is the answer, never a reason to read the stores
+        // behind its back.
+        crate::ctl::DaemonReply::Refused(why) => Err(crate::exit_codes::err(crate::exit_codes::classify_text(&why), why)),
+        // Nothing runs: this process builds the answer from the stores.
+        crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning) => build(verb).await,
+        // It runs and gave no answer: said, not built around it.
+        crate::ctl::DaemonReply::NoAnswer(why) => Err(anyhow::anyhow!("the daemon gave no answer to the read request: {why}")),
     }
 }
 
@@ -122,8 +128,9 @@ async fn devices_listing() -> Option<Value> {
 async fn addr(device: Option<&str>) -> Result<Value> {
     // The daemon's held links, read only for a named device: its row says
     // how it is reached and whether it is linked now.
+    // Data only: the row says "linked" only from links the daemon listed.
     let warm = match device {
-        Some(_) => crate::ctl::try_list_warm().await,
+        Some(_) => crate::ctl::try_list_warm().await.answered().cloned(),
         None => None,
     };
     addr_with(device, warm.as_ref()).await
@@ -164,11 +171,22 @@ async fn addr_with(device: Option<&str>, warm: Option<&Value>) -> Result<Value> 
     let shown = key.and_then(|k| given.get(&k).cloned()).unwrap_or_else(|| name.to_string());
     // The effective caps (expiry and revocation folded in).
     let caps = crate::device_access::effective_device_caps(name);
-    let (stored_v6, stored_v4) =
-        crate::device_names::addr_facts(key, crate::device_names::device_record(&crate::device_names::DeviceAddr::new(name)).map(|r| {
+    // Which v4 address the device holds is the daemon's decision, read
+    // from the same ledger and store (`l3::v4_owner`).
+    let held = tokio::task::spawn_blocking(|| {
+        let me = crate::overlay::load_identity().ok().map(|id| id.pubkey());
+        filament_peerloop::l3::v4_held_blocking(&crate::l3::names_cache_path(), me, &crate::l3::access_inputs())
+    })
+    .await
+    .unwrap_or_default();
+    let (stored_v6, stored_v4) = crate::device_names::addr_facts(
+        key,
+        crate::device_names::device_record(&crate::device_names::DeviceAddr::new(name)).map(|r| {
             let facts = filament_peerloop::recv::store::record_facts(&r);
             (facts.v6, facts.v4)
-        }));
+        }),
+        &held,
+    );
     // How it is reached and when it was last seen are what its `devices` row
     // says (the held link's route, the record's last contact), read from that
     // row by key: not a pair secret's hash (a fleet sibling has none) and not

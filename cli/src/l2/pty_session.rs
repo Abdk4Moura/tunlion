@@ -577,15 +577,15 @@ pub async fn spawn_pty_session(
                     let grant_gone = terminal_scope.as_ref().is_some_and(|scope| {
                         scope.withdrawn(&crate::host_impl::CliHost)
                     });
-                    let store_cut = idev.as_ref().is_some_and(|dk| {
-                        access_cut.as_ref().is_some_and(|store| store.is_peer_cut(dk))
-                    });
-                    // The engine's half: a cut in the access store, or a withdrawn grant.
-                    let withdrawn = if store_cut {
-                        Some(filament_peerloop::refusal::Refusal {
-                            reason: crate::capability::REVOKED_REASON.to_string(),
-                            ..filament_peerloop::refusal::Refusal::new(crate::refusal::Code::Revoked, None)
-                        })
+                    // The peer's standing in the access store: a cut ends
+                    // the shell as revoked, a store not read just now ends
+                    // it too (fail closed) but as busy, never as revoked
+                    // (`liveness::standing_end`).
+                    let standing = idev.as_ref().and_then(|dk| access_cut.as_ref().map(|store| store.peer_standing(dk)));
+                    let store_end = standing.and_then(filament_peerloop::liveness::standing_end);
+                    // The engine's half: the store's standing, or a withdrawn grant.
+                    let withdrawn = if store_end.is_some() {
+                        store_end
                     } else if grant_gone {
                         terminal_scope.as_ref().map(|scope| scope.withdrawn_reason(&crate::host_impl::CliHost))
                     } else {
@@ -600,14 +600,28 @@ pub async fn spawn_pty_session(
                             crate::ui::critical("pty: the owner's grant for this peer ended, closing the live session");
                         } else if cut == Some(filament_peerloop::host::LiveCutCause::Forgotten) {
                             crate::ui::critical("pty: peer forgotten, closing the live session");
-                        } else if cut.is_none() && store_cut {
+                        } else if cut.is_none() && standing == Some(filament_peerloop::access_store::PeerStanding::Unknown) {
+                            crate::ui::critical("pty: this device could not read its access store just now, closing the live session");
+                        } else if cut.is_none() && standing == Some(filament_peerloop::access_store::PeerStanding::Cut) {
                             crate::ui::critical("pty: peer frozen or removed in the access store, closing the live session");
                         } else {
                             crate::ui::critical("pty: peer revoked, closing the live session");
                         }
                         revoked_reason = Some(end);
                         if let Some(b) = &bind {
-                            let msg = format!("\r\n[tunlion: {}]\r\n", reason);
+                            // An ended grant in the one sentence every
+                            // surface says it in, naming this device as
+                            // the person knows it; any other end as said.
+                            let said = match filament_peerloop::refusal::grant_ended_from_reason(&reason) {
+                                Some((action, end)) => filament_peerloop::refusal::access_ended_sentence(
+                                    &action,
+                                    &crate::device_names::this_device_name(),
+                                    end,
+                                    crate::capability::now_secs(),
+                                ),
+                                None => reason.clone(),
+                            };
+                            let msg = format!("\r\n[tunlion: {said}]\r\n");
                             let _ = b.transport.send_frame(b.sid, 0, msg.as_bytes()).await;
                         }
                         break;

@@ -86,7 +86,7 @@ pub(crate) fn link_died_error(peer: &crate::device_names::DeviceAddr, detail: &s
 /// and every other look leave a fresh directory empty.
 pub(crate) fn local_device_cert() -> Option<identity::DeviceCert> {
     let key = crate::overlay::existing_pubkey_bytes()?;
-    crate::devices_store::store().local_device_cert(Some(&key), &crate::display_name_of(Some(&key)))
+    crate::devices_store::store().local_device_cert(Some(&key), &crate::display_name())
 }
 
 /// Restores the pre-U1 precondition for scripts that want to fail fast: with
@@ -205,6 +205,9 @@ pub(crate) fn no_identity(json: bool) -> anyhow::Error {
 /// sentence); a device holding only a passkey, or no owner authority, is told
 /// what it holds instead. A command that only looks never calls this.
 pub(crate) fn ensure_owner_device_signer(_json: bool) -> Result<ring::signature::Ed25519KeyPair> {
+    // A device certificate or invitation signed by the owner key is an owner
+    // action: never from a remote session.
+    crate::consent::refuse_remote()?;
     let dir = settings::config_dir();
     match filament_peerloop::owner_authority::owner_authority(&dir) {
         filament_peerloop::owner_authority::OwnerAuthority::OwnerDevice => {
@@ -515,12 +518,8 @@ pub(crate) async fn open_enrollment(
     device_pub: [u8; 32],
     ak: &filament_cap::ephemeral::Invitation,
 ) {
-    // SAME THREE STEPS the invitation path already performs (mark ready,
-    // register pending, send the request), and now the same credential on the
-    // wire. This branch used to send `auth_key` (an AuthKey JSON) and register
-    // through `register_enrollment_legacy`, purely because `ephemeral mint`
-    // wrote a different artifact than `add --for` did. The daemon carried a
-    // reader for each. One credential means one of everything.
+    // The same three steps the invitation path performs (mark ready, register
+    // pending, send the request), with the same credential on the wire.
     conn.mark_ready(pid, t, true);
     crate::ephemeral::register_enrollment(pid.to_string(), enroll_seed, device_pub, ak.clone());
     let payload = {

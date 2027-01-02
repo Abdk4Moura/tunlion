@@ -86,14 +86,14 @@ class NetnsMesh(LocalMesh):
         self.ns = {}
 
     # ------------------------------------------------------------ namespaces
-    def start(self, labels, previous=()):
+    def start(self, labels):
         sh("ip", "link", "add", BRIDGE, "type", "bridge")
         sh("ip", "addr", "add", f"{HOST}/24", "dev", BRIDGE)
         sh("ip", "link", "set", BRIDGE, "up")
         self.stop_dns = threading.Event()
         threading.Thread(target=nxdomain_upstream, args=(self.stop_dns,), daemon=True).start()
         try:
-            super().start(labels, previous)
+            super().start(labels)
             for i, l in enumerate(sorted(labels)):
                 ns = f"tlm{i}"
                 self.ns[l] = ns

@@ -117,6 +117,17 @@ access_allow "$DB" "$DA" >"$WORK/enrol.log" 2>&1 || { echo "setup: enrolling box
 
 A_ENV=(env TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa)
 
+# The served-group record of the daemon of config dir $1: in that daemon's
+# runtime directory (platform::daemon_runtime_dir), never its config dir. The
+# daemons here run with this shell's environment.
+served_record() {
+  local base
+  if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ "${XDG_RUNTIME_DIR#/}" != "$XDG_RUNTIME_DIR" ]; then base="$XDG_RUNTIME_DIR/tunlion"
+  elif [ "$(id -u)" = 0 ]; then base=/run/tunlion
+  else base="${TMPDIR:-/tmp}/tunlion-$(id -u)"; fi
+  echo "$base/$(printf %s "$1" | sha256sum | cut -c1-16)/exec.groups"
+}
+
 start_acceptor() { # [log file name, default up.log]
   local drop="$WORK/Bdrop"; mkdir -p "$drop"
   env TUNLION_L2=1 TUNLION_CONFIG_DIR="$DB" TUNLION_NAME=boxb \
@@ -605,7 +616,8 @@ if [ "$PLATFORM" = "unix" ] && [ "$(uname -s)" = "Linux" ]; then
   Q2Pid=$!
   if started_within 30 '^/bin/sleep 3017$' && started_within 30 '^/bin/sleep 3019$'; then
     DPID=$(cat "$DB/up.pid" 2>/dev/null)
-    GROUPS_BEFORE=$(wc -l <"$DB/exec.groups" 2>/dev/null || echo 0)
+    QREC=$(served_record "$DB")
+    GROUPS_BEFORE=$(wc -l <"$QREC" 2>/dev/null || echo 0)
     kill -9 "$DPID" 2>/dev/null
     # The daemon is this shell's child (start_acceptor): reap it, or it stays a
     # zombie that kill -0 still finds, and the restart below meets "a daemon
@@ -625,13 +637,13 @@ if [ "$PLATFORM" = "unix" ] && [ "$(uname -s)" = "Linux" ]; then
     start_acceptor up-Q.log
     t1=$(date +%s)
     gone_within 10 '^/bin/sleep 3018$' '^/bin/sleep 3019$'; goneQ2=$?
-    if [ "$goneQ2" = "0" ] && [ ! -e "$DB/exec.groups" ] \
+    if [ "$goneQ2" = "0" ] && [ ! -e "$QREC" ] \
        && grep -q "remote command(s) a previous daemon left running" "$WORK/up-Q.log"; then
       ok "gateQ2: the restarted daemon ended the dead daemon's leftover tree and holds no record after"
     else
       ps -eo pid,ppid,pgid,args | grep -E '/bin/sleep 301[89]' | grep -v grep
-      echo "-- up-Q.log --"; head -20 "$WORK/up-Q.log"; ls -la "$DB/exec.groups" 2>/dev/null
-      bad "gateQ2: leftovers survived the restart (gone=$goneQ2 record=$([ -e "$DB/exec.groups" ] && echo kept || echo cleared))"
+      echo "-- up-Q.log --"; head -20 "$WORK/up-Q.log"; ls -la "$QREC" 2>/dev/null
+      bad "gateQ2: leftovers survived the restart (gone=$goneQ2 record=$([ -e "$QREC" ] && echo kept || echo cleared))"
     fi
     pkill -f '^/bin/sleep 301[789]$' 2>/dev/null
   else
@@ -903,7 +915,7 @@ else
   # boxb's identity, pairing and access store (with boxa's grant), not its
   # runtime files.
   cp -a "$DB/." "$DR/"
-  rm -f "$DR/up.pid" "$DR"/*.sock "$DR/exec.groups"
+  rm -f "$DR/up.pid" "$DR"/*.sock
   "${AS_ROOT[@]}" env HOME="$RHOME" XDG_CONFIG_HOME="$RHOME/.config" TUNLION_L2=1 \
     TUNLION_CONFIG_DIR="$DR" TUNLION_NAME=boxb \
     "$BIN" up --dir "$RDROP" --server "$SERVER" --shell-user nobody >"$WORK/upL.log" 2>&1 &

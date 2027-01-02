@@ -4,12 +4,12 @@
 The rules:
 1. No crate path dependency leaves desktop/. Every path package in the
    desktop workspace's `cargo metadata` lives under desktop/.
-2. Exactly one source file is shared with the repo: cli/src/api_types.rs,
-   brought in by one `#[path]` include in desktop/common/src/lib.rs. No other
-   `#[path]`, `include!`, `include_str!` or `include_bytes!` reaches outside
-   desktop/.
-3. That file depends only on serde: outside its test module it may `use`
-   only serde, std and core, and never `crate::` or `super::`.
+2. The only source files shared with the repo are the ones listed in SHARED
+   below, each brought in by a `#[path]` include in
+   desktop/common/src/lib.rs. No other `#[path]`, `include!`, `include_str!`
+   or `include_bytes!` reaches outside desktop/.
+3. Each listed file stands alone: outside its test module it may `use` only
+   the roots listed for it, and never `crate::` or `super::`.
 4. Slint stays in the desktop popover. Its crates (slint, slint-build,
    i-slint-*) appear in desktop/Cargo.lock only, never in the repo's
    Cargo.lock, so the CLI gains no dependency from it. Inside the desktop
@@ -28,7 +28,15 @@ import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DESKTOP = os.path.join(ROOT, "desktop")
-SHARED = os.path.join(ROOT, "cli", "src", "api_types.rs")
+# Each shared file, and the roots it may `use`.
+SHARED = {
+    os.path.join(ROOT, "cli", "src", "api_types.rs"): ("serde", "std", "core"),
+    os.path.join(ROOT, "cli", "src", "let_in.rs"): ("std", "core"),
+    os.path.join(ROOT, "cli", "src", "request_words.rs"): ("std", "core"),
+    os.path.join(ROOT, "crates", "tunlion-client", "src", "reply.rs"): ("std", "core"),
+    os.path.join(ROOT, "cli", "src", "device_section.rs"): ("std", "core"),
+    os.path.join(ROOT, "crates", "filament-peerloop", "src", "own_confirm.rs"): ("std", "core"),
+}
 SLINT_ONLY_IN = "tunlion-popover"
 INCLUDER = os.path.join(DESKTOP, "common", "src", "lib.rs")
 
@@ -66,27 +74,31 @@ def rule2():
                 if not inside(tgt, DESKTOP):
                     errors.append(f"{p}: include reaches outside desktop/: {m.group(1)}")
     outside = [(p, t) for p, t in found if not inside(t, DESKTOP)]
-    if outside != [(INCLUDER, SHARED)]:
-        errors.append(f"expected exactly one outside #[path] include, {INCLUDER} -> {SHARED}; found {outside}")
+    for p, t in outside:
+        if p != INCLUDER or t not in SHARED:
+            errors.append(f"{p}: #[path] reaches outside desktop/ to {t}; only {INCLUDER} may, and only to a file listed in SHARED")
+    if len(set(outside)) != len(outside):
+        errors.append(f"a shared file is included twice: {outside}")
 
 
 def rule3():
-    if not os.path.isfile(SHARED):
-        errors.append(f"{SHARED} is missing")
-        return
-    src = open(SHARED, encoding="utf-8").read()
-    body = re.split(r"#\[cfg\(test\)\]\s*mod tests", src)[0]
-    # Comments may mention what the file must not do; only code counts.
-    body = "\n".join(line.split("//", 1)[0] for line in body.splitlines())
-    for m in re.finditer(r"^\s*(?:pub\s+)?use\s+([\w:]+)", body, re.M):
-        root = m.group(1).split("::")[0]
-        if root not in ("serde", "std", "core"):
-            errors.append(f"api_types.rs uses `{m.group(1)}`; only serde, std and core are allowed")
-    for bad in ("crate::", "super::"):
-        if bad in body:
-            errors.append(f"api_types.rs refers to `{bad}`; it must stand alone")
-    if re.search(r"\b(mod|extern crate)\s+\w+\s*;", body):
-        errors.append("api_types.rs declares a module or crate; it must stand alone")
+    for path, allowed in SHARED.items():
+        name = os.path.basename(path)
+        if not os.path.isfile(path):
+            errors.append(f"{path} is missing")
+            continue
+        src = open(path, encoding="utf-8").read()
+        body = re.split(r"#\[cfg\(test\)\]\s*mod tests", src)[0]
+        # Comments may mention what the file must not do; only code counts.
+        body = "\n".join(line.split("//", 1)[0] for line in body.splitlines())
+        for m in re.finditer(r"^\s*(?:pub\s+)?use\s+([\w:]+)", body, re.M):
+            if m.group(1).split("::")[0] not in allowed:
+                errors.append(f"{name} uses `{m.group(1)}`; only {', '.join(allowed)} are allowed")
+        for bad in ("crate::", "super::"):
+            if bad in body:
+                errors.append(f"{name} refers to `{bad}`; it must stand alone")
+        if re.search(r"\b(mod|extern crate)\s+\w+\s*;", body):
+            errors.append(f"{name} declares a module or crate; it must stand alone")
 
 
 def is_slint(name):
@@ -145,4 +157,4 @@ for e in errors:
     print("check-deps:", e)
 if errors:
     sys.exit(1)
-print("check-deps: ok (no path dependency leaves desktop/; one shared file, serde only; Slint only in the popover)")
+print("check-deps: ok (no path dependency leaves desktop/; only the listed shared files, each standing alone; Slint only in the popover)")

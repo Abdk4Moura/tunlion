@@ -35,16 +35,11 @@ pub(crate) enum Shape {
     KeyValue,
 }
 
-/// Legacy capability store file name, kept in the manifest for corrupt-state checks.
-pub(crate) use filament_peerloop::access_store::LEGACY_CAPS_FILE as CAPS_FILE;
-
 /// The files checked, relative to the config directory.
-pub(crate) const FILES: [(&str, Shape); 6] = [
+pub(crate) const FILES: [(&str, Shape); 5] = [
     (filament_peerloop::recv::store::DEVICES_FILE, Shape::JsonArray),
     (filament_peerloop::recv::store::KEY_REVOCATIONS_FILE, Shape::JsonArray),
     (filament_peerloop::recv::store::USED_INVITATIONS_FILE, Shape::JsonArray),
-    // The signed capability store: grants and their revocations.
-    (CAPS_FILE, Shape::JsonArray),
     ("peerconf", Shape::JsonObject),
     ("config", Shape::KeyValue),
 ];
@@ -128,13 +123,27 @@ pub(crate) fn check_file(path: &Path, shape: Shape) -> Result<()> {
     }
 }
 
-/// Check every state file in this config directory.
-pub(crate) fn check_all() -> Result<()> {
+/// Check every state file in this config directory, and that this build can
+/// read the access store there, as far as `depth` looks
+/// (`access_store::StateCheck`: the dispatch's `state_check_depth`).
+pub(crate) fn check_all(depth: filament_peerloop::access_store::StateCheck) -> Result<()> {
     let dir = crate::platform::Paths::config_dir();
     for (name, shape) in FILES {
         check_file(&dir.join(name), shape)?;
     }
-    Ok(())
+    readable_by_this_build(&dir, depth)
+}
+
+/// Ok unless the state at `dir` is state this build cannot read (written by
+/// an older release, or damaged): then the one sentence that says so and
+/// names the fix (`access_store::state_refusal`), exit 9 like a device with
+/// no identity, since none can be read. No command runs on a half-read
+/// identity; `down`, `reset` and `update` are exempt (`state_check_exempt`).
+pub(crate) fn readable_by_this_build(dir: &Path, depth: filament_peerloop::access_store::StateCheck) -> Result<()> {
+    match filament_peerloop::access_store::state_refusal(dir, depth) {
+        None => Ok(()),
+        Some(line) => Err(exit_codes::err(exit_codes::ExitKind::NoIdentity, line)),
+    }
 }
 
 /// Copy the current `path` to its `.bak`, when it exists. Best effort: a
@@ -160,6 +169,28 @@ pub(crate) fn before_write(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// State this build cannot read is refused by the core's one decision,
+    /// in its one sentence: no copy of the words in the CLI, and every
+    /// command that checks state (and doctor's state problems) asks it.
+    #[test]
+    fn unreadable_state_is_the_cores_decision_and_sentence() {
+        let dir = std::env::temp_dir().join(format!("tunlion-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for depth in [filament_peerloop::access_store::StateCheck::Format, filament_peerloop::access_store::StateCheck::Verified] {
+            assert!(readable_by_this_build(&dir, depth).is_ok(), "a device not set up is not refused");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let words = ["written by an older", " release or is damaged"].concat();
+        for (rel, text) in tunlion_source_scan::workspace_sources(&["cli/src"]) {
+            assert!(!text.contains(&words), "{rel} copies the unreadable-state sentence");
+        }
+        let this = tunlion_source_scan::source!("state_files.rs");
+        let check_all = this.split("pub(crate) fn check_all").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(check_all.contains("readable_by_this_build(&dir, depth)"), "check_all skips the state decision");
+        let doctor = tunlion_source_scan::source!("doctor.rs");
+        assert!(doctor.contains("state_files::readable_by_this_build(dir, filament_peerloop::access_store::StateCheck::Verified)"), "doctor skips the state decision");
+    }
 
     #[test]
     fn garbage_is_a_problem_and_valid_or_empty_is_not() {
@@ -200,18 +231,16 @@ mod tests {
 
     /// A: `: > devices.json` listed "No devices yet." with exit 0, and an
     /// empty revoked-keys.json dropped the revocation list. Both are refused
-    /// by name now, as is a corrupt caps.json, and none is written over.
+    /// by name now, and none is written over.
     #[test]
     fn an_empty_or_truncated_store_is_corrupt_and_left_alone() {
         let d = std::env::temp_dir().join(format!("tunlion-state-empty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        assert!(FILES.iter().any(|(n, _)| *n == "caps.json"), "caps.json is checked");
         for (name, body) in [
             ("devices.json", ""),
             ("revoked-keys.json", ""),
             ("used-invitations.json", "  \n"),
-            ("caps.json", "[{"),
             ("peerconf", ""),
         ] {
             let p = d.join(name);

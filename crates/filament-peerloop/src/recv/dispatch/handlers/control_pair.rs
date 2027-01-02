@@ -201,7 +201,7 @@ impl RecvLoop<'_> {
                 }
             }
             if let Some(dk) = conn.link(&pid).and_then(|l| l.swept_key()) {
-                if super::control_links::check_peer_cut(access_cache, &dk) {
+                if super::control_links::check_peer_cut(access_cache, &dk).refuses() {
                     conn.cut_link(&pid, None);
                     return Ok(Step::NextPass);
                 }
@@ -300,124 +300,6 @@ impl RecvLoop<'_> {
                 .ok();
         }
         Ok(Step::Proceed)
-    }
-
-    /// `Some("pair-intro")`.
-    pub(in crate::recv::dispatch) async fn on_pair_intro(
-        &mut self,
-        pid: String,
-        v: Value,
-    ) {
-        let RecvLoop {
-            ref log,
-            ref host,
-            ref mut ports,
-            ref mut conn,
-            ref mut sio,
-            ref mut sess,
-            ref mut devices,
-            claim: CodeClaim {
-                #[cfg(feature = "mesh")]
-                ref mut identity_nonces,
-                ..
-            },
-            ..
-        } = *self;
-        let conn = &mut **conn;
-        // No authorization happens before the trusted/same-owner/
-        // not-introduced checks and the store write below. A raw
-        // payload name must never clear a revocation.
-        // C19/C20: only a fingerprint-verified known device may
-        // vouch new trust into this store. "Verified" means the
-        // link resolved to one of OUR records by its pair secret
-        // (`verified_name`), and that record was paired directly:
-        // a device that was itself introduced cannot introduce in
-        // turn, so a vouch is always one hop from a device the
-        // owner paired. The vouched secret always becomes a NEW
-        // record (suffixed on a name clash, refused if any record
-        // already holds that secret): a hub can never re-key an
-        // existing device and inherit its grants by naming it.
-        let trusted = conn.link(&pid).map(|l| l.trusted).unwrap_or(false);
-        let iname = v["name"].as_str().unwrap_or_default().to_string();
-        let isec = v["secret"].as_str().unwrap_or_default().to_string();
-        let hub = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
-        let hub_record = conn.link(&pid).and_then(|l| l.verified_name.clone());
-        // And only from a device of THIS device's own owner: from
-        // someone else's device (or a plain pairing) an
-        // introduction would add a device nobody here agreed to.
-        let same_owner_hub = hub_record.as_deref().is_some_and(|h| {
-            let records = ports.store.devices_records();
-            crate::consent::intro_hub_is_same_owner(&records, h, ports.identity.owner_pub_for_resources())
-        });
-        let may_vouch = trusted
-            && same_owner_hub
-            && hub_record
-                .as_deref()
-                .is_some_and(|h| !ports.store.device_was_introduced(h));
-        let stored = if may_vouch && isec.len() == 64 && !iname.is_empty() {
-            match ports
-                .store
-                .devices_store_new(&iname, &isec, hub_record.as_deref())
-            {
-                Ok(stored) => Some(stored),
-                Err(e) => {
-                    log.say(&log.paint(
-                        Tone::Warn,
-                        &format!("  ignored pair-intro from {hub}: {e}"),
-                    ));
-                    None
-                }
-            }
-        } else {
-            if !may_vouch {
-                let why = if trusted && !same_owner_hub {
-                    format!("  ignored an introduction from {hub}: it is not one of this device's owner's devices; pair with a code instead")
-                } else {
-                    format!("  ignored pair-intro from unverified peer {hub}")
-                };
-                log.say(&log.paint(Tone::Warn, &why));
-            }
-            None
-        };
-        if let Some(iname) = stored {
-            // The vouch passed every authority check and the store
-            // write succeeded: re-authorize exactly this introduced
-            // identity. Other revoked secrets stay revoked.
-            conn.authorize_binding(&isec);
-            devices.push((iname.clone(), isec.clone()));
-            sess.channels.push(host.channel_of(&isec)); // C30
-            sess.touch();
-            sio.emit("subscribe", json!({ "channels": [host.channel_of(&isec)] }))
-                .await
-                .ok();
-            log.say(&format!(
-                "  {} introduced to '{}' by {}, now a known device",
-                log.paint(Tone::Ok, log.glyph_ok()),
-                iname,
-                hub
-            ));
-            // For identity layer, after introduction, generate nonce challenge to learn peer's identity (0x02 path)
-            // Challenge carries ONLY {nonce, receiver_device_pub} per correction A
-            // Receiver_device_pub is our own overlay key (always exists, not cert-or-zeros)
-            #[cfg(feature = "mesh")]
-            if let Ok(own_dpub) = host.overlay_pubkey() {
-                if let Some(t) = conn.transport_of(&pid) {
-                    use ring::rand::{SecureRandom, SystemRandom};
-                    let rng = SystemRandom::new();
-                    let mut nonce = [0u8; 32];
-                    let _ = rng.fill(&mut nonce);
-                    // Store pending nonce for this peer, single-use, session-scoped, distinct per concurrent session
-                    identity_nonces
-                        .insert(iname.clone(), (nonce, Instant::now(), own_dpub));
-                    let challenge = json!({
-                        "type": "identity-nonce-challenge",
-                        "nonce": hex::encode(nonce),
-                        "receiver_device_pub": hex::encode(own_dpub)
-                    });
-                    let _ = t.send_control(&challenge).await;
-                }
-            }
-        }
     }
 }
 

@@ -19,6 +19,7 @@ pub mod warm;
 pub mod warm_exec;
 pub mod warm_send;
 
+use crate::link_manager::liveness::carries;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -61,7 +62,7 @@ pub fn ssh_proxy_command(
 /// forward, pty, exec, sync) receives THIS map: one SID namespace and one
 /// close/ack path per link, never a private mux.
 #[cfg(test)]
-mod peer_sid_tests;
+pub(crate) mod peer_sid_tests;
 
 pub type MuxMap = HashMap<String, Arc<mux::Mux>>;
 
@@ -111,13 +112,13 @@ pub async fn mux_for_link(
         fresh.continue_sids_from(old);
         // A replaced path that is still open drains: its live sessions stay
         // on it, reached through the new mux; only new opens move.
-        if old.transport().is_alive() && !old.transport().is_dead() {
+        if carries(&old.transport()) {
             fresh.inherit(old).await;
         }
     }
     if let Some(old) = muxes.insert(pid.to_string(), fresh.clone()) {
         log.say(&format!("l2: the mux for {pid} rode a replaced link; opens now ride the live one"));
-        if !old.transport().is_alive() || old.transport().is_dead() {
+        if !carries(&old.transport()) {
             tokio::spawn(async move { old.shutdown_all().await });
         }
     }

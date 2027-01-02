@@ -300,6 +300,19 @@ pub(crate) fn answer(
     accept: bool,
     signer: &dyn OwnerSigner,
 ) -> Result<OwnerAskAnswer, CoreError> {
+    answer_at(dir, ask_id, number, accept, signer, book::now_ms())
+}
+
+/// `answer` for a pick made at `picked_ms` (UTC milliseconds), the instant
+/// the replacement grace is measured against.
+fn answer_at(
+    dir: &Path,
+    ask_id: &str,
+    number: u8,
+    accept: bool,
+    signer: &dyn OwnerSigner,
+    picked_ms: u64,
+) -> Result<OwnerAskAnswer, CoreError> {
     let id = parse_id(ask_id)?;
     let (_, me) = me(dir)?;
     let now = filament_peerloop::access_store::now_utc_secs();
@@ -312,7 +325,7 @@ pub(crate) fn answer(
     }
     // Only a card that is on screen is answered, and not in the moment after
     // it replaced another: a pick meant for the old card never applies here.
-    if !t.shown || b.just_replaced(&id, book::now_ms()) {
+    if !t.shown || b.just_replaced(&id, picked_ms) {
         return Ok(OwnerAskAnswer { result: OwnerAskResult::NotYet, line: lines::NOT_YET.into() });
     }
     let asker = key_of(&t.asker).ok_or_else(|| CoreError::Io("the book names no asker".into()))?;
@@ -835,10 +848,14 @@ mod tests {
         let new = cards.iter().find(|c| c.state == OwnerAskState::Open).unwrap().clone();
         assert_eq!(answer(p, &id1, first.number, true, &chip).unwrap().result, OwnerAskResult::Gone, "the old card");
         mark_shown(p, &new.ask_id).unwrap();
-        assert_eq!(answer(p, &new.ask_id, second.number, true, &chip).unwrap().result, OwnerAskResult::NotYet, "too soon");
+        // The pick's instant is given, not read off the clock: a slow run
+        // never carries "too soon" past the grace.
+        let shown = book::load(p).to_me.iter().find(|t| t.id == new.ask_id).unwrap().shown_at_ms;
+        let last_moment = shown + book::REPLACED_GRACE_MS - 1;
+        assert_eq!(answer_at(p, &new.ask_id, second.number, true, &chip, last_moment).unwrap().result, OwnerAskResult::NotYet, "too soon");
         assert!(chip.prompts.lock().unwrap().is_empty());
-        book::update(p, now, |b| b.to_me.iter_mut().for_each(|t| t.shown_at_ms = t.shown_at_ms.saturating_sub(book::REPLACED_GRACE_MS))).unwrap();
-        assert_eq!(answer(p, &new.ask_id, second.number, true, &chip).unwrap().result, OwnerAskResult::Accepted);
+        let settled = shown + book::REPLACED_GRACE_MS;
+        assert_eq!(answer_at(p, &new.ask_id, second.number, true, &chip, settled).unwrap().result, OwnerAskResult::Accepted);
         let prompt = chip.prompts.lock().unwrap()[0].clone();
         assert!(prompt.detail.starts_with("An owner key can approve changes to all your devices.\nOnly accept what you just started on"), "{}", prompt.detail);
     }

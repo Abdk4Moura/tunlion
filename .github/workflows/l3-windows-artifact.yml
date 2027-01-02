@@ -54,18 +54,7 @@ jobs:
           Copy-Item "target/$target/release/tunlion.exe" out/
 
           # Same pinned, signature-verified Wintun the release workflow ships.
-          $expected = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
-          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile wintun.zip
-          $actual = (Get-FileHash wintun.zip -Algorithm SHA256).Hash.ToLower()
-          if ($actual -ne $expected) { throw "wintun.zip SHA256 mismatch: got $actual" }
-          Expand-Archive -Path wintun.zip -DestinationPath wintun-extract -Force
-          $dll = "wintun-extract/wintun/bin/amd64/wintun.dll"
-          $sig = Get-AuthenticodeSignature $dll
-          if ($sig.Status -ne "Valid") { throw "wintun.dll Authenticode not Valid: $($sig.Status)" }
-          if ($sig.SignerCertificate.Subject -notmatch "WireGuard LLC") {
-            throw "wintun.dll not signed by WireGuard LLC: $($sig.SignerCertificate.Subject)"
-          }
-          Copy-Item $dll out/
+          ./scripts/fetch-wintun.ps1 -Dest out
 
           $version = (& "out/tunlion.exe" --version | Out-String).Trim()
           @(

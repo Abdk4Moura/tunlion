@@ -45,10 +45,8 @@ pub(crate) fn daemon_alive() -> Option<u32> {
 pub(crate) fn daemon_alive_in(pidfile: &Path, lock: &Path) -> Option<u32> {
     let raw = std::fs::read_to_string(pidfile).ok()?;
     // `up.pid` is the pid alone; the executable the daemon recorded is in
-    // `up.exe` beside it. A daemon started by an older build wrote both into
-    // `up.pid` (pid, then path), so that second line is still honoured, and it
-    // wins over an `up.exe` that may be left from another run.
-    let (pid, legacy_exe) = crate::file_io::parse_pidfile(&raw)?;
+    // `up.exe` beside it.
+    let pid = crate::file_io::parse_pidfile(&raw)?;
     match platform::instance_lock_holder(lock) {
         // Held by the process the pidfile names: that is this config's daemon.
         platform::LockHolder::Held(Some(holder)) => (holder == pid).then_some(pid),
@@ -58,13 +56,11 @@ pub(crate) fn daemon_alive_in(pidfile: &Path, lock: &Path) -> Option<u32> {
         // Held, holder unnamed; or the platform cannot say. The executable
         // check, as before.
         platform::LockHolder::Held(None) | platform::LockHolder::Unknown => {
-            let recorded = legacy_exe.or_else(|| {
-                std::fs::read_to_string(pidfile.with_file_name("up.exe"))
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-            });
+            let recorded = std::fs::read_to_string(pidfile.with_file_name("up.exe"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
             // With neither, the daemon and this CLI are the same installed
             // binary.
             let expected = recorded.or_else(|| std::env::current_exe().ok())?;
@@ -88,6 +84,25 @@ pub(crate) fn shell_argv(
 ) -> (Vec<String>, bool) {
     let shell_config = settings::get_str("shell-program", None);
     platform::Paths::shell_argv(shell_program, shell_config.as_deref(), shell_user)
+}
+
+/// The one admission fact for an account switch (the PTY and the web shell
+/// ask it through `PtyBackend::user_drop_available`, which is named for the
+/// opposite and answers this): a switch is asked for and this daemon cannot
+/// make it.
+pub(crate) fn user_drop_unavailable(drop_to: &Option<String>) -> bool {
+    switch_unavailable(
+        drop_to.is_some(),
+        !shell_root_note().is_empty(),
+        shell_argv(None, drop_to.as_deref()).1,
+    )
+}
+
+/// A switch that was `asked` for cannot be made when this process is not
+/// root, OR when the platform has no way to switch (Windows: its shell argv
+/// is the daemon's own shell). Either one alone is enough to refuse. Pure.
+pub(crate) fn switch_unavailable(asked: bool, root: bool, platform_switches: bool) -> bool {
+    asked && (!root || !platform_switches)
 }
 
 pub(crate) fn shell_root_note() -> &'static str {
@@ -127,3 +142,48 @@ pub(crate) fn service_manager_for_pid(pid: u32) -> Option<ServiceManager> {
         None
     }
 }
+
+#[cfg(test)]
+mod account_switch_admission_tests {
+    use super::switch_unavailable;
+
+    /// Every row of the admission table. The Windows rows (no platform
+    /// switch) refuse whether or not the process is privileged: a shell that
+    /// cannot be started as the asked account must never start as the
+    /// daemon's.
+    #[test]
+    fn a_switch_is_refused_unless_root_on_a_platform_that_can_switch() {
+        // (asked, root, platform can switch) -> unavailable
+        let table = [
+            (false, false, false, false),
+            (false, false, true, false),
+            (false, true, false, false),
+            (false, true, true, false),
+            (true, false, true, true),   // unix, not root
+            (true, true, true, false),   // unix, root: the one row that switches
+            (true, false, false, true),  // Windows, ordinary user
+            (true, true, false, true),   // Windows, privileged: still no switch
+        ];
+        for (asked, root, switches, want) in table {
+            assert_eq!(switch_unavailable(asked, root, switches), want, "asked={asked} root={root} switches={switches}");
+        }
+    }
+
+    /// On this platform, a switch that the shell argv cannot carry is
+    /// refused (on Windows that is every switch).
+    #[test]
+    fn this_platform_refuses_a_switch_its_shell_cannot_carry() {
+        // The platform fact itself (no settings read): the shell argv for
+        // another account, and whether it carries the switch.
+        let carries = crate::platform::Paths::shell_argv(None, None, Some("someone-else")).1;
+        if cfg!(windows) {
+            assert!(!carries, "Windows has no account switch in a shell argv");
+        }
+        if !carries {
+            for root in [false, true] {
+                assert!(switch_unavailable(true, root, carries), "no switch here, so it is unavailable (root={root})");
+            }
+        }
+    }
+}
+

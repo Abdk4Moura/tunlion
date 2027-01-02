@@ -1,3 +1,4 @@
+use crate::link_manager::liveness::{carries, writable};
 use super::Conn;
 use crate::host::Tone;
 use crate::link_manager::liveness::Liveness;
@@ -91,6 +92,9 @@ pub struct DigestTracker {
     /// a sid's signal lifts its retirement (`note_sid_contact`), and a
     /// stranger's offers must not also wipe the count of its refusals.
     pub(super) unadmitted_ends: SimHashMap<String, u32>,
+    /// Sids whose latest fleet-hello was held as "not a member"
+    /// (`Conn::note_fleet_hello`).
+    pub(super) hello_not_member: SimHashSet<String>,
 }
 
 impl DigestTracker {
@@ -166,13 +170,8 @@ impl Conn {
             }
         }
         for pid in &gone {
-            self.roster.remove(pid);
-            self.direct.webrtc_only.remove(pid);
             self.digest.roster_absent.remove(pid);
-            if self.links.contains_key(pid) {
-                self.builds.departed.insert(pid.clone());
-            }
-            self.log.debug(&format!("roster: forgot {pid} (absent from two digests)"));
+            self.sid_left(pid, "absent from two digests");
         }
         let roster = &self.roster;
         self.digest.roster_absent.retain(|pid, _| roster.contains_key(pid));
@@ -222,7 +221,7 @@ impl Conn {
                         // deferral whatever its flow/dead flags say, until
                         // gathering ends (then dead/idle discharges apply).
                         !t.is_gathering()
-                            && (t.is_dead()
+                            && (!carries(&t)
                                 || self.link_liveness(sid) == Liveness::Down
                                 || !self.link_flowing(sid))
                     })
@@ -333,7 +332,7 @@ impl Conn {
         // `is_alive()` that says whether the shell can still be served. Without
         // this, a closed-but-not-yet-dead QUIC link would sit out the 30 s grace.
         if self.links.get(pid).is_some_and(|l| {
-            l.direct && l.transport.as_ref().is_some_and(|t| !t.is_alive())
+            l.direct && l.transport.as_ref().is_some_and(|t| !writable(t))
         }) {
             self.digest.digest_deferred.remove(pid);
             return true;
@@ -344,7 +343,7 @@ impl Conn {
         // heartbeat lanes). Retirement waits for the transport itself to
         // report closed, handled above.
         if self.links.get(pid).is_some_and(|l| {
-            l.direct && l.transport.as_ref().is_some_and(|t| t.is_alive())
+            l.direct && l.transport.as_ref().is_some_and(|t| writable(t))
         }) {
             self.digest.digest_deferred.insert(pid.to_string(), now);
             return false;

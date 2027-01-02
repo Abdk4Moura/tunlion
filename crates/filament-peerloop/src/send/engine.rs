@@ -923,27 +923,16 @@ async fn drive_over(
                     )));
                 }
                 if data["type"].as_str() == Some("transport-offer") {
-                    let cands: Vec<String> = data["addrs"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|x| x.as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let srflx = data["srflx"].as_str().map(String::from);
-                    let public = data["server_public"].as_str().map(String::from);
-                    let proto = data["proto"].as_u64().unwrap_or(1).clamp(1, 255) as u8;
+                    let (cands, srflx, public, ch) = conn.wire_offer(&from, &data);
                     if !conn.direct_pending.contains_key(&from) {
                         if let Some((name, secret)) = known_target.as_ref() {
                             conn.start_direct(&from, secret).await;
                         }
                     }
                     if conn.direct_pending.contains_key(&from) {
-                        conn.on_transport_offer(&from, cands, srflx, public, proto);
+                        conn.on_transport_offer(&from, cands, srflx, public);
                     } else {
-                        let ch = data["ch"].as_str().map(String::from);
-                        conn.buffer_offer(&from, (cands, srflx, public, proto, ch));
+                        conn.buffer_offer(&from, (cands, srflx, public, ch));
                     }
                     continue;
                 }
@@ -990,7 +979,6 @@ async fn drive_over(
                                                 &from,
                                                 &secret,
                                                 crate::conn::PromoteRole::Lead,
-                                                cer.peer_supports_handoff(),
                                             )
                                             .await
                                         } else {
@@ -1043,9 +1031,6 @@ async fn drive_over(
                     continue;
                 }
                 let _ = tx.send(Ev::sourced_channel_ready(pid, t));
-            }
-            Ev::DirectWorkersReady(pid, workers, primary_source) => {
-                conn.accept_workers_ready(&pid, workers, primary_source);
             }
             Ev::DirectUpgradeReady(pid, t, route) => {
                 conn.stash_upgrade_standby(&pid, t, route);
@@ -1232,14 +1217,6 @@ async fn drive_over(
                     let Some(t) = conn.transport_of(&pid) else {
                         continue;
                     };
-                    let workers = conn
-                        .link(&pid)
-                        .map(|l| l.workers.clone())
-                        .unwrap_or_default();
-                    let mut transports = vec![t];
-                    if !crate::recv::transfer_truth::accept_is_sequential(&v) {
-                        transports.extend(workers);
-                    }
                     let offset = v["offset"].as_u64().unwrap_or(0);
                     let id = v["id"].as_str().unwrap_or_default().to_string();
                     {
@@ -1249,7 +1226,7 @@ async fn drive_over(
                         }
                     }
                     let out = outgoing.clone();
-                    let chunk = transports[0].max_payload();
+                    let chunk = t.max_payload();
                     let tx2 = tx.clone();
                     let active_sid = conn.active.clone();
                     let source_failed = source_failed.clone();
@@ -1260,7 +1237,7 @@ async fn drive_over(
                         let replaced = stop.clone();
                         match crate::send::stream::stream_one(
                             out,
-                            transports,
+                            t,
                             id.clone(),
                             offset,
                             chunk,

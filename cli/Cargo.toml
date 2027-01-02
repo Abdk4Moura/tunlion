@@ -1,6 +1,6 @@
 [package]
 name = "tunlion"
-version = "0.9.9"
+version = "0.9.11"
 authors = ["Abdk4Moura <30421571+Abdk4Moura@users.noreply.github.com>"]
 edition = "2024"
 description = "P2P file transfer between terminals and browsers, no upload, no account. The terminal end of tunlion.autumated.com."
@@ -151,7 +151,7 @@ hex = "0.4"
 rand_core = "0.6"
 getrandom = "0.2"
 tar = "0.4.46"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
 tokio = { version = "1.52.3", features = ["full"] }
 webrtc = "0.17.1"
 clap_complete = "4.6.5"
@@ -223,10 +223,21 @@ windows-sys = { version = "0.59", features = [
     # Roaming owner keys (security keys, phones) and Windows Hello: the
     # system WebAuthn API, webauthn.dll.
     "Win32_Networking_WindowsWebServices",
+    # The overlay service (platform/overlay_service.rs): the SCM protocol and
+    # its install, the one elevation (ShellExecuteEx "runas"), and the
+    # Program Files folder it installs to.
+    "Win32_System_Services",
+    "Win32_UI_Shell",
+    "Win32_System_Registry",
+    "Win32_System_Com",
+    # The elevated install: load nothing from its own folder, and check the
+    # binary it copies is the one it runs from.
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
 ] }
 
 # The PTY crate pulls in `serial`/`termios`, which do not build for Android. A
-# phone never serves shells (docs/android-app-spec.md), so Android goes without.
+# phone never serves shells, so Android goes without.
 [target.'cfg(not(target_os = "android"))'.dependencies]
 portable-pty = "0.8"
 

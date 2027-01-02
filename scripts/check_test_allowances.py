@@ -4,7 +4,7 @@
 An allowance makes a test tolerate the behaviour it should catch: a retry, a
 sleep used as readiness, a tolerant assertion, an ignored test, a raised CI
 timeout, or a rerun-on-fail. Root fixes remove the allowance instead (see
-docs/audits/test-allowances.md for the inventory).
+docs/contributing/testing/test-allowances.md for the inventory).
 
 Modes:
   --diff BASE   inspect lines added by `git diff BASE...HEAD` in test surface

@@ -19,7 +19,7 @@ mod access_ui;
 
 use crate::bridge;
 use crate::window_model as wm;
-use crate::{AppWindow, AskRow, AwaitRow, Choice, DeviceItem, EndingRow, Fact, FleetRow, HereRow, Override, PlainRow, ProofWay, SettingRow, SideItem, WhoPart, model};
+use crate::{AppWindow, AskRow, AwaitRow, Choice, DeviceItem, EndingRow, Fact, FleetRow, HereRow, HereRule, OpenRow, Override, PlainRow, ProofWay, SettingRow, SideItem, WhoPart, model};
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -44,6 +44,10 @@ const REACH_SECS: u64 = 10;
 /// `--request` waits up to 2 minutes for the answer, so the command gets
 /// more than that before it is called unconfirmed.
 const ASK: Duration = Duration::from_secs(150);
+/// A change that may ask for owner proof (a rename, this device's name) waits
+/// on a person: the phone, then Touch ID. The verb gets that long before it
+/// is called unconfirmed.
+const OWNER_PROOF: Duration = Duration::from_secs(150);
 /// A fresh read that moved a card holds presses this long, so a click aimed
 /// at the old row never answers the new one (the popover's rule).
 const GUARD: Duration = Duration::from_millis(500);
@@ -54,13 +58,17 @@ const SIGNED_KEYS: i32 = 1 << 24;
 /// with the popover's rules, model::SignedRow).
 type SignedRow = model::SignedRow;
 
-/// Undo for a narrowing this device made and can re-grant itself: exactly
-/// the grants it revoked, each with the end it had.
+/// A change tunlion made but whose answer the window could not read.
+const UNREAD_ANSWER: &str = "tunlion made the change but its answer could not be read; `tunlion grants` shows what holds.";
+
+/// Undo for an End now the CLI said it can bring back: `grants restore`
+/// with the grants it named.
 #[derive(Debug, Clone)]
 struct Undo {
-    device: String,
-    /// (cap, its end in Unix seconds, or None for no end).
-    caps: Vec<(String, Option<u64>)>,
+    /// Its key (hex): what `grants restore` takes.
+    key: String,
+    /// The grants `grants end` ended, as it named them.
+    grants: Vec<String>,
     until: u64,
 }
 
@@ -110,6 +118,9 @@ pub struct State {
     /// phone can be asked here.
     asks_mine: Vec<bridge::owner_ask::OwnerAskRow>,
     phone_ok: bool,
+    /// A Mac: `owner add --passkey` makes a Touch ID key here (the renders
+    /// draw a Mac on any OS).
+    mac: bool,
     /// Where the asking row shows ("lock:NAME", "lock:" for this device,
     /// "key").
     phone_for: String,
@@ -126,20 +137,24 @@ pub struct State {
     now: u64,
     /// A poll's read is running: the next tick skips rather than pile up.
     loading: bool,
-    /// Reads are numbered when they start; one that ends after a newer one
-    /// was applied is dropped, so a slow poll never undoes a change.
+    /// Reads are numbered when they start. Each part of a read (the name,
+    /// the devices, the Fleet...) is applied unless a read that started
+    /// after it already answered that part: a slow poll never undoes a
+    /// change, and a read that ends after a newer one still gives what the
+    /// newer one did not ask for (the first read's name and Fleet, when a
+    /// focus read overtook it, left the window nameless for good).
     issued: u64,
-    applied: u64,
+    applied: Applied,
     /// The last devices read failed: (why, when the shown data was read).
     read_failed: Option<String>,
     read_at: u64,
     undo: Option<Undo>,
-    /// When End now ended a device's access here, by device: its line says
-    /// "nothing · ended 14:35" until it holds something here again.
-    ended: HashMap<String, u64>,
     /// `grants --json` (#1002): None where the CLI has no such command,
     /// and End now, Extend and Undo are then not available.
     grants: Option<Vec<common::grants::Grant>>,
+    /// Why `grants` is None when it is for want of an answer (the read did
+    /// not answer: why). None: the CLI has no `grants`, or they were read.
+    grants_unread: Option<String>,
     /// A grant change is under way: a second press waits.
     grant_busy: bool,
     /// The states whose commands have not landed, for --preview renders.
@@ -148,6 +163,15 @@ pub struct State {
     home: Option<String>,
     /// Make a code's `tunlion add`, while it runs.
     code: Option<CodeJob>,
+    /// The code it showed, and when that code stops working (10 minutes
+    /// after it showed): Let someone in's open list.
+    code_shown: Option<(String, u64)>,
+    /// What the open list reads: `devices --json` `data.invitations` and
+    /// `join-keys --json`, as the CLI gave them.
+    invitations: Value,
+    keys: Option<Value>,
+    /// An open code, invitation or key being ended.
+    open_busy: bool,
     /// Rules and groups (`rules --json`, `groups --json`), the composer and
     /// a membership change waiting for Save.
     access: access_ui::AccessState,
@@ -163,10 +187,21 @@ pub struct State {
 struct CodeJob {
     child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    _stdin: Option<std::process::ChildStdin>,
+    /// Held for the command's life; the person's answer to its question
+    /// goes down it (`wm::answer_line`).
+    stdin: Option<std::process::ChildStdin>,
 }
 
 impl CodeJob {
+    /// Tell the command the person's answer to "is this one of your
+    /// devices?". A command already gone hears nothing and signs nothing.
+    fn answer(&mut self, yes: bool) {
+        use std::io::Write;
+        if let Some(i) = self.stdin.as_mut() {
+            let _ = writeln!(i, "{}", wm::answer_line(yes)).and_then(|()| i.flush());
+        }
+    }
+
     fn stop(&self) {
         self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(c) = self.child.lock().unwrap().as_mut() {
@@ -185,6 +220,10 @@ impl Drop for CodeJob {
 /// What Make a code's reader thread hands the window.
 enum CodeMsg {
     Code(String),
+    /// The device that used the code asks to be one of yours.
+    Confirm(wm::OwnConfirm),
+    /// After the yes, the owner key is asked for on the phone: its number.
+    PhoneNumber(u8),
     End { exit: Option<i32>, result: Option<Value>, cancelled: bool },
 }
 
@@ -195,8 +234,16 @@ enum ProofFor {
     Lock(Option<String>),
     /// A join key: its argv, and whether any number of devices may use it.
     Key { argv: Vec<String>, group: String, many: bool },
+    /// Revoke a join key: its argv (`join-key revoke ID --json`) and id.
+    KeyRevoke { argv: Vec<String>, key_id: String },
     /// Freeze or remove a lost device: the CLI's own verb and argv.
-    Cut { action: &'static str, argv: Vec<String>, name: String },
+    /// `name` addresses the device (its key name, where the CLI gives one);
+    /// `shown` is the name every line about it says, never a key fragment.
+    Cut { action: &'static str, argv: Vec<String>, name: String, shown: String },
+    /// A change on the Rules or Groups page (a rule saved, ended, extended or
+    /// revoked, a group changed, a queued change confirmed): its steps, run
+    /// in order, each one an owner action that reaches the person here.
+    Access { steps: Vec<Vec<String>> },
 }
 
 impl ProofFor {
@@ -204,7 +251,9 @@ impl ProofFor {
         match self {
             ProofFor::Lock(d) => format!("lock:{}", d.as_deref().unwrap_or_default()),
             ProofFor::Key { .. } => "key".into(),
+            ProofFor::KeyRevoke { .. } => "keyrevoke".into(),
             ProofFor::Cut { name, .. } => format!("cut:{name}"),
+            ProofFor::Access { .. } => "access".into(),
         }
     }
 }
@@ -257,6 +306,7 @@ impl State {
             last_proof: None,
             asks_mine: vec![],
             phone_ok: false,
+            mac: cfg!(target_os = "macos"),
             phone_for: String::new(),
             phone_ask: None,
             asks_reading: false,
@@ -268,16 +318,20 @@ impl State {
             now,
             loading: false,
             issued: 0,
-            applied: 0,
+            applied: Applied::default(),
             read_failed: None,
             read_at: now,
             undo: None,
-            ended: HashMap::new(),
             grants: None,
+            grants_unread: None,
             grant_busy: false,
             preview: None,
             home: home(),
             code: None,
+            code_shown: None,
+            invitations: Value::Null,
+            keys: None,
+            open_busy: false,
             access: Default::default(),
             guard_until: Instant::now(),
         }
@@ -289,14 +343,22 @@ impl State {
         self.issued
     }
 
-    /// Whether the read numbered `generation` may be applied: not when a
-    /// read that started after it already was.
-    fn fresh(&mut self, generation: u64) -> bool {
-        if generation < self.applied {
+    /// Whether `part` of the read numbered `generation` may be applied:
+    /// not when a read that started after it already answered that part.
+    /// Yes marks the part answered by this read.
+    fn fresh(&mut self, part: Part, generation: u64) -> bool {
+        let newest = self.applied.of(part);
+        if generation < *newest {
             return false;
         }
-        self.applied = generation;
+        *newest = generation;
         true
+    }
+
+    /// No read that started after `generation` answered `part` (a failed
+    /// part says so only then). Marks nothing.
+    fn newest(&mut self, part: Part, generation: u64) -> bool {
+        generation >= *self.applied.of(part)
     }
 
     fn device(&self, name: &str) -> Option<&wm::Device> {
@@ -304,7 +366,7 @@ impl State {
     }
 
     fn is_device(&self) -> bool {
-        !matches!(self.sel.as_str(), "requests" | "rules" | "groups" | "activity" | "this" | "fleet" | "settings") && !self.is_group()
+        !matches!(self.sel.as_str(), "letin" | "requests" | "rules" | "groups" | "activity" | "this" | "fleet" | "settings") && !self.is_group()
     }
 
     /// The device or group on show is gone from the list (removed or revoked
@@ -334,7 +396,7 @@ impl State {
     /// The sidebar's order, for Up and Down: what is shown, folds included
     /// only when open (a filter opens them).
     fn order(&self) -> Vec<String> {
-        let mut o: Vec<String> = ["requests", "rules", "groups", "activity", "this"].map(String::from).to_vec();
+        let mut o: Vec<String> = ["letin", "requests", "rules", "groups", "activity", "this"].map(String::from).to_vec();
         let all = !self.filter.is_empty();
         o.extend(self.sidebar().order(self.off_open || all, self.temp_open || all));
         if self.fleet.here {
@@ -449,7 +511,7 @@ fn side_items(s: &State) -> Vec<SideItem> {
             out.extend(sb.temp.iter().map(row));
         }
     }
-    for (t, rows) in [("People", &sb.people), ("Paired", &sb.paired), ("Needs review", &sb.review)] {
+    for (t, rows) in &sb.others {
         if !rows.is_empty() {
             out.push(head(t));
             out.extend(rows.iter().map(row));
@@ -598,6 +660,8 @@ fn merge_signed(rows: &mut Vec<SignedRow>, fresh: &[wm::Signed], next_key: &mut 
 
 fn render_asks(ui: &AppWindow, s: &State) {
     ui.set_grants_live(s.grants.is_some());
+    ui.set_grants_missing(s.grants_unread.as_deref().unwrap_or(GRANTS_MISSING).into());
+    ui.set_grants_missing_device(s.grants_unread.as_deref().unwrap_or(GRANTS_MISSING_DEVICE).into());
     ui.set_requests_failed(s.requests_failed);
     let waiting = s.rows.iter().filter(|r| r.done.is_none()).count() + s.signed.iter().filter(|r| r.done.is_none() && r.req.card_here()).count();
     ui.set_waiting(waiting as i32 + i32::from(s.preview.as_ref().is_some_and(|p| p.get("offer_live").is_some())));
@@ -616,6 +680,9 @@ fn render_asks(ui: &AppWindow, s: &State) {
                     title: format!("{} can use {} for: {what}", e.name, crate::lower_first(&s.here)).into(),
                     sub: format!("{}{}", wm::until_word(e.ends, s.now), if wm::ending_soon(e.ends, s.now) { " · ending soon" } else { "" }).into(),
                     done: s.ending_done.get(&k).cloned().unwrap_or_default().into(),
+                    // The CLI's decision (`requests --json` `extends_to`), and
+                    // only for a row it names by key.
+                    extend: e.extends_to.is_some() && e.key.is_some(),
                 }
             })
             .collect(),
@@ -673,6 +740,8 @@ fn render_sidebar(ui: &AppWindow, s: &State) {
 fn render_this(ui: &AppWindow, s: &State) {
     let own = s.view.as_ref().filter(|(n, _)| *n == s.me).map(|(_, v)| v);
     let lines = wm::here_lines(&s.devices, &s.here, own, s.now);
+    // Each line opens to its devices by name and the rules behind it.
+    let sources = |cap: &str| wm::here_sources(&s.devices, s.access.rules.as_deref(), &s.me, cap);
     ui.set_here_lines(list(
         lines
             .iter()
@@ -691,11 +760,17 @@ fn render_this(ui: &AppWindow, s: &State) {
                     // A never on this device is not readable yet (#964,
                     // step 4): every line is allowed.
                     allowed: true,
+                    holders: format!("Who: {}", sources(&l.cap).0.join(", ")).into(),
+                    rules: list(sources(&l.cap).1.into_iter().map(|(key, text)| HereRule { key: key.into(), text: text.into() }).collect()),
+                    rules_read: s.access.rules.is_some(),
                 }
             })
             .collect(),
     ));
     ui.set_allowed_live(false);
+    let (exit, exit_line) = wm::exit_in_use(s.status.pointer("/l3/exits")).unwrap_or_default();
+    ui.set_here_exit(exit.into());
+    ui.set_here_exit_line(exit_line.into());
     sync(ui.get_here_recent(), wm::recent(&s.status, &s.here, None, 3).iter().map(fact).collect(), |m| ui.set_here_recent(m));
     sync(ui.get_activity(), wm::recent(&s.status, &s.here, None, 20).iter().map(fact).collect(), |m| ui.set_activity(m));
 }
@@ -703,6 +778,9 @@ fn render_this(ui: &AppWindow, s: &State) {
 fn render_device(ui: &AppWindow, s: &State) {
     let Some(d) = s.device(&s.sel).cloned() else { return };
     let person = !wm::is_mine(&d);
+    // Forget, where the CLI offers it (`canForget`), and what it does.
+    ui.set_device_can_forget(d.can_forget);
+    ui.set_forget_line(wm::forget_confirm_line(&d.shown()).into());
     let off = d.online != Some(true);
     let view = s.view.as_ref().filter(|(n, _)| *n == d.name).map(|(_, v)| v);
     let theirs = view.and_then(|v| wm::their_caps(v, &s.me));
@@ -711,7 +789,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     // own view (#964), else `devices --json` membership. Never the join keys
     // it used: a device can leave a group its key named.
     let groups = match s.access.groups.as_deref() {
-        Some(all) => tunlion_desktop_common::access::groups_of(all, &d.name).join(", "),
+        Some(all) => tunlion_desktop_common::access::groups_of(all, &access_ui::rules_name(s, &d.name)).join(", "),
         None => view.map(wm::view_groups).filter(|g| !g.is_empty()).unwrap_or_else(|| d.groups.join(", ")),
     };
     ui.set_device(device_item(&d, s.now));
@@ -783,7 +861,7 @@ fn render_device(ui: &AppWindow, s: &State) {
         (2, ux::cant_yet(ux::Verb::Shell { as_root: false }, &d.shown()), String::new())
     } else {
         // A name with hidden characters is never printed as a command.
-        (3, format!("Open a shell starts {terminal} with"), if d.mark.is_some() { String::new() } else { format!("tunlion shell {}", d.name) })
+        (3, format!("Open a shell starts {terminal} with"), if d.mark.is_some() { String::new() } else { format!("tunlion shell {}", d.command_name()) })
     };
     ui.set_why_kind(kind);
     ui.set_why(why.into());
@@ -791,6 +869,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     // The plain lines, and a person's access with End now and Extend.
     let mut lines: Vec<PlainRow> = vec![];
     let mut grant_line = -1;
+    let extendable;
     let remote = s.preview.as_ref().and_then(|p| p.pointer(&format!("/grants_elsewhere/{}", d.name))).cloned();
     if let Some(g) = &remote {
         let until = g["until"].as_u64().unwrap_or(0);
@@ -807,17 +886,25 @@ fn render_device(ui: &AppWindow, s: &State) {
         lines.push(PlainRow { subj: d.shown().into(), obj: crate::lower_first(&s.here).into(), caps: "nothing".into(), extra: "".into(), chip: "".into() });
         lines.push(PlainRow { subj: s.here.clone().into(), obj: their_device.unwrap_or(d.shown()).into(), caps: "files".into(), extra: "".into(), chip: "".into() });
         ui.set_grant_remote(true);
+        extendable = true;
     } else {
         let p = wm::plain_lines(&d, &s.here, theirs.as_deref(), s.now);
-        if person && !d.caps.is_empty() && wm::first_end(&d).is_some() {
+        // End now and Extend are offered where the CLI said this device's
+        // access here is its own to end (`grants --json` `access`, the one
+        // decision); before grants are read, the line shows them waiting.
+        let own = s.grants.as_deref().map(|all| common::grants::of_device(all, &d.key));
+        extendable = own.as_ref().is_some_and(|g| g.iter().any(|g| g.access.as_ref().is_some_and(|a| a.extends_to.is_some())));
+        if person && !d.caps.is_empty() && own.as_ref().map_or(wm::first_end(&d).is_some(), |g| !g.is_empty()) {
             grant_line = 0;
         }
         lines.extend(p.iter().map(plain_row));
+        // "ended" is the CLI's: its rows of this device's own grants here
+        // (by key), never a memory of the window's own.
         if d.caps.is_empty()
-            && let Some(t) = s.ended.get(&d.name)
+            && let Some(when) = s.grants.as_deref().and_then(|all| common::grants::ended(all, &d.key))
             && let Some(l) = lines.first_mut()
         {
-            l.extra = format!("ended {}", wm::local(*t, "%H:%M")).into();
+            l.extra = when.map_or_else(|| "ended".to_string(), |t| format!("ended {}", wm::local(t, "%H:%M"))).into();
         }
         if person
             && let Some(dev) = their_device
@@ -829,11 +916,20 @@ fn render_device(ui: &AppWindow, s: &State) {
     }
     ui.set_device_lines(list(lines));
     ui.set_grant_line(grant_line);
+    ui.set_grant_extend(extendable || s.grants.is_none());
     ui.set_grants_live(s.grants.is_some());
     ui.set_grant_busy(s.grant_busy);
     let paused = view.is_some_and(|v| v["outsiders_paused"].as_bool() == Some(true));
+    // Offline: when it was last seen, why if a failure is known, and one
+    // step to take.
+    let offline = off.then(|| wm::offline_facts(&d, &s.here, person, s.now));
+    ui.set_offline_why(offline.as_ref().map(|f| f.why.clone()).unwrap_or_default().into());
+    ui.set_offline_known(offline.as_ref().is_some_and(|f| f.known));
+    ui.set_offline_next(offline.as_ref().map(|f| f.next.clone()).unwrap_or_default().into());
     ui.set_reach(
-        if person && !off {
+        if let Some(f) = &offline {
+            f.seen.clone()
+        } else if person && !off {
             match d.route.as_deref() {
                 Some("relay") => format!("{} is online through the relay: it works, but slower.", d.shown()),
                 _ => format!("{} is reachable directly.", d.shown()),
@@ -847,9 +943,9 @@ fn render_device(ui: &AppWindow, s: &State) {
     ui.set_check(ck);
     ui.set_check_text(text.into());
     sync(ui.get_device_recent(), wm::recent(&s.status, &s.here, Some(&d.name), 3).iter().map(fact).collect(), |m| ui.set_device_recent(m));
-    sync(ui.get_device_facts(), wm::facts(&d, &groups, s.now).iter().map(fact).collect(), |m| ui.set_device_facts(m));
+    sync(ui.get_device_facts(), wm::facts(&d, s.now).iter().map(fact).collect(), |m| ui.set_device_facts(m));
     // No command to copy for a name with hidden characters.
-    let cmds = if d.mark.is_some() { vec![] } else { wm::device_commands(&d.name, person) };
+    let cmds = if d.mark.is_some() { vec![] } else { wm::device_commands(d.command_name(), person) };
     ui.set_menu_cmds(list(cmds.into_iter().map(SharedString::from).collect()));
     // The request pinned on top, from Details: the card itself answers it
     // (the copy-paste command line is gone, owner decision 4).
@@ -923,6 +1019,8 @@ fn render_settings(ui: &AppWindow, s: &State) {
     ui.set_set_name(v("name").map(|x| x.value.clone()).unwrap_or_else(|| s.me.clone()).into());
     ui.set_set_drop(v("drop-dir").map(|x| wm::home_short(&x.value, s.home.as_deref())).unwrap_or_default().into());
     ui.set_set_unpack(v("auto-extract").is_some_and(|x| x.value == "on"));
+    ui.set_set_telemetry(v("telemetry").is_some_and(|x| x.value == "on"));
+    ui.set_stun_list(list(v("stun").map(|x| wm::stun_items(&x.value)).unwrap_or_default().into_iter().map(slint::SharedString::from).collect()));
     let relay = v("relay");
     let choices: Vec<String> = relay.map(|r| r.choices.clone()).unwrap_or_default();
     ui.set_relay_choices(list(choices.iter().map(|c| Choice { value: c.into(), label: wm::relay_word(c).into() }).collect()));
@@ -946,6 +1044,15 @@ fn render_settings(ui: &AppWindow, s: &State) {
             .collect(),
     ));
     ui.set_auto_accept(auto.and_then(|a| auto_choices.iter().position(|c| *c == a.value)).unwrap_or(0) as i32);
+    // The exit node: the routers this device holds an exit route through
+    // (`l3.exits` of `status --json`), and the setting's value.
+    let exit = v(wm::EXIT_NODE);
+    let exits = s.status.pointer("/l3/exits");
+    ui.set_exit_live(exit.is_some() || exits.is_some());
+    let pick = wm::exit_pick(exits, exit.map(|x| x.value.as_str()));
+    ui.set_exit_choices(list(pick.choices.iter().map(|(v, l)| Choice { value: v.into(), label: l.into() }).collect()));
+    ui.set_set_exit(pick.picked as i32);
+    ui.set_exit_sub(pick.sub.into());
     // Open a shell in (Q4): a render shows a fixed list, not this machine's.
     let terms = if s.preview.is_some() { wm::terminal_choices(os_key(), |t| t == "Terminal" || t == "gnome-terminal") } else { wm::terminal_choices(os_key(), terminal_here) };
     let picked = if s.preview.is_some() { String::new() } else { common::prefs().terminal.unwrap_or_default() };
@@ -978,24 +1085,130 @@ fn render(ui: &AppWindow, s: &State) {
     ui.set_me_lock_busy(s.lock_busy.as_ref().is_some_and(Option::is_none));
     render_settings(ui, s);
     access_ui::render(ui, s);
+    render_open(ui, s);
 }
 
-/// One read of what the window shows (None: that verb did not answer).
+/// Let someone in's open list: this window's code, the invitations and the
+/// join keys still open, each with what ends it (wm::open_items).
+fn render_open(ui: &AppWindow, s: &State) {
+    let devices = serde_json::json!({"data": {"invitations": s.invitations}});
+    let code = s.code_shown.as_ref().map(|(c, t)| (c.as_str(), *t));
+    let items = wm::open_items(code, Some(&devices), s.keys.as_ref(), s.now.max(common::now_secs()));
+    ui.set_open_items(list(items.into_iter().map(|o| OpenRow { key: o.key.into(), what: o.what.into(), sub: o.sub.into(), action: o.action.into() }).collect()));
+    ui.set_open_busy(s.open_busy);
+}
+
+/// End one open code, invitation or key: Cancel the code this window shows,
+/// withdraw an invitation (`add --withdraw ID --yes --json`), or revoke a
+/// join key (`join-key revoke ID --json`, the owner's proof asked by the
+/// CLI or the phone, as making it was).
+fn open_act(c: &Ctx, key: &str) {
+    if c.st.borrow().open_busy {
+        return;
+    }
+    if key == "code" {
+        if let Some(j) = c.st.borrow().code.as_ref() {
+            j.stop();
+        }
+        return;
+    }
+    if let Some(id) = key.strip_prefix("inv:") {
+        let Some(argv) = wm::withdraw_args(id) else { return };
+        c.st.borrow_mut().open_busy = true;
+        c.run(argv, move |c, r| {
+            c.st.borrow_mut().open_busy = false;
+            match r {
+                common::DaemonReply::Answered(_) => {
+                    c.say(1, "Invitation withdrawn: nobody can use it now.");
+                    c.load(false, false, false);
+                }
+                common::DaemonReply::Refused(common::Exited { out: said, .. }) => c.say(2, format!("Not withdrawn: {}", wm::failure(&said))),
+                common::DaemonReply::NoAnswer(_) => c.say(2, "Couldn't confirm the withdrawal; tunlion devices lists what is still open."),
+            }
+        });
+        return;
+    }
+    if let Some(id) = key.strip_prefix("key:") {
+        let Some(argv) = wm::revoke_key_args(id) else { return };
+        if c.st.borrow().proof.is_some() {
+            return;
+        }
+        c.st.borrow_mut().open_busy = true;
+        start_proof(c, ProofFor::KeyRevoke { argv, key_id: id.to_string() }, false);
+        if c.st.borrow().proof.is_none() {
+            c.st.borrow_mut().open_busy = false;
+        }
+    }
+}
+
+/// Where the grant buttons would be, when the CLI has no `grants`: the
+/// requests page's Ending soon, and a device's page.
+const GRANTS_MISSING: &str = "Extending access from the window arrives with access grants on this device.";
+const GRANTS_MISSING_DEVICE: &str = "Ending and extending access from the window arrive with access grants on this device.";
+
+/// How a read of one verb ended: its answer, its refusal, or no answer.
+type Got = common::DaemonReply<Value>;
+
+/// The parts of a read, each applied on its own ([`State::fresh`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Me,
+    Devices,
+    Requests,
+    Status,
+    Settings,
+    Fleet,
+    View,
+    Grants,
+    Access,
+}
+
+/// Per part, the number of the newest read that answered it.
+#[derive(Debug, Default)]
+struct Applied {
+    me: u64,
+    devices: u64,
+    requests: u64,
+    status: u64,
+    settings: u64,
+    fleet: u64,
+    view: u64,
+    grants: u64,
+    access: u64,
+}
+
+impl Applied {
+    fn of(&mut self, part: Part) -> &mut u64 {
+        match part {
+            Part::Me => &mut self.me,
+            Part::Devices => &mut self.devices,
+            Part::Requests => &mut self.requests,
+            Part::Status => &mut self.status,
+            Part::Settings => &mut self.settings,
+            Part::Fleet => &mut self.fleet,
+            Part::View => &mut self.view,
+            Part::Grants => &mut self.grants,
+            Part::Access => &mut self.access,
+        }
+    }
+}
+
+/// One read of what the window shows. The outer `Option`: the verb was
+/// not asked this time.
 struct Read {
     me: Option<String>,
-    devices: Option<Value>,
-    requests: Option<Value>,
-    status: Option<Value>,
-    settings: Option<Value>,
-    owner: Option<Option<Value>>,
-    pending: Option<Value>,
-    keys: Option<Value>,
-    /// `grants --json` (#1002), when asked: Some(None) where the CLI has no
-    /// such command.
-    grants: Option<Option<Value>>,
-    view: Option<(String, Option<Value>)>,
-    /// `rules --json` and `groups --json`, when asked.
-    access: Option<(Option<Value>, Option<Value>)>,
+    devices: Got,
+    requests: Got,
+    status: Got,
+    settings: Option<Got>,
+    owner: Option<Got>,
+    pending: Option<Got>,
+    keys: Option<Got>,
+    /// `grants --json` (#1002), when asked.
+    grants: Option<Got>,
+    view: Option<(String, Got)>,
+    /// `rules --json`, `groups --json` and `pending list --json`, when asked.
+    access: Option<access_ui::Reads>,
 }
 
 struct Want {
@@ -1008,57 +1221,84 @@ struct Want {
 }
 
 fn read(w: Want) -> Read {
-    let fleet = w.fleet;
-    Read {
-        me: if w.me { crate::read_me() } else { None },
-        devices: common::run_json(&bridge::devices::ARGV, READ),
-        requests: common::run_json(&["requests", "--json"], READ),
-        status: common::run_json(&["status", "--json"], READ),
-        settings: if w.settings { common::run_json(&["set", "--json"], READ).filter(Value::is_array) } else { None },
+    // Each read is its own `tunlion` process. They run at once: the window
+    // has its data after the slowest one, not after their sum (on a Mac each
+    // process start is a large part of a read, and the first read is nine).
+    std::thread::scope(|sc| {
+        let run = |argv: &'static [&'static str]| sc.spawn(move || common::run_json(argv, READ));
+        let me = w.me.then(|| sc.spawn(crate::read_me));
+        let devices = run(&bridge::devices::ARGV);
+        let requests = run(&["requests", "--json"]);
+        // `status --json` says a daemon that is down with `ok: false` and
+        // its fields: the document is the answer.
+        let status = sc.spawn(|| common::run_json_document(&["status", "--json"], READ));
+        let settings = w.settings.then(|| run(&["set", "--json"]));
         // `owner list` fails where there is no owner store: no Fleet here.
-        owner: fleet.then(|| common::run_json(&["owner", "list", "--json"], READ).filter(|v| v["ok"] != false)),
-        pending: if fleet { common::run_json(&["pending", "list", "--json"], READ) } else { None },
-        keys: if fleet { common::run_json(&["join-keys", "--json"], READ) } else { None },
-        grants: w.grants.then(|| common::run_json(&["grants", "--json"], READ).filter(|v| v["ok"] == true)),
+        let owner = w.fleet.then(|| run(&["owner", "list", "--json"]));
+        let pending = w.fleet.then(|| run(&["pending", "list", "--json"]));
+        let keys = w.fleet.then(|| run(&["join-keys", "--json"]));
+        let grants = w.grants.then(|| run(&["grants", "--json"]));
         // #964's view of one device; where the CLI has none, nothing.
-        view: w.view.map(|n| {
-            let v = common::run_json(&["devices", &n, "--json"], READ).filter(|v| v.get("lines").is_some());
-            (n, v)
-        }),
-        access: w.access.then(access_ui::read),
-    }
+        let view = w.view.map(|n| {
+            let a = n.clone();
+            (n, sc.spawn(move || common::run_json(&["devices", &a, "--json"], READ)))
+        });
+        let access = w.access.then(|| sc.spawn(access_ui::read));
+        // A read whose thread died is a read with no answer.
+        let got = |h: std::thread::ScopedJoinHandle<'_, Got>| h.join().unwrap_or(common::DaemonReply::NoAnswer(common::NoAnswer::Mismatch));
+        Read {
+            me: me.and_then(|h| h.join().ok().flatten()),
+            devices: got(devices),
+            requests: got(requests),
+            status: got(status),
+            settings: settings.map(got),
+            owner: owner.map(got),
+            pending: pending.map(got),
+            keys: keys.map(got),
+            grants: grants.map(got),
+            view: view.map(|(n, h)| (n, got(h))),
+            access: access.and_then(|h| h.join().ok()),
+        }
+    })
 }
 
 fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     let mut s = st.borrow_mut();
-    if !s.fresh(generation) {
-        return;
-    }
     let first = s.report.is_none();
     let mut changed = false;
     s.now = common::now_secs();
-    if let Some(me) = r.me {
+    if let Some(me) = r.me.filter(|_| s.fresh(Part::Me, generation)) {
         s.me = me;
     }
     match r.devices {
-        Some(v) => {
+        // A failed read says so only when no newer read answered; an
+        // answer only when no newer read already gave one.
+        common::DaemonReply::Refused(_) | common::DaemonReply::NoAnswer(_) if !s.newest(Part::Devices, generation) => {}
+        common::DaemonReply::Answered(_) if !s.fresh(Part::Devices, generation) => {}
+        common::DaemonReply::Answered(v) => {
             s.devices = wm::devices(&v);
-            // "ended HH:MM" lasts while the device holds nothing here: once
-            // it holds something again, a later end is not that one.
-            let holding: Vec<String> = s.devices.iter().filter(|d| !d.caps.is_empty()).map(|d| d.name.clone()).collect();
-            s.ended.retain(|n, _| !holding.contains(n));
+            s.invitations = v.pointer("/data/invitations").cloned().unwrap_or(Value::Null);
             s.read_failed = None;
             s.read_at = s.now;
             s.leave_gone_page();
         }
-        None => s.read_failed = Some(format!("tunlion did not answer in {} s.", READ.as_secs())),
+        common::DaemonReply::Refused(why) => s.read_failed = Some(format!("{}.", why.trim_end_matches('.'))),
+        common::DaemonReply::NoAnswer(common::NoAnswer::TimedOut) => s.read_failed = Some(format!("tunlion did not answer in {} s.", READ.as_secs())),
+        common::DaemonReply::NoAnswer(n) => s.read_failed = Some(format!("{n}.")),
     }
-    if let Some(v) = r.status {
-        s.running = wm::running(&v);
-        s.status = v;
+    // A status that did not answer keeps the last one read; `read_failed`
+    // (from the devices read) says tunlion is not answering.
+    match r.status {
+        common::DaemonReply::Answered(v) if s.fresh(Part::Status, generation) => {
+            s.running = wm::running(&v);
+            s.status = v;
+        }
+        common::DaemonReply::Answered(_) | common::DaemonReply::Refused(_) | common::DaemonReply::NoAnswer(_) => {}
     }
     match r.requests {
-        Some(raw) => {
+        common::DaemonReply::Refused(_) | common::DaemonReply::NoAnswer(_) if !s.newest(Part::Requests, generation) => {}
+        common::DaemonReply::Answered(_) if !s.fresh(Part::Requests, generation) => {}
+        common::DaemonReply::Answered(raw) => {
             s.asks_mine = bridge::owner_ask::rows(&raw);
             s.phone_ok = bridge::owner_ask::phone_offered(&raw);
             let signed = wm::signed_requests(&raw);
@@ -1071,7 +1311,7 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
             }
             s.requests_failed = false;
         }
-        None => s.requests_failed = true,
+        common::DaemonReply::Refused(_) | common::DaemonReply::NoAnswer(_) => s.requests_failed = true,
     }
     // Answered asks leave after a minute; each row's own item goes, so the
     // others keep theirs (and focus).
@@ -1094,22 +1334,62 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
             }
         }
     }
-    if let Some(v) = r.settings {
-        s.settings = wm::settings(&v);
+    // Settings that did not answer keep the ones shown.
+    if let Some(common::DaemonReply::Answered(v)) = r.settings.as_ref().map(Got::as_ref)
+        && v.is_array()
+        && s.fresh(Part::Settings, generation)
+    {
+        s.settings = wm::settings(v);
     }
-    if let Some(owner) = r.owner {
+    // The Fleet reads. `owner list` refuses where there is no owner store:
+    // that refusal is "no Fleet here". One that did not answer changes
+    // nothing shown.
+    let answered = |g: &Option<Got>| match g {
+        Some(common::DaemonReply::Answered(v)) => Some(v.clone()),
+        Some(common::DaemonReply::Refused(_) | common::DaemonReply::NoAnswer(_)) | None => None,
+    };
+    let owner = match &r.owner {
+        Some(common::DaemonReply::Answered(v)) if v["ok"] != false => Some(Some(v.clone())),
+        Some(common::DaemonReply::Answered(_) | common::DaemonReply::Refused(_)) => Some(None),
+        Some(common::DaemonReply::NoAnswer(_)) | None => None,
+    };
+    if let Some(owner) = owner.filter(|_| s.fresh(Part::Fleet, generation)) {
+        s.keys = answered(&r.keys);
         let here = s.here.clone();
-        s.fleet = wm::fleet(owner.as_ref(), r.pending.as_ref(), r.keys.as_ref(), &here);
+        s.fleet = wm::fleet(owner.as_ref(), answered(&r.pending).as_ref(), answered(&r.keys).as_ref(), &here);
         s.leave_fleet_page();
     }
-    if let Some((n, v)) = r.view {
-        s.view = v.map(|v| (n, v));
+    // #964's view of one device: where the CLI has none (it refused, or
+    // its answer has no lines), none is shown; no answer keeps the last.
+    match r.view {
+        Some((_, common::DaemonReply::NoAnswer(_))) | None => {}
+        Some(_) if !s.fresh(Part::View, generation) => {}
+        Some((n, common::DaemonReply::Answered(v))) if v.get("lines").is_some() => s.view = Some((n, v)),
+        Some((_, common::DaemonReply::Answered(_) | common::DaemonReply::Refused(_))) => s.view = None,
     }
-    if let Some(g) = r.grants {
-        s.grants = g.as_ref().and_then(common::grants::parse);
+    // The grants: a CLI with no `grants` refuses (or answers no list);
+    // one that did not answer says so where the buttons would be, unless a
+    // newer read answered.
+    match r.grants {
+        None => {}
+        Some(common::DaemonReply::NoAnswer(n)) => {
+            if s.newest(Part::Grants, generation) {
+                s.grants = None;
+                s.grants_unread = Some(format!("This device's grants couldn't be read: {n}."));
+            }
+        }
+        Some(_) if !s.fresh(Part::Grants, generation) => {}
+        Some(common::DaemonReply::Answered(v)) => {
+            s.grants = common::grants::parse(&v);
+            s.grants_unread = None;
+        }
+        Some(common::DaemonReply::Refused(_)) => {
+            s.grants = None;
+            s.grants_unread = None;
+        }
     }
-    if let Some((rules, groups)) = r.access {
-        access_ui::apply(&mut s, rules, groups);
+    if let Some(reads) = r.access.filter(|_| s.fresh(Part::Access, generation)) {
+        access_ui::apply(&mut s, reads);
     }
     // A read that moved a card holds presses briefly, so a click aimed at
     // the row that was there never answers the one that replaced it.
@@ -1183,19 +1463,21 @@ impl Ctx {
 
     /// Run one CLI verb off the UI thread, then say what it said and read
     /// again.
-    fn run(&self, argv: Vec<String>, done: impl Fn(&Ctx, Option<(i32, String)>) + 'static) {
+    fn run(&self, argv: Vec<String>, done: impl Fn(&Ctx, common::Ran) + 'static) {
         self.run_for(argv, Duration::from_secs(20), done)
     }
 
     /// `run`, waiting at most `limit` for the verb.
-    fn run_for(&self, argv: Vec<String>, limit: Duration, done: impl Fn(&Ctx, Option<(i32, String)>) + 'static) {
+    fn run_for(&self, argv: Vec<String>, limit: Duration, done: impl Fn(&Ctx, common::Ran) + 'static) {
         let generation = self.st.borrow_mut().begin();
         let c = self.clone();
         crate::off_thread(
             move || {
                 let a: Vec<&str> = argv.iter().map(String::as_str).collect();
                 let r = common::run_cli_said(&a, limit);
-                (r, read(Want { me: false, settings: true, fleet: false, grants: false, view: None, access: false }))
+                // `me` too: a change can be this device's name, and the
+                // window shows the name the CLI answers after it.
+                (r, read(Want { me: true, settings: true, fleet: false, grants: false, view: None, access: false }))
             },
             move |out| {
                 let Some(ui) = c.ui.upgrade() else { return };
@@ -1204,16 +1486,17 @@ impl Ctx {
                         done(&c, r);
                         apply(&ui, &c.st, generation, fresh);
                     }
-                    None => done(&c, None),
+                    // The worker died before it could say how the run ended.
+                    None => done(&c, common::DaemonReply::NoAnswer(common::NoAnswer::Mismatch)),
                 }
             },
         );
     }
 
-    /// Run grant and revoke steps in order, off the UI thread, stopping at
-    /// the first that did not happen; then read again (with the grants) and
-    /// report. One at a time: a second press while one runs does nothing.
-    fn grant_steps(&self, steps: Vec<Vec<String>>, done: impl Fn(&Ctx, common::grants::Outcome) + 'static) {
+    /// Run one CLI access action (`grants end|extend|restore`), off the UI
+    /// thread; then read again (with the grants) and report what the CLI
+    /// said. One at a time: a second press while one runs does nothing.
+    fn access_action(&self, argv: Vec<String>, done: impl Fn(&Ctx, common::grants::Outcome, Option<common::grants::Done>) + 'static) {
         {
             let mut s = self.st.borrow_mut();
             if s.grant_busy {
@@ -1229,25 +1512,23 @@ impl Ctx {
         let c = self.clone();
         crate::off_thread(
             move || {
-                let mut last = common::grants::Outcome::Signed;
-                for a in &steps {
-                    let argv: Vec<&str> = a.iter().map(String::as_str).collect();
-                    let r = common::run_cli_said(&argv, Duration::from_secs(20));
-                    last = common::grants::outcome(r.as_ref().map(|x| x.0), r.as_ref().map(|x| x.1.as_str()).unwrap_or_default());
-                    if last != common::grants::Outcome::Signed {
-                        break;
-                    }
-                }
-                (last, read(Want { me: false, settings: false, fleet: false, grants: true, view: None, access: false }))
+                let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let ran = common::run_cli_said(&a, Duration::from_secs(20));
+                let outcome = common::grants::outcome(&ran);
+                let answer = match (&outcome, &ran) {
+                    (common::grants::Outcome::Signed, common::DaemonReply::Answered(said)) => common::grants::done(said),
+                    _ => None,
+                };
+                (outcome, answer, read(Want { me: false, settings: false, fleet: false, grants: true, view: None, access: false }))
             },
             move |out| {
                 c.st.borrow_mut().grant_busy = false;
                 let Some(ui) = c.ui.upgrade() else { return };
                 ui.set_grant_busy(false);
                 match out {
-                    Some((r, fresh)) => {
+                    Some((r, answer, fresh)) => {
                         apply(&ui, &c.st, generation, fresh);
-                        done(&c, r);
+                        done(&c, r, answer);
                         render(&ui, &c.st.borrow());
                     }
                     None => c.say(2, "The change stopped unexpectedly; `tunlion grants` shows what holds."),
@@ -1258,6 +1539,19 @@ impl Ctx {
 
     fn select(&self, sel: &str) {
         let Some(ui) = self.ui.upgrade() else { return };
+        if self.st.borrow().sel != sel {
+            access_ui::left_page(self);
+            // A join key is shown once: leaving the page ends its showing.
+            if self.st.borrow().sel == "letin" && ui.get_sheet() == "keyshow" {
+                ui.set_sheet("key".into());
+            }
+        }
+        // Let someone in always shows a path: the first, unless one is open.
+        if sel == "letin" && !letin_state(&ui.get_sheet()) {
+            ui.set_make_kind(0);
+            ui.set_make_name("".into());
+            ui.set_sheet("make".into());
+        }
         {
             let mut s = self.st.borrow_mut();
             s.sel = sel.to_string();
@@ -1269,6 +1563,7 @@ impl Ctx {
         ui.set_menu_open(false);
         ui.set_details_open(false);
         ui.set_lock_confirm(false);
+        ui.set_forget_confirm(false);
         ui.set_grant_step(0);
         ui.set_grant_done("".into());
         ui.set_send(0);
@@ -1325,20 +1620,89 @@ fn open_sheet(c: &Ctx, sheet: &str, entry: &str) {
     }
 }
 
-/// Open Make a code, for `kind` (0 a device of mine, 1 a person), with an
-/// empty name and `note` above the form ("" for none).
-fn open_make(c: &Ctx, kind: i32, note: &str) {
-    if let Some(ui) = c.ui.upgrade() {
-        ui.set_make_kind(kind);
-        ui.set_make_name("".into());
-        ui.set_make_note(note.into());
+/// The page states of Let someone in, by path: its form first.
+const PATH_FORMS: [&str; 4] = ["make", "key", "sheet", "asks"];
+
+/// Is `sheet` one of Let someone in's page states (not a sheet over the
+/// window)?
+fn letin_state(sheet: &str) -> bool {
+    matches!(sheet, "make" | "making" | "mcode" | "mconfirm" | "msign" | "mdone" | "key" | "keymaking" | "keyshow" | "sheet" | "asks")
+}
+
+/// Open Let someone in on `path` (0 my own new device, 1 a join key, 2
+/// another person, 3 asks later), or where it was (None). A code or a key
+/// being made keeps its place: it is not left by picking another path.
+fn open_letin(c: &Ctx, path: Option<i32>) {
+    let Some(ui) = c.ui.upgrade() else { return };
+    let busy = c.st.borrow().code.is_some() || matches!(c.st.borrow().proof.as_ref().map(|p| &p.what), Some(ProofFor::Key { .. }));
+    let fleet = c.st.borrow().fleet.here;
+    let form = match path {
+        _ if busy => None,
+        // A join key only where the owner key is (the path is not shown).
+        Some(1) if !fleet => None,
+        Some(p) => usize::try_from(p).ok().and_then(|p| PATH_FORMS.get(p)).copied(),
+        None => None,
+    };
+    if let Some(f) = form {
+        if f == "make" {
+            ui.set_make_kind(0);
+            ui.set_make_name("".into());
+        }
+        if f == "sheet" {
+            ui.set_make_kind(1);
+        }
+        ui.set_menu_open(false);
+        ui.set_sheet(f.into());
     }
-    open_sheet(c, "make", "");
+    if c.st.borrow().sel != "letin" {
+        c.select("letin");
+    }
 }
 
 /// Make a code: run `tunlion add --via code --json` and show the code from
 /// its first line; then wait for its result. The CLI mints the words.
 fn make_code(c: &Ctx, kind: i32, name: String) {
+    let Some(ui) = c.ui.upgrade() else { return };
+    // My own new device only: a person's code is Another person's plan
+    // (invite_code), with its access and length; there is no second way.
+    if kind != 0 {
+        return;
+    }
+    // The argv of the plan whose sentence the page shows; with none, that
+    // sentence says why (a name that is not plain, or the CLI's refusal).
+    let plan = wm::own_plan(&name, c.st.borrow().fleet.own_refused.as_deref());
+    let Some(argv) = plan.argv else {
+        if c.st.borrow().code.is_none() {
+            ui.set_make_tone(2);
+            ui.set_make_line(plan.line.into());
+            ui.set_sheet("mdone".into());
+        }
+        return;
+    };
+    ui.set_make_gets("".into());
+    run_code(c, argv, name);
+}
+
+/// Another person > Show code: the code, made for a person with the access
+/// and length picked (the plan whose sentence the page shows); the page
+/// then says what they get.
+fn invite_code(c: &Ctx, mask: i32, len: i32) {
+    let Some(ui) = c.ui.upgrade() else { return };
+    let here = c.st.borrow().here.clone();
+    let Some(argv) = wm::invite_plan(mask, len, &here).argv else { return };
+    ui.set_make_kind(1);
+    ui.set_make_name("".into());
+    ui.set_make_gets(wm::invite_gets(mask, len, &here).into());
+    run_code(c, argv, String::new());
+}
+
+/// Another person's boxes as one mask: 1 files, 2 folders, 4 shell.
+fn invite_mask(ui: &AppWindow) -> i32 {
+    i32::from(ui.get_invite_files()) | i32::from(ui.get_invite_folders()) << 1 | i32::from(ui.get_invite_shell()) << 2
+}
+
+/// Run a code's `tunlion add ... --via code --json` (`argv`) for `name`.
+fn run_code(c: &Ctx, argv: Vec<String>, name: String) {
     let Some(ui) = c.ui.upgrade() else { return };
     if c.st.borrow().code.is_some() {
         return;
@@ -1347,9 +1711,6 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
         ui.set_make_tone(tone);
         ui.set_make_line(line.into());
         ui.set_sheet("mdone".into());
-    };
-    let Some(argv) = wm::code_args(kind, &name) else {
-        return done(2, "Use a plain name: letters and numbers, not starting with -.".into());
     };
     let a: Vec<&str> = argv.iter().map(String::as_str).collect();
     let mut cmd = common::cli_command(&a);
@@ -1363,8 +1724,13 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
         let _ = child.wait();
         return done(2, "No code was made: no output from tunlion.".into());
     };
-    let stdin = child.stdin.take();
-    let job = CodeJob { child: std::sync::Arc::new(std::sync::Mutex::new(Some(child))), cancelled: Default::default(), _stdin: stdin };
+    let mut stdin = child.stdin.take();
+    // A person is here: the command may ask them (its `confirm` event).
+    if let Some(i) = stdin.as_mut() {
+        use std::io::Write;
+        let _ = writeln!(i, "{}", wm::PERSON_HERE).and_then(|()| i.flush());
+    }
+    let job = CodeJob { child: std::sync::Arc::new(std::sync::Mutex::new(Some(child))), cancelled: Default::default(), stdin };
     let (slot, cancelled) = (job.child.clone(), job.cancelled.clone());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -1375,8 +1741,15 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
                 wm::CodeLine::Code(code) => {
                     let _ = tx.send(CodeMsg::Code(code));
                 }
+                wm::CodeLine::Confirm(q) => {
+                    let _ = tx.send(CodeMsg::Confirm(q));
+                }
                 wm::CodeLine::Result(v) => result = Some(v),
-                wm::CodeLine::Other => {}
+                wm::CodeLine::Other => {
+                    if let Some(asked) = bridge::owner_ask::asked_event(&line) {
+                        let _ = tx.send(CodeMsg::PhoneNumber(asked.number));
+                    }
+                }
             }
         }
         // Its output ended; wait for it to exit without taking it from the
@@ -1419,24 +1792,32 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
             match rx.try_recv() {
                 Ok(CodeMsg::Code(code)) => {
                     shown.set(true);
-                    // The QR waits for Show QR code; the code on screen is
-                    // kept out of screenshots and sharing, like a join key.
+                    // The CLI's code works for 10 minutes from when it shows.
+                    c2.st.borrow_mut().code_shown = Some((code.clone(), common::now_secs() + 600));
+                    render_open(&ui, &c2.st.borrow());
+                    // The QR waits for Show QR code. A pairing code is short
+                    // lived and often read out or shown over a screen
+                    // share: it stays visible to captures (wm::capture_protected).
                     ui.set_code_qr_shown(false);
-                    crate::keep_out_of_captures(ui.window(), true);
                     ui.set_code_qr(qr_image(&wm::code_link(&code)));
                     ui.set_sheet_code(code.into());
                     ui.set_sheet("mcode".into());
                 }
+                Ok(CodeMsg::Confirm(q)) => show_confirm(&ui, &q),
+                Ok(CodeMsg::PhoneNumber(n)) => ui.set_confirm_number(i32::from(n)),
                 Ok(CodeMsg::End { exit, result, cancelled }) => {
                     k.stop();
                     drop(c2.st.borrow_mut().code.take());
+                    c2.st.borrow_mut().code_shown = None;
+                    render_open(&ui, &c2.st.borrow());
                     let (tone, line) = wm::code_end(exit, result.as_ref(), cancelled, shown.get(), &ui.get_make_name());
+                    // Let someone in's code: what they got, as the code gave it.
+                    let line = wm::code_end_gets(tone, line, &ui.get_make_gets());
                     ui.set_make_tone(tone);
                     ui.set_make_line(line.into());
                     ui.set_sheet_code("".into());
                     ui.set_code_qr(slint::Image::default());
                     ui.set_code_qr_shown(false);
-                    crate::keep_out_of_captures(ui.window(), false);
                     ui.set_sheet("mdone".into());
                     if tone == 1 {
                         c2.load(false, false, false);
@@ -1455,6 +1836,32 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
     crate::keep(t);
 }
 
+/// "Is this one of your devices?": the CLI's question on the code's page,
+/// answered with Yes or No ([`answer_own`]).
+fn show_confirm(ui: &AppWindow, q: &wm::OwnConfirm) {
+    ui.set_confirm_ask(q.ask.as_str().into());
+    ui.set_confirm_name(q.name.as_str().into());
+    ui.set_confirm_key(q.key.as_str().into());
+    ui.set_confirm_compare(q.compare.as_str().into());
+    ui.set_confirm_number(0);
+    ui.set_confirm_yes(false);
+    ui.set_sheet("mconfirm".into());
+}
+
+/// The person's answer: to the command, once; then the owner key's proof
+/// (yes) or the pairing's end (no) shows while it finishes.
+fn answer_own(c: &Ctx, yes: bool) {
+    let Some(ui) = c.ui.upgrade() else { return };
+    if ui.get_sheet() != "mconfirm" {
+        return;
+    }
+    if c.st.borrow_mut().code.as_mut().map(|j| j.answer(yes)).is_none() {
+        return;
+    }
+    ui.set_confirm_yes(yes);
+    ui.set_sheet("msign".into());
+}
+
 /// I have a code: `tunlion join CODE`, then a fresh read.
 fn join_code(c: &Ctx, code: String) {
     let Some(ui) = c.ui.upgrade() else { return };
@@ -1469,9 +1876,9 @@ fn join_code(c: &Ctx, code: String) {
             ui.set_sheet("".into());
         }
         match r {
-            Some((0, _)) => c.say(1, "Joined with the code."),
-            Some((_, said)) => c.say(2, format!("Didn't join: {}", wm::failure(&said))),
-            None => c.say(2, "The join did not finish in 2 minutes; tunlion devices shows whether it did."),
+            common::DaemonReply::Answered(_) => c.say(1, "Joined with the code."),
+            common::DaemonReply::Refused(common::Exited { out: said, .. }) => c.say(2, format!("Didn't join: {}", wm::failure(&said))),
+            common::DaemonReply::NoAnswer(_) => c.say(2, "The join did not finish in 2 minutes; tunlion devices shows whether it did."),
         }
     });
 }
@@ -1490,13 +1897,13 @@ fn rename_device(c: &Ctx, new: String) {
     }
     let old_shown = c.st.borrow().device(&old).map(|d| d.shown()).unwrap_or_else(|| wm::safe_text(&old));
     c.say(3, format!("Renaming {old_shown}…"));
-    c.run(argv, move |c, r| match r {
-        Some((0, _)) => {
+    c.run_for(argv, OWNER_PROOF, move |c, r| match r {
+        common::DaemonReply::Answered(_) => {
             c.say(1, format!("Renamed {old_shown} to {new}."));
             c.select(&new);
         }
-        Some((_, said)) => c.say(2, format!("Not renamed: {}", wm::failure(&said))),
-        None => c.say(2, format!("Couldn't confirm the rename; tunlion devices shows {old_shown}'s name.")),
+        common::DaemonReply::Refused(common::Exited { out: said, .. }) => c.say(2, format!("Not renamed: {}", wm::failure(&said))),
+        common::DaemonReply::NoAnswer(_) => c.say(2, format!("Couldn't confirm the rename; tunlion devices shows {old_shown}'s name.")),
     });
 }
 
@@ -1602,7 +2009,12 @@ fn answer(c: &Ctx, key: i32, accept: bool) {
         move || {
             use common::answer::{Outcome, outcome, plan};
             let today = common::length::today_minutes(req.at);
-            let r = match plan(&req, crate::read_requests().as_ref(), common::now_secs(), today) {
+            // `plan` reads none as "the service didn't answer": nothing is done.
+            let fresh = match crate::read_requests() {
+                common::DaemonReply::Answered(r) => Some(r),
+                common::DaemonReply::Refused(_) | common::DaemonReply::NoAnswer(_) => None,
+            };
+            let r = match plan(&req, fresh.as_ref(), common::now_secs(), today) {
                 Ok(args) => {
                     let a: Vec<&str> = args.iter().map(String::as_str).collect();
                     outcome(&req, common::run_cli_said(&a, Duration::from_secs(20)))
@@ -1684,12 +2096,11 @@ fn make_key(c: &Ctx) {
     if group.is_empty() || c.st.borrow().join_key.is_some() {
         return;
     }
-    let lens = ["1d", "7d", "30d", "90d"];
-    let len = lens[(ui.get_key_len().max(0) as usize).min(lens.len() - 1)];
-    let temporary = ui.get_key_kind() == 0;
     let many = ui.get_key_many() == 0;
-    let argv = bridge::join_key::argv(&group, temporary, many, len);
-    if c.st.borrow().proof.is_some() {
+    // The plan whose sentence the page shows.
+    let Some(argv) = wm::key_plan(&group, ui.get_key_kind() == 0, many, ui.get_key_len()).argv else { return };
+    let way = wm::key_way(c.st.borrow().phone_ok, c.st.borrow().fleet.touchid);
+    if c.st.borrow().proof.is_some() || way == wm::KeyWay::Refused {
         return;
     }
     ui.set_key_error("".into());
@@ -1739,11 +2150,28 @@ fn cut_device(c: &Ctx, action: &'static str, name: String) {
     if c.st.borrow().proof.is_some() {
         return;
     }
-    if !c.st.borrow().device(&name).is_some_and(wm::is_mine) {
-        return;
-    }
+    let Some(shown) = c.st.borrow().device(&name).filter(|d| wm::is_mine(d)).map(|d| d.shown()) else { return };
     let argv = bridge::cut::argv(action, &name);
-    start_proof(c, ProofFor::Cut { action, argv, name }, false);
+    start_proof(c, ProofFor::Cut { action, argv, name, shown }, false);
+}
+
+/// Forget a device on this device: the CLI's own `devices forget`, once the
+/// window's one-line confirmation was answered, and only where the CLI
+/// offers it (`canForget`). The read after it drops the row.
+fn forget_device(c: &Ctx, name: String) {
+    let Some(shown) = c.st.borrow().device(&name).filter(|d| d.can_forget).map(|d| d.shown()) else { return };
+    if let Some(ui) = c.ui.upgrade() {
+        ui.set_forget_confirm(false);
+    }
+    c.say(3, "Working…");
+    c.run(wm::forget_argv(&name), move |c, r| match r {
+        common::DaemonReply::Answered(_) => {
+            c.select("this");
+            c.say(1, format!("{shown} is forgotten on this device."));
+        }
+        common::DaemonReply::Refused(common::Exited { out: said, .. }) => c.say(2, format!("{shown} is still here: {}", wm::said_line(&said))),
+        common::DaemonReply::NoAnswer(n) => c.say(2, format!("Couldn't confirm that {shown} was forgotten: {n}. Check tunlion devices.")),
+    });
 }
 
 /// The asking row: the ask the running action itself announced, in the
@@ -1752,6 +2180,7 @@ fn cut_device(c: &Ctx, action: &'static str, name: String) {
 /// can start one, and its number must never pass for this one's).
 fn render_phone(ui: &AppWindow, s: &State) {
     ui.set_phone_ok(s.phone_ok);
+    render_key(ui, s);
     let row = (!s.phone_for.is_empty()).then(|| bridge::owner_ask::mine(&s.asks_mine, s.phone_ask.as_ref())).flatten();
     let Some(r) = row else {
         ui.set_phone_for("".into());
@@ -1786,14 +2215,22 @@ fn render_phone(ui: &AppWindow, s: &State) {
     ui.set_phone_ways(list(ways));
 }
 
+/// Make a join key's line and button, before the click: what this device
+/// will ask, by the CLI's rule (wm::key_way); with nothing to ask, no button.
+fn render_key(ui: &AppWindow, s: &State) {
+    let way = wm::key_way(s.phone_ok, s.fleet.touchid);
+    ui.set_key_way(wm::key_way_line(way, s.mac).into());
+    ui.set_key_can_make(way != wm::KeyWay::Refused);
+}
+
 /// Run an owner action that may ask the phone (D9: `--json`, no proof): the
 /// CLI sends the ask and waits; the window reads the ask's state from
 /// `requests --json` every second until it ends.
 fn start_proof(c: &Ctx, what: ProofFor, skip_phone: bool) {
     let argv = match &what {
         ProofFor::Lock(d) => bridge::lockdown::off_argv(d.as_deref()),
-        ProofFor::Key { argv, .. } => argv.clone(),
-        ProofFor::Cut { argv, .. } => argv.clone(),
+        ProofFor::Key { argv, .. } | ProofFor::KeyRevoke { argv, .. } | ProofFor::Cut { argv, .. } => argv.clone(),
+        ProofFor::Access { steps } => steps.first().cloned().unwrap_or_default(),
     };
     let run = match bridge::owner_ask::ProofRun::start(&argv) {
         Ok(r) => r,
@@ -1824,7 +2261,10 @@ fn start_proof(c: &Ctx, what: ProofFor, skip_phone: bool) {
     }
     let t = Rc::new(slint::Timer::default());
     let (k, c2) = (t.clone(), c.clone());
-    t.start(slint::TimerMode::Repeated, Duration::from_millis(1000), move || {
+    // The run's end is noticed within a quarter second; its ask's state is
+    // read once a second.
+    let tick = std::cell::Cell::new(0u32);
+    t.start(slint::TimerMode::Repeated, Duration::from_millis(250), move || {
         if c2.ui.upgrade().is_none() {
             drop(c2.st.borrow_mut().proof.take());
             k.stop();
@@ -1835,7 +2275,10 @@ fn start_proof(c: &Ctx, what: ProofFor, skip_phone: bool) {
         if asked.is_some() {
             c2.st.borrow_mut().phone_ask = asked;
         }
-        read_asks(&c2);
+        tick.set(tick.get() + 1);
+        if tick.get() % 4 == 0 {
+            read_asks(&c2);
+        }
         if let Some(out) = ended {
             let p = c2.st.borrow_mut().proof.take();
             if let Some(p) = p {
@@ -1857,7 +2300,9 @@ fn read_asks(c: &Ctx) {
         move |v| {
             let mut s = c2.st.borrow_mut();
             s.asks_reading = false;
-            if let Some(Some(v)) = v {
+            // A read that did not answer keeps the asks shown; the next
+            // read asks again.
+            if let Some(common::DaemonReply::Answered(v)) = v {
                 s.asks_mine = bridge::owner_ask::rows(&v);
                 s.phone_ok = bridge::owner_ask::phone_offered(&v);
             }
@@ -1875,6 +2320,7 @@ fn read_asks(c: &Ctx) {
 fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)) {
     let asked = c.st.borrow().phone_ask.is_some();
     match what {
+        ProofFor::Access { steps } => access_ui::step_done(c, steps, code, said),
         ProofFor::Lock(device) => {
             c.st.borrow_mut().lock_busy = None;
             // `device` is the row's key (the whole name, for argv only); the
@@ -1897,7 +2343,9 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
                 bridge::lockdown::Off::Unknown => c.say(2, format!("Couldn't confirm that lockdown went off on {name}; check tunlion devices.")),
             }
         }
-        ProofFor::Cut { action, name, .. } => {
+        // Said by the device's shown name: after a removal its row can carry
+        // only its key name, and "key 9b25 0fdc is removed." named nothing.
+        ProofFor::Cut { action, shown: name, .. } => {
             use bridge::cut::Outcome;
             match bridge::cut::outcome(action, &name, Some((code.unwrap_or(-1), said))) {
                 Outcome::Frozen(line) | Outcome::Removed(line) => {
@@ -1910,7 +2358,21 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
                 _ => {}
             }
         }
-        ProofFor::Key { group, many, .. } => {
+        ProofFor::KeyRevoke { key_id, .. } => {
+            c.st.borrow_mut().open_busy = false;
+            let v = said.lines().rev().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok());
+            match v {
+                Some(v) if v["ok"] == true => {
+                    c.say(1, "Join key revoked: no new device can join with it. Devices it already joined stay until you remove them.");
+                    c.load(false, false, true);
+                }
+                _ if asked => {}
+                Some(v) => c.say(2, format!("Join key {key_id} is still open: {}", common::cli_error(&v).unwrap_or_else(|| "tunlion did not say why.".into()))),
+                None if code == Some(0) => c.load(false, false, true),
+                None => c.say(2, format!("Join key {key_id} is still open: tunlion did not say why.")),
+            }
+        }
+        ProofFor::Key { many, .. } => {
             let parsed = bridge::join_key::parse(&said);
             // SAFETY: zero bytes are valid UTF-8. The key's only other copy
             // is the JoinKey it moved into.
@@ -1928,12 +2390,13 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
                         s.join_key = Some(k);
                         s.phone_for.clear();
                     }
-                    // Kept out of screenshots and screen sharing while shown.
-                    crate::keep_out_of_captures(ui.window(), true);
+                    // Kept out of screenshots and screen sharing while
+                    // shown: the sheet's change applies wm::capture_protected.
                     ui.set_sheet("keyshow".into());
                 }
                 Err(why) => {
-                    ui.set_key_error(if asked { String::new() } else { wm::key_error(&why, &group) }.into());
+                    let mac = c.st.borrow().mac;
+                    ui.set_key_error(if asked { String::new() } else { wm::key_error(&why, mac) }.into());
                     ui.set_sheet("key".into());
                 }
             }
@@ -1944,14 +2407,30 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
     }
 }
 
+/// Open a terminal running `tunlion ARGV` (the argv as the CLI named it);
+/// false when no terminal could be started.
+fn terminal_with(argv: &[String]) -> bool {
+    let tl = common::which_cli::command_exe().display().to_string();
+    let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let cmds = wm::terminal_commands_for(os_key(), &tl, &args, common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+    spawn_first(&cmds)
+}
+
 /// "Approve in a terminal": the same action, where the CLI offers every way.
 fn proof_in_terminal(c: &Ctx, what: &ProofFor) {
     match what {
+        ProofFor::Access { steps } => {
+            let Some(first) = steps.first() else { return };
+            let tl = common::which_cli::command_exe().display().to_string();
+            let args: Vec<&str> = first.iter().map(String::as_str).filter(|a| *a != "--json").collect();
+            let cmds = wm::terminal_commands_for(os_key(), &tl, &args, common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+            access_ui::left_to_terminal(c, spawn_first(&cmds));
+        }
         ProofFor::Lock(d) => lockdown_off_in_terminal(c, d.as_deref()),
         ProofFor::Cut { action, name, .. } => {
             let tl = common::which_cli::command_exe().display().to_string();
             let chosen = common::prefs().terminal;
-            let cmds = wm::terminal_commands_for(os_key(), &tl, &[action, "--", name], name, chosen.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+            let cmds = wm::terminal_commands_for(os_key(), &tl, &[action, "--", name], chosen.as_deref(), std::env::var("TERMINAL").ok().as_deref());
             if spawn_first(&cmds) {
                 let marked = c.st.borrow().device(name).is_none_or(|d| d.mark.is_some());
                 let line = if marked {
@@ -1964,10 +2443,20 @@ fn proof_in_terminal(c: &Ctx, what: &ProofFor) {
                 c.toast("No terminal found; pick one in Settings.", wm::PICK_TERMINAL, false);
             }
         }
+        ProofFor::KeyRevoke { argv, key_id } => {
+            let tl = common::which_cli::command_exe().display().to_string();
+            let args: Vec<&str> = argv.iter().map(String::as_str).filter(|a| *a != "--json").collect();
+            let cmds = wm::terminal_commands_for(os_key(), &tl, &args, common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+            if spawn_first(&cmds) {
+                c.say(3, "Revoke the join key in the terminal that opened.");
+            } else {
+                c.toast("No terminal found; pick one in Settings.", wm::PICK_TERMINAL, false);
+            }
+        }
         ProofFor::Key { argv, group, .. } => {
             let tl = common::which_cli::command_exe().display().to_string();
             let args: Vec<&str> = argv.iter().map(String::as_str).filter(|a| *a != "--json").collect();
-            let cmds = wm::terminal_commands_for(os_key(), &tl, &args, group, common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+            let cmds = wm::terminal_commands_for(os_key(), &tl, &args, common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
             if spawn_first(&cmds) {
                 c.say(3, "No join key was made here. Make it in the terminal that opened; it shows the key there once.");
             } else {
@@ -2001,6 +2490,10 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     let c = Ctx { ui: ui.as_weak(), st: st.clone() };
     access_ui::wire(ui, &c);
     ui.set_asks(ModelRc::from(st.borrow().asks.clone()));
+    // Let someone in's choices, the CLI's default length picked.
+    ui.set_key_lens(list(wm::KEY_LENGTHS.iter().map(|(l, _)| SharedString::from(*l)).collect()));
+    ui.set_sheet_lens(list(wm::INVITE_LENGTHS.iter().map(|(l, _)| Choice { value: (*l).into(), label: (*l).into() }).collect()));
+    ui.set_sheet_len(wm::INVITE_DEFAULT_LENGTH as i32);
     {
         let c = c.clone();
         ui.on_select(move |sel| c.select(&sel));
@@ -2070,17 +2563,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
-        ui.on_ask_details(move |key| {
-            let peer = card_rows(&c.st.borrow()).into_iter().find(|a| a.id == key).map(|a| a.peer.to_string());
-            if let Some(p) = peer.filter(|p| c.st.borrow().device(p).is_some()) {
-                c.select(&p);
-                c.st.borrow_mut().pinned = Some(key);
-                c.st.borrow_mut().focus = Some(key);
-                if let Some(ui) = c.ui.upgrade() {
-                    render(&ui, &c.st.borrow());
-                }
-            }
-        });
+        ui.on_ask_details(move |key| pin_ask(&c, key));
     }
     {
         let c = c.clone();
@@ -2089,7 +2572,11 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     {
         let c = c.clone();
         ui.on_open_shell(move || {
-            let name = c.st.borrow().sel.clone();
+            // The command the page printed: the name, when it is one.
+            let name = {
+                let s = c.st.borrow();
+                s.device(&s.sel).filter(|d| d.mark.is_none()).map(|d| d.command_name().to_string()).unwrap_or_else(|| s.sel.clone())
+            };
             let tl = common::which_cli::command_exe().display().to_string();
             let chosen = common::prefs().terminal;
             let cmds = wm::terminal_commands(os_key(), &tl, &name, chosen.as_deref(), std::env::var("TERMINAL").ok().as_deref());
@@ -2118,7 +2605,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             c.say(3, format!("Opening folders on {name}…"));
             let n2 = name.clone();
             c.run(vec!["mount".into(), "--".into(), name.clone()], move |c, r| match r {
-                Some((0, said)) => {
+                common::DaemonReply::Answered(said) => {
                     let line = wm::said_line(&said);
                     let dir = home().map(|h| format!("{h}/Tunlion Mounts/{n2}")).unwrap_or_default();
                     let opener = if cfg!(target_os = "macos") {
@@ -2131,8 +2618,8 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                     spawn_first(&[(opener.to_string(), vec![dir])]);
                     c.say(1, if line.is_empty() { format!("Opened folders on {n2}.") } else { line });
                 }
-                Some((_, said)) => c.say(2, format!("Couldn't open folders on {n2}: {}", wm::said_line(&said))),
-                None => c.say(2, format!("Couldn't confirm that folders on {n2} opened; check tl mount.")),
+                common::DaemonReply::Refused(common::Exited { out: said, .. }) => c.say(2, format!("Couldn't open folders on {n2}: {}", wm::said_line(&said))),
+                common::DaemonReply::NoAnswer(_) => c.say(2, format!("Couldn't confirm that folders on {n2} opened; check tl mount.")),
             });
         });
     }
@@ -2147,12 +2634,12 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             let n2 = name.clone();
             // --request waits up to 2 minutes for the answer.
             c.run_for(argv, ASK, move |c, r| match r {
-                Some((0, said)) => c.say(1, {
+                common::DaemonReply::Answered(said) => c.say(1, {
                     let l = wm::said_line(&said);
                     if l.is_empty() { ux::waiting_line(&n2) } else { l }
                 }),
-                Some((_, said)) => c.say(2, format!("Couldn't ask {}: {}", ux::shown(&n2), wm::said_line(&said))),
-                None => c.say(2, format!("Couldn't confirm the request to {}; check the Requests page.", ux::shown(&n2))),
+                common::DaemonReply::Refused(common::Exited { out: said, .. }) => c.say(2, format!("Couldn't ask {}: {}", ux::shown(&n2), wm::said_line(&said))),
+                common::DaemonReply::NoAnswer(_) => c.say(2, format!("Couldn't confirm the request to {}; check the Requests page.", ux::shown(&n2))),
             });
         });
     }
@@ -2168,12 +2655,12 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             };
             let n2 = argv.get(1).cloned().unwrap_or_default();
             c.run_for(argv, ASK, move |c, r| match r {
-                Some((0, said)) => c.say(1, {
+                common::DaemonReply::Answered(said) => c.say(1, {
                     let l = wm::said_line(&said);
                     if l.is_empty() { ux::waiting_line(&n2) } else { l }
                 }),
-                Some((_, said)) => c.say(2, format!("Couldn't ask {}: {}", ux::shown(&n2), wm::said_line(&said))),
-                None => c.say(2, format!("Couldn't confirm the request to {}; check the Requests page.", ux::shown(&n2))),
+                common::DaemonReply::Refused(common::Exited { out: said, .. }) => c.say(2, format!("Couldn't ask {}: {}", ux::shown(&n2), wm::said_line(&said))),
+                common::DaemonReply::NoAnswer(_) => c.say(2, format!("Couldn't confirm the request to {}; check the Requests page.", ux::shown(&n2))),
             });
         });
     }
@@ -2198,9 +2685,12 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             crate::off_thread(
                 move || bridge::reach::read(&n, REACH_SECS),
                 move |v| {
-                    let v = v.flatten();
-                    let r = wm::reach_result(&name, v.as_ref(), REACH_SECS);
-                    if let Some(ms) = v.as_ref().map(bridge::reach::parse).and_then(|x| x.rtt_ms) {
+                    // The worker ended without a result: no answer.
+                    let v = v.unwrap_or(common::DaemonReply::NoAnswer(common::NoAnswer::Mismatch));
+                    let r = wm::reach_reply(&name, &v, REACH_SECS);
+                    if let common::DaemonReply::Answered(v) = &v
+                        && let Some(ms) = bridge::reach::parse(v).rtt_ms
+                    {
                         c2.st.borrow_mut().rtt.insert(name.clone(), ms);
                     }
                     c2.st.borrow_mut().check.insert(name.clone(), r);
@@ -2236,7 +2726,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                     }
                     start_proof(&c, w, false);
                 }
-                Some(w @ ProofFor::Cut { .. }) => start_proof(&c, w, false),
+                Some(w @ (ProofFor::Cut { .. } | ProofFor::KeyRevoke { .. } | ProofFor::Access { .. })) => start_proof(&c, w, false),
                 None => {}
             }
         });
@@ -2301,16 +2791,14 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             if sheet == "" && c.st.borrow().proof.is_none() && c.st.borrow().phone_for == "key" {
                 c.st.borrow_mut().phone_for.clear();
             }
-            if sheet == "" || sheet == "mdone" {
-                if let Some(ui) = c.ui.upgrade() {
+            if let Some(ui) = c.ui.upgrade() {
+                if sheet == "" || sheet == "mdone" {
                     ui.set_code_qr(slint::Image::default());
                     ui.set_code_qr_shown(false);
-                    // The code left the screen: captures may resume, unless
-                    // a join key is still shown (it keeps its own block).
-                    if c.st.borrow().join_key.is_none() {
-                        crate::keep_out_of_captures(ui.window(), false);
-                    }
                 }
+                // Only a long-lived secret on screen is hidden from captures.
+                crate::keep_out_of_captures(ui.window(), wm::capture_protected(&sheet));
+                ui.set_capture_line(if wm::capture_protected(&sheet) { wm::CAPTURE_LINE } else { "" }.into());
             }
         });
     }
@@ -2346,6 +2834,10 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
+        ui.on_forget_device(move |name| forget_device(&c, name.to_string()));
+    }
+    {
+        let c = c.clone();
         ui.on_lockdown_on(move || {
             if c.st.borrow().lock_on_busy {
                 return;
@@ -2362,9 +2854,9 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                     ui.set_lock_confirm(false);
                 }
                 match r {
-                Some((0, _)) => c.say(1, format!("Lockdown is on. No remote shell, command or folder reaches {here}.")),
-                Some((_, said)) => c.say(2, format!("Lockdown is still off: {}", wm::said_line(&said))),
-                None => c.say(2, "Couldn't confirm lockdown; check tunlion set lockdown."),
+                common::DaemonReply::Answered(_) => c.say(1, format!("Lockdown is on. No remote shell, command or folder reaches {here}.")),
+                common::DaemonReply::Refused(common::Exited { out: said, .. }) => c.say(2, format!("Lockdown is still off: {}", wm::said_line(&said))),
+                common::DaemonReply::NoAnswer(_) => c.say(2, "Couldn't confirm lockdown; check tunlion set lockdown."),
                 }
             });
         });
@@ -2428,67 +2920,51 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
-        // End now: revoke exactly the grants this page shows for the device
-        // (its own grants on this device, from `grants --json`), with Undo
-        // that re-grants each with the end it had.
+        // End now: the CLI ends the device's own access here (`grants end`,
+        // by its key), one change; the window shows what it said, and offers
+        // Undo only when the CLI said it can bring the grants back.
         ui.on_end_now(move || {
-            let plan = {
+            let (key, shown) = {
                 let s = c.st.borrow();
                 let Some(d) = s.device(&s.sel) else { return };
-                let Some(all) = s.grants.as_ref() else { return };
-                let mine = common::grants::of_device(all, &d.name, &s.me);
-                // Undo re-grants each with its own end, as `grants --json`
-                // says it. An end the CLI did not say is never read as no
-                // end: then there is no Undo at all.
-                // A grant whose verb Undo cannot name (a route) withholds
-                // Undo too: it would not come back.
-                let caps: Option<Vec<(String, Option<u64>)>> = mine.iter().map(|g| Some((common::grants::cap_of(g)?.to_string(), g.until?))).collect();
-                (d.name.clone(), mine.iter().map(|g| common::grants::revoke_args(&g.name)).collect::<Vec<_>>(), caps)
+                (d.key.clone(), d.shown())
             };
-            let (name, steps, caps) = plan;
-            if steps.is_empty() {
-                c.say(2, format!("No grant from {name} counts here to end; `tunlion grants` lists them."));
-                return;
-            }
-            c.grant_steps(steps, move |c, r| match r {
-                common::grants::Outcome::Signed => {
+            c.access_action(common::grants::end_args(&key), move |c, r, answer| match (r, answer) {
+                (common::grants::Outcome::Signed, Some(a)) => {
                     let now = common::now_secs();
-                    c.st.borrow_mut().ended.insert(name.clone(), now);
-                    let here = crate::lower_first(&c.st.borrow().here);
-                    match &caps {
-                        Some(caps) => {
-                            c.st.borrow_mut().undo = Some(Undo { device: name.clone(), caps: caps.clone(), until: now + UNDO_SECS });
-                            c.toast(format!("Ended {name}'s access to {here}."), "Undo", false);
+                    match a.undo {
+                        Some(grants) => {
+                            c.st.borrow_mut().undo = Some(Undo { key: key.clone(), grants, until: now + UNDO_SECS });
+                            c.toast(a.message, "Undo", false);
                             tick_undo(c);
                         }
-                        None => c.toast(format!("Ended {name}'s access to {here}. No Undo: tunlion did not say when it was to end."), "", false),
+                        None => c.toast(a.message, "", false),
                     }
                 }
-                common::grants::Outcome::Queued => c.say(3, common::grants::QUEUED_LINE),
-                common::grants::Outcome::Refused(why) => c.say(2, format!("Couldn't end {name}'s access: {why}")),
+                (common::grants::Outcome::Signed, None) => c.say(2, UNREAD_ANSWER),
+                (common::grants::Outcome::Queued, _) => c.say(3, common::grants::QUEUED_LINE),
+                (common::grants::Outcome::Refused(why), _) => c.say(2, why),
+                (common::grants::Outcome::NoAnswer(n), _) => c.say(2, common::grants::no_answer_line(&format!("{shown}'s access was ended"), n)),
             });
         });
     }
     {
         let c = c.clone();
-        // Extend 1 hour: a new grant that ends an hour later, then the old
-        // one revoked by name.
+        // Extend 1 hour: the CLI moves the end (`grants extend`, by key), one
+        // change, to what the engine allows, and says where it is now.
         ui.on_extend(move || {
-            let (name, steps) = {
+            let Some((key, shown)) = ({
                 let s = c.st.borrow();
-                let Some(d) = s.device(&s.sel) else { return };
-                let Some(all) = s.grants.as_ref() else { return };
-                let steps = extend_steps(all, d, &s.me, s.now);
-                (d.name.clone(), steps)
-            };
-            if steps.is_empty() {
-                c.say(2, format!("No grant from {name} with an end counts here; `tunlion grants` lists them."));
+                s.device(&s.sel).map(|d| (d.key.clone(), d.shown()))
+            }) else {
                 return;
-            }
-            c.grant_steps(steps, move |c, r| match r {
-                common::grants::Outcome::Signed => c.say(1, format!("Extended {name}'s access by 1 hour.")),
-                common::grants::Outcome::Queued => c.say(3, common::grants::QUEUED_LINE),
-                common::grants::Outcome::Refused(why) => c.say(2, format!("Couldn't extend {name}'s access: {why}")),
+            };
+            c.access_action(common::grants::extend_args(&key, None), move |c, r, answer| match (r, answer) {
+                (common::grants::Outcome::Signed, Some(a)) => c.say(1, a.message),
+                (common::grants::Outcome::Signed, None) => c.say(2, UNREAD_ANSWER),
+                (common::grants::Outcome::Queued, _) => c.say(3, common::grants::QUEUED_LINE),
+                (common::grants::Outcome::Refused(why), _) => c.say(2, why),
+                (common::grants::Outcome::NoAnswer(n), _) => c.say(2, common::grants::no_answer_line(&format!("{shown}'s access was extended"), n)),
             });
         });
     }
@@ -2526,38 +3002,31 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     {
         let c = c.clone();
         ui.on_extend_ending(move |k| {
-            let plan = {
+            let Some(e) = ({
                 let s = c.st.borrow();
-                let Some(e) = s.report.as_ref().and_then(|r| r.ending_soon.get(k as usize)).cloned() else { return };
-                let Some(all) = s.grants.as_ref() else { return };
-                let caps: Vec<String> = e.cap.clone().map(|c| vec![c]).unwrap_or_else(|| e.caps.clone());
-                let new_end = e.ends.max(s.now) + 3600;
-                let mut steps = vec![];
-                for cap in &caps {
-                    if let Some(old) = common::grants::for_cap(all, &e.name, &s.me, cap) {
-                        steps.push(common::grants::grant_args(&e.name, cap, Some(new_end)));
-                        steps.push(common::grants::revoke_args(&old.name));
-                    }
-                }
-                (format!("{}/{}", e.name, e.cap.clone().unwrap_or_default()), e.name, steps, new_end)
-            };
-            let (key, name, steps, new_end) = plan;
-            if steps.is_empty() {
-                c.say(2, format!("No grant from {name} counts here to extend; `tunlion grants` lists them."));
+                s.report.as_ref().and_then(|r| r.ending_soon.get(k as usize)).cloned()
+            }) else {
                 return;
-            }
-            c.grant_steps(steps, move |c, r| match r {
-                common::grants::Outcome::Signed => {
-                    c.st.borrow_mut().ending_done.insert(key.clone(), format!("Extended to {}", wm::local(new_end, "%H:%M")));
+            };
+            // By the key `requests --json` names it by; a row with none
+            // offers no Extend (render_asks), and none is guessed by name.
+            let Some(dev_key) = e.key.clone() else { return };
+            let done_key = format!("{}/{}", e.name, e.cap.clone().unwrap_or_default());
+            c.access_action(common::grants::extend_args(&dev_key, e.cap.as_deref()), move |c, r, answer| match (r, answer) {
+                (common::grants::Outcome::Signed, Some(a)) => {
+                    let line = a.until.map_or(a.message.clone(), |t| format!("Extended to {}", wm::local(t, "%H:%M")));
+                    c.st.borrow_mut().ending_done.insert(done_key.clone(), line);
                 }
-                common::grants::Outcome::Queued => c.say(3, common::grants::QUEUED_LINE),
-                common::grants::Outcome::Refused(why) => c.say(2, format!("Couldn't extend {name}'s access: {why}")),
+                (common::grants::Outcome::Signed, None) => c.say(2, UNREAD_ANSWER),
+                (common::grants::Outcome::Queued, _) => c.say(3, common::grants::QUEUED_LINE),
+                (common::grants::Outcome::Refused(why), _) => c.say(2, why),
+                (common::grants::Outcome::NoAnswer(n), _) => c.say(2, common::grants::no_answer_line(&format!("{}'s access was extended", e.name), n)),
             });
         });
     }
     {
         let c = c.clone();
-        ui.on_connect_device(move || open_make(&c, 0, ""));
+        ui.on_connect_device(move || open_letin(&c, None));
     }
     {
         let c = c.clone();
@@ -2580,9 +3049,8 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
-        // Undo: the same grants again, each with the end it had; then the
-        // grants are read again, and Undo says so plainly if any did not come
-        // back (a re-grant with identical terms can stay revoked).
+        // Undo: the CLI brings back what End now ended (`grants restore`),
+        // offered only when it said it can.
         ui.on_toast_press(move || {
             if let Some(ui) = c.ui.upgrade().filter(|ui| ui.get_toast_action() == wm::PICK_TERMINAL) {
                 ui.set_toast("".into());
@@ -2601,26 +3069,14 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             if let Some(ui) = c.ui.upgrade() {
                 ui.set_toast("".into());
             }
-            let steps: Vec<Vec<String>> = u.caps.iter().map(|(cap, until)| common::grants::grant_args(&u.device, cap, *until)).collect();
-            c.grant_steps(steps, move |c, r| match r {
-                common::grants::Outcome::Signed => {
-                    let s = c.st.borrow();
-                    let missing: Vec<String> = u
-                        .caps
-                        .iter()
-                        .filter(|(cap, _)| s.grants.as_ref().is_none_or(|all| common::grants::for_cap(all, &u.device, &s.me, cap).is_none()))
-                        .map(|(cap, _)| cap.clone())
-                        .collect();
-                    drop(s);
-                    if missing.is_empty() {
-                        c.st.borrow_mut().ended.remove(&u.device);
-                        c.say(1, format!("Undone. {}'s access is back as it was.", u.device));
-                    } else {
-                        c.say(2, format!("Undo didn't bring back {}'s {}: tunlion lists no grant that counts. Grant it again with `tunlion grant`.", u.device, missing.join(", ")));
-                    }
+            c.access_action(common::grants::restore_args(&u.key, &u.grants), move |c, r, answer| match (r, answer) {
+                (common::grants::Outcome::Signed, Some(a)) => {
+                    c.say(1, a.message);
                 }
-                common::grants::Outcome::Queued => c.say(3, common::grants::QUEUED_LINE),
-                common::grants::Outcome::Refused(why) => c.say(2, format!("Couldn't undo: {why}")),
+                (common::grants::Outcome::Signed, None) => c.say(2, UNREAD_ANSWER),
+                (common::grants::Outcome::Queued, _) => c.say(3, common::grants::QUEUED_LINE),
+                (common::grants::Outcome::Refused(why), _) => c.say(2, format!("Couldn't undo: {why}")),
+                (common::grants::Outcome::NoAnswer(n), _) => c.say(2, common::grants::no_answer_line("the undo was done", n)),
             });
         });
     }
@@ -2634,19 +3090,40 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
-        // Let someone in's codes (temporary access) are not made from the
-        // window yet (`add --allow` keeps its terminal). Show code opens Make
-        // a code for a person, never one of your devices, and says that the
-        // access and length picked are not applied.
-        let f = move || open_make(&c, 1, "A code from Let someone in pairs them with this device. What they can do and for how long are not applied yet.");
-        let f2 = f.clone();
-        ui.on_show_code(f);
-        ui.on_long_code(f2);
+        // Let someone in > Show code: a code for a person with exactly the
+        // access and the length picked (`add --for person --allow
+        // --expires --via code --json`).
+        ui.on_show_code(move || {
+            let Some(ui) = c.ui.upgrade() else { return };
+            invite_code(&c, invite_mask(&ui), ui.get_sheet_len());
+        });
+    }
+    // Each path's sentence: the plan its button runs.
+    ui.on_invite_line(|mask, len, here| wm::invite_plan(mask, len, &here).line.into());
+    {
+        let c = c.clone();
+        ui.on_own_line(move |name| {
+            let s = c.st.borrow();
+            wm::own_plan(&name, s.fleet.own_refused.as_deref()).line.into()
+        });
+    }
+    ui.on_key_line_for(|group, temporary, many, len| wm::key_plan(&group, temporary, many, len).line.into());
+    {
+        let c = c.clone();
+        ui.on_pick_path(move |p| open_letin(&c, Some(p)));
+    }
+    {
+        let c = c.clone();
+        ui.on_open_act(move |key| open_act(&c, &key));
     }
     {
         let c = c.clone();
         // A code being made ends (the sheet then says "Code cancelled");
         // any other sheet just closes.
+        ui.on_confirm_own(move |yes| answer_own(&c, yes));
+    }
+    {
+        let c = c.clone();
         ui.on_cancel_code(move || {
             let running = c.st.borrow().code.as_ref().map(CodeJob::stop).is_some();
             if !running && let Some(ui) = c.ui.upgrade() {
@@ -2764,18 +3241,6 @@ fn pick_folder(cmds: &[(String, Vec<String>)]) -> Option<String> {
     None
 }
 
-/// Extend 1 hour for `d`: for each of its grants here with an end, a new
-/// grant an hour later, then the old one revoked by name.
-fn extend_steps(all: &[common::grants::Grant], d: &wm::Device, me: &str, now: u64) -> Vec<Vec<String>> {
-    let mut steps = vec![];
-    for cap in &d.caps {
-        let (Some(end), Some(old)) = (wm::cap_end(d, cap), common::grants::for_cap(all, &d.name, me, cap)) else { continue };
-        steps.push(common::grants::grant_args(&d.name, cap, Some(end.max(now) + 3600)));
-        steps.push(common::grants::revoke_args(&old.name));
-    }
-    steps
-}
-
 /// The Undo countdown: one tick a second while it shows, then it goes.
 fn tick_undo(c: &Ctx) {
     let left = c.st.borrow().undo.as_ref().map(|u| u.until.saturating_sub(common::now_secs()));
@@ -2802,17 +3267,17 @@ fn change(c: &Ctx, key: String, args: Vec<String>) {
     }
     ui.set_busy_key(key.clone().into());
     c.say(3, format!("Saving {key}…"));
-    c.run(args, move |c, r| {
+    c.run_for(args, OWNER_PROOF, move |c, r| {
         if let Some(ui) = c.ui.upgrade() {
             ui.set_busy_key("".into());
         }
         match r {
-            Some((0, said)) => {
+            common::DaemonReply::Answered(said) => {
                 let line = wm::said_line(&said);
                 c.say(1, if line.is_empty() { format!("Saved {key}.") } else { line });
             }
-            Some((_, said)) => c.say(2, format!("Not saved: {}", wm::said_line(&said))),
-            None => c.say(2, format!("Couldn't confirm that {key} was saved; check tunlion set {key}.")),
+            common::DaemonReply::Refused(common::Exited { out: said, .. }) => c.say(2, format!("Not saved: {}", wm::said_line(&said))),
+            common::DaemonReply::NoAnswer(_) => c.say(2, format!("Couldn't confirm that {key} was saved; check tunlion set {key}.")),
         }
     });
 }
@@ -2834,9 +3299,65 @@ pub fn route(r: &str) -> (String, Option<i32>) {
         "activity" | "history" => ("activity".into(), None),
         "rules" | "groups" => (r.to_string(), None),
         "settings" | "fleet" | "this" => (r.to_string(), None),
-        // Make a code (the tray's menu, the popover) is This Mac's sheet.
-        "code" => ("this".into(), None),
+        // Make a code (the tray's menu, the popover) is Let someone in.
+        "code" | "letin" => ("letin".into(), None),
         _ => ("this".into(), None),
+    }
+}
+
+/// The window opened again on `link`: to the front, on that page (an ask
+/// pinned on its asker's page, Let someone in for `code`, as at the
+/// start), and as it was for no link. What it holds (a sheet, a code in progress)
+/// stays.
+fn reopen(c: &Ctx, link: &str) {
+    let Some(ui) = c.ui.upgrade() else { return };
+    let _ = ui.show();
+    {
+        use slint::winit_030::WinitWindowAccessor;
+        ui.window().with_winit_window(|w| {
+            w.set_minimized(false);
+            w.focus_window();
+        });
+    }
+    if link.is_empty() {
+        return;
+    }
+    show_link(c, link);
+}
+
+/// What a link opens: its page; Let someone in for `code` and `letin` (as
+/// at the start, unless a code is in progress there, which stays as it is);
+/// an ask pinned on its asker's page ([`pin_ask`]). The one place for every
+/// way a link arrives (the start, a reopen).
+fn show_link(c: &Ctx, link: &str) {
+    let (sel, ask) = route(link);
+    if sel == "letin" {
+        if c.st.borrow().code.is_some() {
+            c.select("letin");
+        } else {
+            open_letin(c, (link == "code").then_some(0));
+        }
+        return;
+    }
+    c.select(&sel);
+    if let Some(k) = ask {
+        pin_ask(c, k);
+    }
+}
+
+/// A link to an ask (or its Details) pins it on its asker's page, the card
+/// in focus. Nothing when the asker has no page here.
+fn pin_ask(c: &Ctx, key: i32) {
+    let peer = card_rows(&c.st.borrow()).into_iter().find(|a| a.id == key).map(|a| a.peer.to_string());
+    let Some(p) = peer.filter(|p| c.st.borrow().device(p).is_some()) else { return };
+    c.select(&p);
+    {
+        let mut s = c.st.borrow_mut();
+        s.pinned = Some(key);
+        s.focus = Some(key);
+    }
+    if let Some(ui) = c.ui.upgrade() {
+        render(&ui, &c.st.borrow());
     }
 }
 
@@ -2848,7 +3369,8 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
     let ui = AppWindow::new()?;
     let timing = Rc::new(crate::Timing::new(std::env::var("TUNLION_POPOVER_T0_NS").ok().and_then(|s| s.parse().ok()), started));
     let st = Rc::new(RefCell::new(State::new(me.clone().unwrap_or_else(|| "this device".into()), common::now_secs())));
-    let (sel, ask) = route(link.as_deref().unwrap_or(""));
+    let link = link.as_deref().map(str::trim).unwrap_or_default().to_string();
+    let (sel, ask) = route(&link);
     {
         let mut s = st.borrow_mut();
         s.sel = sel;
@@ -2863,8 +3385,9 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
     ui.global::<crate::Words>().set_mono(wm::mono_family().into());
     let c = wire(&ui, &st);
     render(&ui, &st.borrow());
-    if link.as_deref().map(str::trim) == Some("code") {
-        open_make(&c, 0, "");
+    // Let someone in opens at once; an ask is pinned once the data is read.
+    if st.borrow().sel == "letin" {
+        show_link(&c, &link);
     }
     // Polling: every 5 s while focused, every 30 s when not, none while
     // minimized; the pulse stops when unfocused.
@@ -2886,6 +3409,20 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
         }
     };
     start_poll(true);
+    // Opened again (the menu, the Dock, a link, a second start): the link is
+    // handed to this window (common::hand_route), which comes to the front
+    // on it and is never closed.
+    {
+        let c = c.clone();
+        let t = Rc::new(slint::Timer::default());
+        t.start(slint::TimerMode::Repeated, Duration::from_millis(250), move || {
+            let p = common::state_file(common::WINDOW_ROUTE_REQUEST);
+            let Ok(link) = std::fs::read_to_string(&p) else { return };
+            let _ = std::fs::remove_file(&p);
+            reopen(&c, link.trim());
+        });
+        crate::keep(t);
+    }
     {
         use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
         let (t, painted) = (timing.clone(), std::cell::Cell::new(false));
@@ -2948,12 +3485,8 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
                 }
                 t.data();
                 // A link to an ask pins it on its asker's page.
-                let peer = st2.borrow().focus.and_then(|k| card_rows(&st2.borrow()).into_iter().find(|a| a.id == k)).map(|a| a.peer.to_string());
-                if let Some(p) = peer.filter(|p| st2.borrow().device(p).is_some()) {
-                    let k = st2.borrow().focus;
-                    c.select(&p);
-                    st2.borrow_mut().pinned = k;
-                    render(&ui, &st2.borrow());
+                if let Some(k) = st2.borrow().focus {
+                    pin_ask(&c, k);
                 }
                 c.load(false, false, false);
             },
@@ -2978,8 +3511,12 @@ pub const STATES: &[(&str, bool)] = &[
     // The devices view (devices-view-spec, #1089's lockdown).
     ("B/devices", false),
     ("B/devlock", false),
-    ("C/connect", false),
+    ("C/letin", false),
+    ("C/asks", false),
+    ("C/keyopen", true),
     ("C/key", true),
+    // No Touch ID owner key here and no phone: the dialog says so.
+    ("C/keynone", true),
     ("C/keymaking", true),
     ("C/keyshow", true),
     ("C/keyshown", true),
@@ -3015,6 +3552,8 @@ pub const STATES: &[(&str, bool)] = &[
     ("A/direct", false),
     ("A/still", false),
     ("A/offline", false),
+    ("A/offlinewhy", false),
+    ("A/offlinenever", false),
     ("A/jane", true),
     ("A/janeend", true),
     ("A/sam", false),
@@ -3022,6 +3561,7 @@ pub const STATES: &[(&str, bool)] = &[
     ("A/sendwait", true),
     ("A/sendauto", true),
     ("A/this", false),
+    ("A/thiswhy", false),
     ("A/pinned", false),
     ("A/stopped", false),
     ("A/longnames", false),
@@ -3056,16 +3596,16 @@ pub const STATES: &[(&str, bool)] = &[
     ("A/askno", false),
     ("C/sheet", false),
     ("C/shell", false),
-    ("C/code", true),
-    ("C/long", true),
+    ("C/nothing", false),
+    ("C/code", false),
+    ("C/codedone", false),
     ("C/joined", true),
     ("C/ended", true),
-    ("C/remote", true),
-    ("C/rwait", true),
-    ("C/rcode", true),
     ("C/make", false),
     ("C/making", false),
     ("C/mcode", false),
+    ("C/mconfirm", false),
+    ("C/msign", false),
     ("C/mdone", false),
     ("C/cancelled", false),
     ("A/join", false),
@@ -3075,15 +3615,44 @@ pub const STATES: &[(&str, bool)] = &[
     ("R/rules", true),
     ("R/open", true),
     ("R/compose", true),
+    ("R/asked", true),
     ("R/groups", true),
+    ("R/waiting", true),
     ("R/default", true),
     ("R/device", true),
+    // Subnet routes: studio serves a LAN and is an exit node, and forwards
+    // for the networks it is on; its page, and nas's page with the Use rows.
+    ("R/routes", true),
+    ("R/useroute", true),
+    ("R/routeexit", true),
+    // Who may use studio's networks and studio as an exit node, from the
+    // rules, with Revoke; this Mac with studio as its exit node in use.
+    ("R/routegrants", true),
+    ("R/exituse", true),
 ];
 
 #[cfg(feature = "renders")]
 /// A headless render of the window from this device's own tunlion, read
 /// now, on `route` (`this`, `device=NAME`, ...); `open` lists folds to show
 /// open (`off`, `temp`, `addrs`, `group`). Review only (`--live`).
+/// The integration tests' window as [`run`] starts it, wired and read
+/// nothing yet (the name not known), on This Mac.
+#[cfg(feature = "renders")]
+pub fn unread(ui: &AppWindow) -> Rc<RefCell<State>> {
+    let st = Rc::new(RefCell::new(State::new("this device".into(), common::now_secs())));
+    st.borrow_mut().sel = "this".into();
+    wire(ui, &st);
+    render(ui, &st.borrow());
+    st
+}
+
+/// Start one of the window's reads as the live window does: with the name
+/// (`me`) and the Fleet (`fleet`) or without, as a focus or a poll reads.
+#[cfg(feature = "renders")]
+pub fn start_read(ui: &AppWindow, st: &Rc<RefCell<State>>, me: bool, fleet: bool) {
+    Ctx { ui: ui.as_weak(), st: st.clone() }.load(me, false, fleet);
+}
+
 pub fn live(ui: &AppWindow, route_to: &str, open: &str) -> Result<Rc<RefCell<State>>, String> {
     let st = Rc::new(RefCell::new(State::new("this device".into(), common::now_secs())));
     let (sel, _) = route(route_to);
@@ -3154,10 +3723,51 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             requests["access_requests"] = Value::Array(vec![]);
         }
         "stopped" => status["running"] = Value::Bool(false),
+        // Every device of mine may send files here ("your devices").
+        "thiswhy" => {
+            for d in devices.pointer_mut("/data/devices").and_then(Value::as_array_mut).into_iter().flatten().filter(|d| d["tier"] == tunlion_desktop_common::device_section::Section::Fleet.word()) {
+                d["caps"] = serde_json::json!(["transfer"]);
+            }
+        }
+        // old-laptop offline: its last link refused, with the reason; or
+        // never seen from here and nothing known (pixel-6a on the owner's Mac).
+        "offlinewhy" => {
+            status["health"] = "serving".into();
+            // The CLI names the failure on the row (`offlineWhy`).
+            if let Some(d) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut).and_then(|d| d.iter_mut().find(|x| x["name"] == "old-laptop")) {
+                d["offlineWhy"] = serde_json::json!({"kind": "refused", "reason": "it did not run the link key exchange", "at": now - 3 * 86_400});
+            }
+        }
+        "offlinenever" => {
+            status["health"] = "serving".into();
+            if let Some(d) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut).and_then(|d| d.iter_mut().find(|x| x["name"] == "old-laptop")) {
+                d["lastSeen"] = Value::Null;
+            }
+        }
         // Very long names and values: the sidebar, the page head and a path.
         "longnames" | "longvalue" => {
             if let Some(d) = devices.pointer_mut("/data/devices/0/name") {
                 *d = Value::String("the-render-farm-machine-in-the-basement-rack-three.example.internal".into());
+            }
+        }
+        "routes" | "useroute" | "routeexit" | "routegrants" | "exituse" => {
+            if key == "exituse" {
+                status["health"] = "serving".into();
+                status["l3"] = serde_json::json!({"exits": {"allowed": ["studio"], "inUse": "studio"}});
+            }
+            // `devices --json` rows (a listing, with its public `name`), not
+            // stored device records.
+            for row in devices.pointer_mut("/data/devices").and_then(Value::as_array_mut).into_iter().flatten() {
+                if row["name"] == "studio" {
+                    row["routes"] = serde_json::json!([{"cidr": "192.168.1.0/24", "exit": false}, {"cidr": "0.0.0.0/0", "exit": true}]);
+                    row["networks"] = serde_json::json!([{"cidr": "192.168.1.0/24", "iface": "eth0"}, {"cidr": "10.20.0.0/16", "iface": "eth1"}]);
+                    row["forwards"] = Value::Bool(true);
+                }
+                // On a network, but it cannot forward: not offered.
+                if row["name"] == "dvps" {
+                    row["networks"] = serde_json::json!([{"cidr": "10.0.0.0/24", "iface": "ens3"}]);
+                    row["forwards"] = Value::Bool(false);
+                }
             }
         }
         // First run: no device but this one, nothing waiting, nothing sent.
@@ -3210,7 +3820,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
                 st["lockdown"] = Value::Bool(key == "lock" || key == "lockwait" || (scr == "F" && !key.starts_with("key") && key != "thisask"));
             }
             let ago = |h: u64| serde_json::json!(now - h * 3600);
-            d.push(serde_json::json!({"name": "mini", "tier": "MESH", "online": null, "mesh": "mini.lion", "caps": []}));
+            d.push(serde_json::json!({"name": "mini", "tier": "FLEET", "online": null, "mesh": "mini.lion", "caps": []}));
             d.push(serde_json::json!({"name": "pi", "tier": "FLEET", "online": false, "lastSeen": ago(30), "mesh": "pi.lion", "address": "fd7a:115c:a1e0::7", "caps": []}));
             d.push(serde_json::json!({"name": "guest-box", "tier": "EPHEMERAL", "online": true, "route": "direct", "routeShown": "direct", "ephemeral": true, "caps": ["transfer"]}));
             d.push(serde_json::json!({"name": "devbox", "tier": "NEEDS REVIEW", "online": false, "lastSeen": ago(290), "caps": []}));
@@ -3226,7 +3836,18 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         }
     }
     // `grants --json` (#1002, on main): live and preview renders alike.
-    let grants = pv.get("grants").cloned();
+    let mut grants = pv.get("grants").cloned();
+    // After End now: the CLI's rows say that device's own grant here ended
+    // (the window keeps no "ended" of its own).
+    if matches!(key, "samend" | "ended") {
+        let who = if key == "ended" { "kim" } else { "sam" };
+        let dev = if who == "kim" { pv["kim"]["key"].clone() } else { devices.pointer("/data/devices").and_then(Value::as_array).and_then(|d| d.iter().find(|x| x["name"] == who)).map(|x| x["key"].clone()).unwrap_or(Value::Null) };
+        if let Some(rows) = grants.as_mut().and_then(|g| g["grants"].as_array_mut()) {
+            rows.retain(|r| r["access"]["device"] != dev);
+            rows.push(serde_json::json!({"name": "e0d0000000000000000000000000000000000000000000000000000000000000", "summary": format!("from {who} may send files on this device until now"),
+                "state": "ended", "counts": false, "verb": "files", "until": now, "ends_at": now, "of_device": dev, "access": null}));
+        }
+    }
     let generation = st.borrow_mut().begin();
     {
         let mut s = st.borrow_mut();
@@ -3238,14 +3859,22 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         generation,
         Read {
             me: None,
-            devices: (!matches!(key, "readfail" | "fleetfail" | "settingsfail" | "activityfail")).then(|| devices.clone()),
-            requests: (key != "error").then(|| requests.clone()),
-            status: Some(status),
-            settings: Some(settings),
-            owner: Some(Some(v["owner"].clone())),
-            pending: Some(v["pending"].clone()),
-            keys: Some(v["keys"].clone()),
-            grants: Some(grants),
+            devices: if matches!(key, "readfail" | "fleetfail" | "settingsfail" | "activityfail") {
+                common::DaemonReply::NoAnswer(common::NoAnswer::TimedOut)
+            } else {
+                common::DaemonReply::Answered(devices.clone())
+            },
+            requests: if key == "error" { common::DaemonReply::NoAnswer(common::NoAnswer::TimedOut) } else { common::DaemonReply::Answered(requests.clone()) },
+            status: common::DaemonReply::Answered(status),
+            settings: Some(common::DaemonReply::Answered(settings)),
+            owner: Some(common::DaemonReply::Answered(v["owner"].clone())),
+            pending: Some(common::DaemonReply::Answered(v["pending"].clone())),
+            keys: Some(common::DaemonReply::Answered(v["keys"].clone())),
+            // A preview with no grants is a CLI that has no `grants`.
+            grants: Some(match grants {
+                Some(g) => common::DaemonReply::Answered(g),
+                None => common::DaemonReply::Refused("this tunlion has no grants command".into()),
+            }),
             view: None,
             access: None,
         },
@@ -3253,9 +3882,6 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     {
         let mut s = st.borrow_mut();
         s.now = now;
-        if matches!(key, "samend" | "ended") {
-            s.ended.insert(if key == "ended" { "kim" } else { "sam" }.into(), now);
-        }
         if matches!(key, "readfail" | "fleetfail" | "settingsfail" | "activityfail") {
             s.devices = wm::devices(&devices);
             s.read_at = now - 33 * 60;
@@ -3311,7 +3937,10 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
                 }
                 "keyask" | "keydeclined" => {
                     s.phone_for = "key".into();
+                    s.sel = "letin".into();
+                    s.fleet.here = true;
                     drop(s);
+                    ui.set_fleet_here(true);
                     ui.set_sheet(if key == "keyask" { "keymaking" } else { "key" }.into());
                 }
                 "ready" => s.sel = "studio".into(),
@@ -3339,10 +3968,19 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
                 c.st.borrow_mut().check.insert("nas".into(), r);
             }
         }
-        "offline" => sel(&c, "old-laptop", true),
+        "offline" | "offlinewhy" | "offlinenever" => sel(&c, "old-laptop", true),
         "jane" | "janeend" => sel(&c, "jane", false),
         "sam" | "samend" => sel(&c, "sam", false),
         "this" | "join" => sel(&c, "this", false),
+        // Send files opened: the devices by name and the rule behind it.
+        "thiswhy" => {
+            sel(&c, "this", false);
+            ui.set_here_open("transfer".into());
+            let me = c.st.borrow().me.clone();
+            c.st.borrow_mut().access.rules = common::access::rules(&serde_json::json!({"ok": true, "rules": [
+                {"name": "4f1c", "kind": "grant", "verb": "files", "who": {"type": "all"}, "on": {"type": "all"}, "on_matches": [me], "state": "counts", "sentence": "@all may send files to @all"}
+            ]}));
+        }
         "pinned" => {
             sel(&c, "jane", false);
             c.st.borrow_mut().pinned = Some(key_of("b20d64a7c1003da2c682a39fc85a63a0ea3832cfe4420290aec6afbcadf3e901"));
@@ -3364,7 +4002,6 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         "askok" => sel(&c, "nas", true),
         "askno" => sel(&c, "jane", false),
         "joined" | "ended" => sel(&c, "kim", false),
-        "remote" | "rwait" | "rcode" => sel(&c, "dvps", true),
         "rename" => sel(&c, "studio", true),
         "folds" => {
             c.st.borrow_mut().off_open = true;
@@ -3382,6 +4019,12 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             c.st.borrow_mut().check.insert("nas".into(), wm::reach_result("nas", v.pointer("/reach/relay"), REACH_SECS));
             ui.set_addrs_open(true);
         }
+        "keynone" => {
+            let mut s = c.st.borrow_mut();
+            s.fleet.touchid = false;
+            s.phone_ok = false;
+            s.mac = true;
+        }
         "lock" => sel(&c, "studio", true),
         "lockwait" => {
             sel(&c, "studio", true);
@@ -3391,18 +4034,23 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             sel(&c, "this", false);
             ui.set_lock_confirm(key == "thisconfirm");
         }
-        "rules" | "open" | "compose" => sel(&c, "rules", false),
+        "rules" | "open" | "compose" | "asked" | "routeexit" => sel(&c, "rules", false),
         "groups" => sel(&c, "groups", false),
+        "waiting" => {
+            sel(&c, "groups", false);
+            c.st.borrow_mut().access.group = "servers".into();
+        }
         "default" => {
             sel(&c, "groups", false);
             c.st.borrow_mut().access.group = "@default".into();
         }
-        "device" => sel(&c, "studio", true),
+        "device" | "routes" | "routegrants" => sel(&c, "studio", true),
+        "useroute" => sel(&c, "nas", true),
+        "exituse" => sel(&c, "this", false),
         _ => {}
     }
     if preview {
-        let (rules, groups) = access_ui::contract();
-        access_ui::apply(&mut c.st.borrow_mut(), Some(rules), Some(groups));
+        access_ui::apply(&mut c.st.borrow_mut(), access_ui::contract(key));
         access_ui::fixture_state(ui, &mut c.st.borrow_mut(), key);
     }
     match key {
@@ -3461,7 +4109,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             ui.set_page_y(-430.0);
         }
         "samend" => {
-            c.toast("Ended sam's access to this Mac.", "Undo", false);
+            c.toast("Ended sam's access here (files).", "Undo", false);
             ui.set_toast_count("10 s".into());
         }
         "closed" => c.toast("tunlion is still running in the menu bar. Quit from there.", "", false),
@@ -3478,31 +4126,31 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         }
         "joined" => c.toast("kim is in. kim can ask to send files to this Mac until 15:35.", "End now", true),
         "ended" => {
-            c.toast("Ended kim's access to this Mac.", "Undo", false);
+            c.toast("Ended kim's access here (files).", "Undo", false);
             ui.set_toast_count("10 s".into());
         }
         _ => {}
     }
-    // Let someone in.
-    let devs: Vec<Choice> = ["This Mac (work-macbook-pro)", "dvps", "studio", "nas"]
-        .iter()
-        .zip(["this", "dvps", "studio", "nas"])
-        .map(|(l, v)| Choice { value: v.into(), label: (*l).into() })
-        .collect();
-    // Only a preview offers other devices (their codes need owner proof).
-    ui.set_sheet_devs(list(if preview { devs } else { devs.into_iter().take(1).collect() }));
-    ui.set_sheet_lens(list(["1 hour", "8 hours", "1 day", "1 week"].iter().map(|l| Choice { value: (*l).into(), label: (*l).into() }).collect()));
-    ui.set_sheet_untils(list(["15:35", "22:35", "tomorrow 14:35", "11 Dec"].iter().map(|s| SharedString::from(*s)).collect()));
+    // Let someone in: its page, on the path each state shows.
     ui.set_sheet_code(v.pointer("/preview/code").and_then(Value::as_str).unwrap_or_default().into());
-    ui.set_sheet_code_until("14:45".into());
-    ui.set_sheet_live(preview);
     if matches!(key, "code" | "mcode") {
         ui.set_code_qr(qr_image(&wm::code_link(&ui.get_sheet_code())));
     }
+    let path = match key {
+        "letin" | "make" | "making" | "mcode" | "mconfirm" | "msign" | "mdone" | "cancelled" => Some(0),
+        "key" | "keynone" | "keymaking" | "keyshow" | "keyshown" | "keyopen" => Some(1),
+        "sheet" | "shell" | "code" | "codedone" | "nothing" => Some(2),
+        "asks" => Some(3),
+        _ => None,
+    };
+    if let Some(p) = path {
+        // The page as a click on its path opens it (a join key only where
+        // the owner key is: the fixture's Fleet says so).
+        c.st.borrow_mut().fleet.here = true;
+        ui.set_fleet_here(true);
+        open_letin(&c, Some(p));
+    }
     match key {
-        // Connect a device: the intents, then Make a join key (#1112).
-        "connect" => ui.set_sheet("connect".into()),
-        "key" => ui.set_sheet("key".into()),
         "keymaking" => ui.set_sheet("keymaking".into()),
         "keyshow" | "keyshown" => {
             let k = bridge::join_key::parse(r#"{"ok":true,"key_id":"7d1f3a9c0b2e4d6f","token":"tlk_7d1f3a9c0b2e4d6f_FIXTURE0000000000000000000000","groups":["ci"],"expires":1797000000,"ephemeral":true}"#).map_err(|e| e)?;
@@ -3512,22 +4160,60 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             ui.set_key_copied(key == "keyshown");
             c.st.borrow_mut().join_key = Some(k);
             ui.set_sheet("keyshow".into());
+            ui.set_capture_line(wm::CAPTURE_LINE.into());
         }
-        "sheet" => ui.set_sheet("sheet".into()),
-        "shell" => {
-            ui.set_sheet("sheet".into());
-            ui.set_sheet_what(2);
+        // Two join keys open, an invitation file and this window's code.
+        "keyopen" => {
+            let mut s = c.st.borrow_mut();
+            s.keys = Some(serde_json::json!({"ok": true, "keys": [
+                {"key_id": "3f9c2a7e5b1d0c84", "groups": ["servers"], "uses": 1, "used": 0, "expires": now + 86_400, "open": true},
+                {"key_id": "8d41b07c2e6f9a13", "groups": ["ci"], "used": 4, "expires": now + 30 * 86_400, "open": true}
+            ]}));
+            s.invitations = serde_json::json!([{"id": "a1b2c3d4e5f6", "name": "dana", "kind": "person", "usesLeft": 1, "maxUses": 1, "expires": now + 3 * 86_400}]);
+            s.code_shown = Some(("brave-otter-ruby-314".into(), now + 540));
         }
-        "code" => ui.set_sheet("code".into()),
-        // Make a code (`add --via code --json`), live: the form, the CLI
-        // working, the code it printed, and how it ended.
-        "make" | "making" | "mcode" | "mdone" | "cancelled" => {
-            ui.set_make_kind(0);
+        "shell" => ui.set_invite_shell(true),
+        "nothing" => ui.set_invite_files(false),
+        // Another person > Show code: the code, and what it gives.
+        "code" | "codedone" => {
+            ui.set_make_kind(1);
+            ui.set_make_name("".into());
+            let here = c.st.borrow().here.clone();
+            ui.set_make_gets(wm::invite_gets(1, wm::INVITE_DEFAULT_LENGTH as i32, &here).into());
+            if key == "code" {
+                ui.set_sheet("mcode".into());
+            } else {
+                let paired = serde_json::json!({"ok": true, "verb": "add", "label": "dana", "outcome": "paired"});
+                let (tone, line) = wm::code_end(Some(0), Some(&paired), false, true, "");
+                ui.set_make_tone(tone);
+                ui.set_make_line(wm::code_end_gets(tone, line, &ui.get_make_gets()).into());
+                ui.set_sheet("mdone".into());
+            }
+        }
+        // My own new device (`add --for device --via code --json`), live:
+        // the form, the CLI working, the code it printed, and how it ended.
+        "make" | "making" | "mcode" | "mconfirm" | "msign" | "mdone" | "cancelled" => {
             ui.set_make_name("phone".into());
             match key {
-                "make" => ui.set_sheet("make".into()),
+                "make" => {}
                 "making" => ui.set_sheet("making".into()),
                 "mcode" => ui.set_sheet("mcode".into()),
+                // The device that used the code asks to be one of yours, in
+                // the CLI's words; then the owner key is asked for (here on
+                // the phone, with its number).
+                "mconfirm" | "msign" => {
+                    let q = serde_json::json!({"event": "confirm", "ask": "phone asks to be one of your devices.", "name": "phone",
+                        "key": "key 81eb 37bf 5045 2ec5",
+                        "compare": "Compare this name and key with the joining device's screen. Yes signs it in with your owner key; a code only proves someone typed it, not whose device it is."});
+                    if let wm::CodeLine::Confirm(q) = wm::code_line(&q.to_string()) {
+                        show_confirm(ui, &q);
+                    }
+                    if key == "msign" {
+                        ui.set_confirm_yes(true);
+                        ui.set_confirm_number(42);
+                        ui.set_sheet("msign".into());
+                    }
+                }
                 _ => {
                     let member = serde_json::json!({"ok": true, "verb": "add", "outcome": "member"});
                     let (tone, line) = if key == "mdone" { wm::code_end(Some(0), Some(&member), false, true, "phone") } else { wm::code_end(None, None, true, true, "phone") };
@@ -3545,25 +4231,9 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             ui.set_entry("studio-mini".into());
             ui.set_sheet("rename".into());
         }
-        "long" => {
-            ui.set_sheet("long".into());
-            ui.set_sheet_code(v.pointer("/preview/long_code").and_then(Value::as_str).unwrap_or_default().into());
-        }
-        "remote" | "rwait" | "rcode" => {
-            ui.set_sheet(match key {
-                "remote" => "sheet",
-                "rwait" => "rwait",
-                _ => "code",
-            }
-            .into());
-            ui.set_sheet_dev(1);
-            ui.set_sheet_what(2);
-            if key == "rcode" {
-                ui.set_sheet_made_by("dvps".into());
-            }
-        }
         _ => {}
     }
+    render_open(ui, &c.st.borrow());
     Ok(st)
 }
 
@@ -3576,7 +4246,7 @@ mod tests {
     #[test]
     fn a_page_for_a_device_that_is_gone_goes_to_this_device() {
         let mut s = State::new("laptop".into(), 1000);
-        s.devices = wm::devices(&serde_json::json!({"data": {"devices": [{"name": "studio", "tier": "MESH", "online": true, "mesh": "studio.lion", "caps": []}]}}));
+        s.devices = wm::devices(&serde_json::json!({"data": {"devices": [{"name": "studio", "tier": "FLEET", "online": true, "mesh": "studio.lion", "caps": []}]}}));
         s.sel = "studio".into();
         s.leave_gone_page();
         assert_eq!(s.sel, "studio");
@@ -3589,14 +4259,17 @@ mod tests {
     }
 
     #[test]
-    fn a_read_that_ends_after_a_newer_one_was_applied_is_dropped() {
+    fn a_read_that_ends_after_a_newer_one_gives_only_what_the_newer_did_not() {
         let mut s = State::new("me".into(), 0);
         let poll = s.begin();
         let after_change = s.begin();
-        assert!(s.fresh(after_change));
-        assert!(!s.fresh(poll), "the older poll would undo the change");
+        assert!(s.fresh(Part::Devices, after_change));
+        assert!(!s.fresh(Part::Devices, poll), "the older poll would undo the change");
+        // The newer read did not ask for the name: the older one still gives it.
+        assert!(s.fresh(Part::Me, poll));
+        assert!(!s.newest(Part::Devices, poll) && s.newest(Part::Fleet, poll));
         let (a, b) = (s.begin(), s.begin());
-        assert!(s.fresh(a) && s.fresh(b));
+        assert!(s.fresh(Part::Devices, a) && s.fresh(Part::Devices, b));
     }
 
     #[test]
@@ -3606,7 +4279,7 @@ mod tests {
         assert_eq!(route("asks"), ("requests".to_string(), None));
         assert_eq!(route(""), ("this".to_string(), None));
         assert_eq!(route("ask=x"), ("this".to_string(), None), "a malformed id opens This Mac");
-        assert_eq!(route("code"), ("this".to_string(), None), "Make a code is This Mac's sheet");
+        assert_eq!(route("code"), ("letin".to_string(), None), "Make a code is Let someone in");
     }
 
     fn signed(id: &str, target: &str) -> wm::Signed {
@@ -3616,8 +4289,10 @@ mod tests {
             asker_device: "jane".into(),
             asker_kind: ux::Kind::Person,
             verb: ux::Verb::Shell { as_root: false },
+            network: None,
             target: target.into(),
             target_is_here: true,
+            approve_with: Some("device_key".into()),
             target_headless: None,
             target_lockdown: false,
             wants: None,
@@ -3678,6 +4353,7 @@ mod tests {
         let mut k = SIGNED_KEYS;
         let mut owner = signed(&rid("aa"), "build-server");
         owner.target_is_here = false;
+        owner.approve_with = Some("owner_proof".into());
         owner.proofs = vec!["owner_key_touchid".into()];
         owner.route = ux::Route::Primary;
         merge_signed(&mut s.signed, &[owner], &mut k, 0);

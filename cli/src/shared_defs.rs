@@ -163,7 +163,7 @@ pub(crate) use filament_peerloop::limits::VERIFY_PROBE_SID;
 pub(crate) const MAX_VERIFY_FAILS: u32 = 3;
 
 /// Sidecar metadata for a partial receive (`<name>.part.meta`).
-/// JSON {"size":N,"head":"hex","full":"hex"}; legacy files hold a bare size string.
+/// JSON {"size":N,"head":"hex","full":"hex"}.
 /// `full` is the whole-file sha256 the sender offered (P4), persisted so a
 /// resume after a process restart can still verify-on-completion.
 ///

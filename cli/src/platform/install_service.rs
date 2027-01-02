@@ -47,7 +47,6 @@ fn write_root_file(am_root: bool, path: &str, content: &str) -> bool {
 /// place; non-root without a terminal does not prompt.
 #[cfg(target_os = "linux")]
 pub(crate) fn ensure_resolved_polkit_rule_for(user: &str) -> bool {
-    use std::io::IsTerminal as _;
     let path = crate::platform::POLKIT_RESOLVED_RULE_PATH;
     let want = crate::platform::polkit_resolved_rule(user);
     if std::fs::read_to_string(path).ok().as_deref() == Some(want.as_str()) {
@@ -57,7 +56,7 @@ pub(crate) fn ensure_resolved_polkit_rule_for(user: &str) -> bool {
         return false;
     }
     let am_root = unsafe { libc::geteuid() } == 0;
-    if !am_root && !std::io::stdin().is_terminal() {
+    if !am_root && !crate::platform::stdin_is_terminal() {
         return false;
     }
     if !write_root_file(am_root, path, &want) {
@@ -230,20 +229,19 @@ pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// macOS: a LaunchDaemon, elevating through the administrator prompt.
-/// Elsewhere there is no working system tier yet, so refuse before asking for
-/// elevation rather than after.
+/// No system tier off Linux: refused before asking for elevation. macOS needs
+/// none (a root LaunchDaemon would be a second identity, and the user service
+/// already has the kernel overlay through the network helper); elsewhere
+/// there is no working one yet. [`platform::ServiceHost::system_tier`] decides.
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn install_system_service(argv: &[String]) -> Result<()> {
+    let _ = argv;
     let host = platform::ServiceHost::detect();
-    if host != platform::ServiceHost::Launchd {
-        let hint = host.install_instructions();
-        bail!("--install --system is not supported on this platform. {hint}");
+    if host.system_tier() == platform::SystemTier::NotNeeded {
+        bail!("{}", crate::render::system_tier_not_needed());
     }
-    let exe = std::env::current_exe()?;
-    host.install_system(&exe, argv)?;
-    crate::render::service_macos_ok();
-    Ok(())
+    let hint = host.install_instructions();
+    bail!("--install --system is not supported on this platform. {hint}");
 }
 
 #[cfg(all(test, target_os = "linux"))]

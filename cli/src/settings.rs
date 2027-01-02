@@ -75,6 +75,11 @@ pub struct Setting {
     pub help: &'static str,
 }
 
+/// What the `name` setting is, in the words `set` and its help show. It says
+/// what happens: on one of the owner's devices the name others list is the
+/// owner-signed one, so a change signs a rename ([`set_own_name`]).
+pub(crate) const NAME_HELP: &str = "This device's name, the one other devices list it by. On one of your devices the owner signs it, so a change is a signed rename that asks for owner proof, as `tunlion devices rename laptop studio` does for another device (default: this host's name). TUNLION_NAME sets it only until the owner names this device";
+
 const RELAY_VALS: &[&str] = &["auto", "always", "never"];
 const L3_MODE_VALS: &[&str] = &["auto", "kernel", "userspace"];
 const EXPLICIT_ONLY_VALS: &[&str] = &["auto", "on", "off"];
@@ -91,7 +96,7 @@ pub fn registry() -> &'static [Setting] {
             scope: ScopeKind::GlobalOnly,
             env: Some("TUNLION_NAME"),
             daemon: true,
-            help: "Display name other devices see (default: your platform username@hostname)",
+            help: NAME_HELP,
         },
         Setting {
             key: "server",
@@ -170,20 +175,22 @@ pub fn registry() -> &'static [Setting] {
             daemon: false,
             help: "Allow-list (closed set): only these interfaces or subnets are eligible. Complements avoid; setting either replaces the membership config.",
         },
-        // Subnet routing. Two settings because advertising and accepting are
-        // different trust decisions made by different people: the router's owner
-        // decides what to offer, and each peer's owner decides whether to believe
-        // it. Collapsing them into one flag would make believing automatic.
+        // Subnet routes and exit nodes are the owner's grants, signed from
+        // any device (`tunlion grant phone route:192.168.1.0/24 --on studio`):
+        // the router serves what a grant names it for and it is on
+        // (filament_peerloop::mesh::route::served_prefixes), the receiver
+        // installs what a grant gives it (decide_route). No setting adds a
+        // route. Which granted exit node a device uses is its own choice.
         Setting {
-            key: "advertise-routes",
-            aliases: &["advertise"],
-            store: "advertise-routes",
-            kind: Kind::List,
-            default: "",
+            key: "exit-node",
+            aliases: &["exit"],
+            store: "exit-node",
+            kind: Kind::Str,
+            default: "granted",
             scope: ScopeKind::GlobalOnly,
             env: None,
             daemon: true,
-            help: "CIDRs this machine can reach and offers to carry for peers (a subnet router). Reaching a LAN needs this on the machine that sits on it; peers additionally need accept-routes for this device.",
+            help: "The exit node this device sends its internet traffic through: granted (the one the owner granted it, the default), none, or one of the granted devices by name.",
         },
         Setting {
             key: "route-snat",
@@ -215,23 +222,6 @@ pub fn registry() -> &'static [Setting] {
             env: None,
             daemon: true,
             help: "Carry overlay traffic to DIRECT peers over kernel WireGuard instead of QUIC datagrams. Linux only, needs wireguard-tools and CAP_NET_ADMIN; falls back to the QUIC path per peer when unavailable.",
-        },
-        Setting {
-            key: "accept-routes",
-            aliases: &["accept"],
-            store: "accept-routes",
-            kind: Kind::Bool,
-            // DEFAULT OFF, and this is the security property, not a preference.
-            // An overlay ADDRESS is self-certifying: it derives from the peer's
-            // key, so an announce proves it. A PREFIX does not derive from any
-            // key, so "I can reach 10.0.0.0/24" is an unbacked claim, and any
-            // peer could otherwise claim to be the path to your bank. Off until
-            // a human says otherwise, per device.
-            default: "off",
-            scope: ScopeKind::GlobalOrPeer,
-            env: None,
-            daemon: true,
-            help: "Install subnet routes advertised by a device. OFF by default: a prefix is a claim about what someone can reach, and unlike an overlay address it is not provable from their key. Scope it per device with --peer.",
         },
         Setting {
             key: "auto-extract",
@@ -381,6 +371,51 @@ pub fn registry() -> &'static [Setting] {
             env: None,
             daemon: true,
             help: "Interfaces where local discovery stays silent (no beacons, no probes, no replies): interface names or CIDRs, e.g. eth1,10.20.0.0/16. Remembered addresses of paired devices are still dialed.",
+        },
+        // Privacy. Telemetry is on unless turned off, like the Google STUN
+        // default (owner decision 2027-01-01). This `default` is the one
+        // place that decides it: setup's question (`default_on`), the daemon
+        // (diag::telemetry_opted_in), `get`, doctor and the desktop app's
+        // Settings all read it. Nothing leaves the machine while it is off
+        // (diag::beacon_allowed).
+        Setting {
+            key: "telemetry",
+            aliases: &[],
+            store: "telemetry",
+            kind: Kind::Bool,
+            default: "on",
+            scope: ScopeKind::GlobalOnly,
+            env: None,
+            daemon: false,
+            help: "Send connection diagnostics (timings and failure reasons only, no names or contents) to the signaling server to help fix failures. On unless you turn it off.",
+        },
+        // The STUN servers asked to find direct paths. The owner's list is the
+        // only source: the signaling server's advertised STUN is ignored
+        // (filament_transport::net::ice_with_stun). `none` is the empty list.
+        Setting {
+            key: "stun",
+            aliases: &[],
+            store: "stun",
+            kind: Kind::List,
+            default: filament_transport::net::DEFAULT_STUN,
+            scope: ScopeKind::GlobalOnly,
+            env: None,
+            daemon: false,
+            help: "STUN servers that find direct paths; each sees this device's public IP. Add one: tunlion set stun +stun:host:port. Remove one: tunlion set stun -- -stun:host:port. None: tunlion set stun none (devices still connect through the relay).",
+        },
+        // One UDP port for every direct connection of this device
+        // (filament_transport::direct::port decides it, the daemon's direct
+        // listener binds it), so a firewalled host opens exactly one port.
+        Setting {
+            key: filament_transport::direct::port::SETTING,
+            aliases: &[],
+            store: filament_transport::direct::port::SETTING,
+            kind: Kind::Str,
+            default: "auto",
+            scope: ScopeKind::GlobalOnly,
+            env: None,
+            daemon: true,
+            help: "The UDP port direct connections use on this device: auto (47822) or a port from 1 to 65535. On a firewalled host, allow incoming UDP on it in the firewall. Takes effect when the daemon restarts; if another program holds it, the daemon uses a random port and doctor says so.",
         },
         Setting {
             key: "gate.settle_ms",
@@ -557,6 +592,8 @@ pub enum Origin {
     Peer(String),
     Global,
     Default,
+    /// This device's name as the owner signed it: not stored here.
+    Signed,
 }
 
 impl Origin {
@@ -566,6 +603,7 @@ impl Origin {
             Origin::Peer(d) => format!("peer:{d}"),
             Origin::Global => "config".into(),
             Origin::Default => "default".into(),
+            Origin::Signed => "owner-signed".into(),
         }
     }
 }
@@ -581,6 +619,14 @@ pub(crate) fn effective_default(s: &Setting) -> String {
 /// Resolve the effective value of a setting and where it came from.
 /// `peer` is consulted only for `GlobalOrPeer` settings.
 pub fn resolve(s: &Setting, peer: Option<&str>) -> (String, Origin) {
+    // This device's name is the one maker's (`display_name`): once the owner
+    // signed one, that is the name, whatever is stored here.
+    // Asked of the one owner: the signed name, else the proposal below.
+    if s.key == "name" {
+        if let filament_peerloop::device_name::SignedName::Named(signed) = crate::own_signed_name() {
+            return (signed, Origin::Signed);
+        }
+    }
     resolve_at(&config_dir(), s, peer)
 }
 
@@ -728,11 +774,6 @@ fn lockdown_outside_note(key: &str, value: &str, color: bool) {
     }
 }
 
-/// Whether this process runs in a shell or exec served to another device.
-fn in_remote_session() -> bool {
-    std::env::var_os(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV).is_some()
-}
-
 pub fn get_str(key: &str, peer: Option<&str>) -> Option<String> {
     get_str_at(&config_dir(), key, peer)
 }
@@ -804,27 +845,148 @@ fn canonicalize(s: &Setting, raw: &str) -> Result<String> {
             }
         }
         Kind::Str if s.key == "shell-user" => validate_lend(raw),
+        Kind::Str if s.key == filament_transport::direct::port::SETTING => validate_direct_port(raw),
         Kind::Str => {
             check_text(s.key, raw)?;
             Ok(raw.to_string())
         }
         Kind::List if s.key == "network.transports" => validate_transports(raw),
+        Kind::List if s.key == "stun" => validate_stun(raw),
         Kind::List => {
-            if s.key == "advertise-routes" {
-                for item in raw.split(',').map(str::trim).filter(|i| !i.is_empty()) {
-                    if !is_cidr(item) {
-                        bail!("'{item}' is not a CIDR; advertise-routes takes prefixes like 192.168.1.0/24");
-                    }
-                }
-            }
-            // An EMPTY list is how a list setting is cleared, and clearing is
-            // not an edge case: `advertise-routes ''` is how a subnet router or
-            // exit node WITHDRAWS what it offers. Refusing it meant a node could
-            // start carrying traffic for its peers and had no way to stop short
-            // of editing config by hand.
+            // An EMPTY list is how a list setting is cleared (`set avoid ''`),
+            // not an error.
             Ok(raw.to_string())
         }
     }
+}
+
+/// The STUN list, canonical: each item a `stun:`/`stuns:` URL with a host
+/// (a bare `host:port` gets `stun:`), no repeats, joined by commas. Empty or
+/// `none` is the empty list, stored as `none` (an empty stored value reads as
+/// unset, which would bring the default back). Pure.
+pub(crate) fn validate_stun(raw: &str) -> Result<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        if item.eq_ignore_ascii_case(filament_transport::net::STUN_NONE) {
+            continue;
+        }
+        let lower = item.to_ascii_lowercase();
+        let url = if lower.starts_with("stun:") || lower.starts_with("stuns:") { item.to_string() } else { format!("stun:{item}") };
+        let rest = url.split_once(':').map(|(_, r)| r).unwrap_or_default();
+        let host = rest.split('?').next().unwrap_or_default();
+        if host.is_empty() || host.starts_with(['+', '-']) || host.contains('/') || host.contains(char::is_whitespace) || lower.starts_with("turn") {
+            bail!("'{item}' is not a STUN server; stun takes URLs like stun:stun.example.net:3478");
+        }
+        if !out.contains(&url) {
+            out.push(url);
+        }
+    }
+    Ok(if out.is_empty() { filament_transport::net::STUN_NONE.to_string() } else { out.join(",") })
+}
+
+/// A `+item` or `-item` value adds to or removes from a list setting's
+/// current value instead of replacing it; any other value is the whole new
+/// value. Items are comma separated after the sign. A value that starts with
+/// a dash comes after `--` on the command line (`set stun -- -stun:h:p`), as
+/// every dash value already does; the app's argv always puts it there. `none` (the STUN list's
+/// empty word) counts as no items. Pure.
+pub(crate) fn list_edit(kind: Kind, current: &str, raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    let (add, rest) = match raw.chars().next() {
+        Some('+') => (true, &raw[1..]),
+        Some('-') => (false, &raw[1..]),
+        _ => return Ok(raw.to_string()),
+    };
+    if kind != Kind::List {
+        bail!("'{raw}': a leading + or - adds to or removes from a list setting; this one takes a single value");
+    }
+    let items: Vec<&str> = rest.split(',').map(str::trim).filter(|i| !i.is_empty()).collect();
+    if items.is_empty() {
+        bail!("nothing to {} after the {}", if add { "add" } else { "remove" }, if add { "+" } else { "-" });
+    }
+    let mut list: Vec<String> = current
+        .split(',')
+        .map(str::trim)
+        .filter(|i| !i.is_empty() && !i.eq_ignore_ascii_case(filament_transport::net::STUN_NONE))
+        .map(str::to_string)
+        .collect();
+    for item in items {
+        let at = list.iter().position(|x| x == item || x.strip_prefix("stun:") == Some(item));
+        match (add, at) {
+            (true, None) => list.push(item.to_string()),
+            (true, Some(_)) => {}
+            (false, Some(i)) => {
+                list.remove(i);
+            }
+            (false, None) => bail!("'{item}' is not in the list (now: {})", if list.is_empty() { "empty".to_string() } else { list.join(",") }),
+        }
+    }
+    Ok(list.join(","))
+}
+
+/// The whole value a `set` writes: a list edit applied to this scope's
+/// current value, or the value as given.
+fn full_value(s: &Setting, peer: Option<&str>, raw: &str) -> Result<String> {
+    list_edit(s.kind, &resolve(s, peer).0, raw)
+}
+
+// ------------------------------------------------------- setup's questions --
+
+/// Setup's telemetry question. Its default is the setting's (`default_on`),
+/// so the bracket says [Y/n]; a test holds the two together.
+pub(crate) const TELEMETRY_PROMPT: &str =
+    "  Send connection diagnostics to help fix failures? Timings and failure reasons only, no names or contents. [Y/n] ";
+/// Setup's STUN question. Default yes.
+pub(crate) const STUN_PROMPT: &str = "  Use Google's public STUN server (stun.l.google.com) to find direct paths? Google sees this device's public IP when it connects. [Y/n] ";
+
+/// Whether a bool setting is on when it was never set: its registry
+/// default, read, never restated. Setup's yes/no default for a bool
+/// setting comes from here.
+pub(crate) fn default_on(key: &str) -> bool {
+    find(key).is_some_and(|s| truthy(&effective_default(s)))
+}
+
+/// A yes/no answer: empty or anything unrecognised takes the default. Pure.
+pub(crate) fn yes_no_answer(answer: &str, default_yes: bool) -> bool {
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => true,
+        "n" | "no" => false,
+        _ => default_yes,
+    }
+}
+
+/// What setup writes for each answer: telemetry on or off; the Google STUN
+/// list kept, or the empty list. Pure.
+pub(crate) fn privacy_values(telemetry: bool, google_stun: bool) -> [(&'static str, &'static str); 2] {
+    [
+        ("telemetry", if telemetry { "on" } else { "off" }),
+        ("stun", if google_stun { filament_transport::net::DEFAULT_STUN } else { filament_transport::net::STUN_NONE }),
+    ]
+}
+
+/// Setup's two privacy questions, each asked once: a setting already in the
+/// config file is the earlier answer and is not asked again. Without a
+/// terminal nothing is asked and the defaults stand (telemetry on, Google
+/// STUN on).
+pub(crate) fn ask_privacy_once(interactive: bool) -> Result<()> {
+    if !interactive {
+        return Ok(());
+    }
+    let asked = |key: &str| global_get(find(key).map(|s| s.store).unwrap_or(key)).is_some();
+    let telemetry = if asked("telemetry") {
+        None
+    } else {
+        Some(yes_no_answer(&crate::prompt_line(TELEMETRY_PROMPT).unwrap_or_default(), default_on("telemetry")))
+    };
+    let stun = if asked("stun") { None } else { Some(yes_no_answer(&crate::prompt_line(STUN_PROMPT).unwrap_or_default(), true)) };
+    let [t, g] = privacy_values(telemetry.unwrap_or_else(|| default_on("telemetry")), stun.unwrap_or(true));
+    if telemetry.is_some() {
+        set(t.0, t.1, None)?;
+    }
+    if stun.is_some() {
+        set(g.0, g.1, None)?;
+    }
+    Ok(())
 }
 
 /// The accounts a machine lends (`shell-user`), canonical: each a possible
@@ -842,6 +1004,16 @@ pub(crate) fn validate_lend(raw: &str) -> Result<String> {
         }
     }
     Ok(out.join(","))
+}
+
+/// The direct port, canonical: `auto`, or the port as a plain number. The
+/// refusal is the one `direct::port::parse_setting` gives. Pure.
+pub(crate) fn validate_direct_port(raw: &str) -> Result<String> {
+    match filament_transport::direct::port::parse_setting(raw) {
+        Ok(Some(p)) => Ok(p.to_string()),
+        Ok(None) => Ok("auto".to_string()),
+        Err(e) => bail!("{e}"),
+    }
 }
 
 /// `auto`, or a list of known transports that keeps `direct` and `relay`
@@ -976,6 +1148,23 @@ pub fn set(key: &str, value: &str, peer: Option<&str>) -> Result<Change> {
     set_with(key, value, peer, false)
 }
 
+/// `explicit-only` lives in the access store's local state, where the gates
+/// read it (`auto`: none, so an owner device's default decides). With no
+/// store there is nothing to write: the device has no gates yet.
+fn explicit_only_to_store(value: &str) -> Result<()> {
+    use filament_peerloop::access_store::PersistentAccessStore;
+    let dir = config_dir();
+    if !PersistentAccessStore::has_files(&dir) {
+        return Ok(());
+    }
+    let want = match value {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    };
+    crate::owner_proof::set_explicit_only_in_store(&dir, want)
+}
+
 /// `set`, with the prefer strength (`--hard`) that only `prefer` stores.
 pub fn set_with(key: &str, value: &str, peer: Option<&str>, hard: bool) -> Result<Change> {
     let s = lookup(key)?;
@@ -985,14 +1174,18 @@ pub fn set_with(key: &str, value: &str, peer: Option<&str>, hard: bool) -> Resul
         }
         require_peer_known(&crate::device_names::DeviceAddr::new(p))?;
     }
+    let value = &full_value(s, peer, value)?;
     let new = canonicalize(s, value)?;
-    if let Some(no) = lockdown_off_refusal(s.key, new == "off", in_remote_session()) {
+    if let Some(no) = lockdown_off_refusal(s.key, new == "off", crate::consent::remote_session()) {
         bail!("{no}");
     }
     if s.key == "lockdown" && new == "on" {
         // The latch keeps lockdown on whatever the file later says, until the
         // owner approves turning it off.
         filament_peerloop::access_gate::record_lockdown_on(&global_path());
+    }
+    if s.key == "explicit-only" {
+        explicit_only_to_store(&new)?;
     }
     let stored = encode_for_store(s, &new, hard);
     let scope_str = peer.map(|p| format!("peer:{p}")).unwrap_or_else(|| "global".into());
@@ -1024,7 +1217,7 @@ pub fn unset(key: &str, peer: Option<&str>) -> Result<Change> {
     if peer.is_some() && s.scope == ScopeKind::GlobalOnly {
         bail!("'{}' is global-only; drop --peer", s.key);
     }
-    if let Some(no) = lockdown_off_refusal(s.key, true, in_remote_session()) {
+    if let Some(no) = lockdown_off_refusal(s.key, true, crate::consent::remote_session()) {
         bail!("{no}");
     }
     let before = resolve(s, peer).0;
@@ -1112,17 +1305,22 @@ async fn announce_to_daemon(key: &str, value: &str, color: bool) {
     // once none is left (never a re-read of a file a session could still edit).
     let sent = (key == "lockdown").then_some(value);
     let (tone, msg) = match crate::ctl::try_reconfigure_to(key, sent).await {
-        Some(v) if v["live"].as_bool() == Some(true) => {
+        crate::ctl::DaemonReply::Answered(v) if v["live"].as_bool() == Some(true) => {
             if let Some(line) = lockdown_left_line(sent, v["left"].as_u64().unwrap_or(0)) {
                 ui::say(&format!("  {}", ui::paint_when(color, ui::Tone::Warn, &line)));
             }
             (ui::Tone::Ok, "applied to the running daemon".to_string())
         }
-        Some(_) => (ui::Tone::Dim, "takes effect on next `tunlion up`".to_string()),
-        None => (
+        crate::ctl::DaemonReply::Answered(_) => (ui::Tone::Dim, "takes effect on next `tunlion up`".to_string()),
+        crate::ctl::DaemonReply::Refused(why) => (
+            ui::Tone::Warn,
+            format!("NOT applied: the running daemon refused it: {why}"),
+        ),
+        crate::ctl::DaemonReply::NoAnswer(why) => (
             ui::Tone::Warn,
             format!(
-                "NOT applied: the running daemon did not answer on its control socket ({}); restart it to apply: {}",
+                "NOT applied: {} ({}); restart it to apply: {}",
+                why.sentence(),
                 crate::ctl::control_sock_path().display(),
                 crate::update_cmd::restart_line(None)
             ),
@@ -1135,8 +1333,18 @@ async fn announce_to_daemon(key: &str, value: &str, color: bool) {
 /// one or more = remove each device's per-peer override.
 pub async fn run_unset(key: &str, peers: &[String]) -> Result<()> {
     let s = lookup(key)?;
+    if s.key == "name" {
+        match crate::own_signed_name() {
+            filament_peerloop::device_name::SignedName::Named(n) => bail!(
+                "this device's name is {n}, the name the owner signed for it, so there is nothing to reset; rename it with `tunlion set name <new-name>`"
+            ),
+            // The setting is only the proposal: clearing it is the same
+            // whether or not the store answered.
+            filament_peerloop::device_name::SignedName::NoAnswer | filament_peerloop::device_name::SignedName::Unnamed => {}
+        }
+    }
     if s.key == "lockdown" && peers.is_empty() && lockdown_on() {
-        if let Some(no) = lockdown_off_refusal(s.key, true, in_remote_session()) {
+        if let Some(no) = lockdown_off_refusal(s.key, true, crate::consent::remote_session()) {
             bail!("{no}");
         }
         return crate::lockdown_off::run(false).await;
@@ -1176,6 +1384,26 @@ pub async fn run_unset(key: &str, peers: &[String]) -> Result<()> {
 /// key was named, so `tunlion set relay --reset` (the help's own example)
 /// wiped the drop dir, the server and every per-device override too.
 #[allow(clippy::too_many_arguments)]
+/// `set name NEW`: this device's name, the one decision for every writer (the
+/// setting, the desktop's settings page and rename sheet, `devices rename`
+/// of this device). On one of the owner's devices the name others list is
+/// the owner-signed one, so the change is the signed rename of this device
+/// (`freeze_cmd::rename_self`, owner proof like every owner action); `None`:
+/// no signed name yet, the setting is the name setup and join will propose.
+pub(crate) async fn set_own_name(new: &str, json_out: bool, yes: bool) -> Option<Result<()>> {
+    match crate::own_signed_name() {
+        filament_peerloop::device_name::SignedName::Unnamed => None,
+        filament_peerloop::device_name::SignedName::NoAnswer => Some(Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Other, NAME_UNKNOWN_NOW))),
+        filament_peerloop::device_name::SignedName::Named(_) => Some(crate::freeze_cmd::rename_self(new.to_string(), json_out, yes).await),
+    }
+}
+
+/// Why `set name` changed nothing when the access store did not answer:
+/// whether the owner named this device is not known, so neither the signed
+/// rename nor the plain setting is the right write.
+pub(crate) const NAME_UNKNOWN_NOW: &str =
+    "nothing changed: this device's access store did not answer, so it is not known whether the owner named this device; try again in a moment";
+
 pub async fn run_set(
     key: Option<&str>,
     value: Option<&str>,
@@ -1252,13 +1480,22 @@ pub async fn run_set(
             // Validate the value once (fail fast before writing anything), and
             // every target device, so a typo in peer 2 never half-applies peer 1.
             // What is STORED is decided by `encode_for_store` inside `set_with`.
-            let new = canonicalize(s, v)?;
+            // A `+item`/`-item` list edit is checked against the first
+            // target's value here; each target applies it to its own.
+            let new = canonicalize(s, &full_value(s, peers.first().map(String::as_str), v)?)?;
             // Lockdown off takes the owner's approval at this device.
             if s.key == "lockdown" && new == "off" && !dry_run && lockdown_on() {
-                if let Some(no) = lockdown_off_refusal(s.key, true, in_remote_session()) {
+                if let Some(no) = lockdown_off_refusal(s.key, true, crate::consent::remote_session()) {
                     bail!("{no}");
                 }
                 return crate::lockdown_off::run(json_out).await;
+            }
+            // This device's name, once the owner signed one, changes by the
+            // owner's signed rename: the name every other device lists.
+            if s.key == "name" && !dry_run {
+                if let Some(done) = set_own_name(&new, json_out, yes).await {
+                    return done;
+                }
             }
             let strength_note = if s.key == "prefer" && hard { " (hard)" } else { "" };
             for p in peers {
@@ -1276,6 +1513,7 @@ pub async fn run_set(
             for tgt in targets {
                 if dry_run {
                     let old = resolve(s, tgt).0;
+                    let new = canonicalize(s, &full_value(s, tgt, v)?)?;
                     let scope_str = tgt.map(|p| format!("peer:{p}")).unwrap_or_else(|| "global".into());
                     eprintln!(
                         "would set {} {} {} ({}) {}{strength_note}",
@@ -1312,6 +1550,10 @@ pub async fn run_set(
             if !dry_run {
                 lockdown_outside_note(s.key, &last, color);
             }
+            // An exit node this device holds no grant for: ask the owner.
+            if !dry_run && s.key == "exit-node" {
+                crate::grant_cmd::exit_node_ask(&last, yes, json_out).await?;
+            }
             // Enabling the L3 overlay needs the kernel-TUN right for a
             // non-root daemon; grant it now (one sudo prompt) and the resolved
             // polkit rule for names, so `up` just works, no separate step.
@@ -1334,14 +1576,14 @@ pub async fn run_set(
 fn run_reset(dry_run: bool, yes: bool) -> Result<()> {
     let color = ui::stdout_color();
     // A reset turns lockdown off too: the same refusal from a remote session.
-    if let Some(no) = lockdown_off_refusal("lockdown", lockdown_on(), in_remote_session()) {
+    if let Some(no) = lockdown_off_refusal("lockdown", lockdown_on(), crate::consent::remote_session()) {
         bail!("{no}");
     }
     // Gather what would change so dry-run and the prompt are honest.
     let mut changes: Vec<String> = Vec::new();
     for s in registry() {
         let (cur, origin) = resolve(s, None);
-        if !matches!(origin, Origin::Default) {
+        if !matches!(origin, Origin::Default | Origin::Signed) {
             changes.push(format!("  {} {} {} {}", s.key, cur, ui::glyph_arrow(), effective_default(s)));
         }
     }
@@ -1362,7 +1604,7 @@ fn run_reset(dry_run: bool, yes: bool) -> Result<()> {
     }
     // Destructive: confirm at a TTY, require --yes in a pipe (never hang).
     if !yes {
-        if std::io::stdin().is_terminal() {
+        if crate::platform::stdin_is_terminal() {
             // Esc declines like n.
             let line = crate::prompt_line(
                 "reset ALL settings to defaults? this clears global + per-peer overrides [y/N] ",
@@ -1376,6 +1618,8 @@ fn run_reset(dry_run: bool, yes: bool) -> Result<()> {
             bail!("refusing to reset without --yes (non-interactive)");
         }
     }
+    // The `name` setting is only a proposal: a signed name is not a
+    // setting and no reset touches it.
     for s in registry() {
         global_remove(s.store)?;
     }
@@ -1534,12 +1778,7 @@ fn readout(json_out: bool) -> Result<()> {
         let (v, o) = resolve(s, None);
         let is_default = v.is_empty();
         let val = if is_default { "(none)".into() } else { v };
-        let where_ = match o {
-            Origin::Default => "default".into(),
-            Origin::Global => "config".into(),
-            Origin::Env(v) => format!("env:{v}"),
-            Origin::Peer(d) => format!("peer:{d}"),
-        };
+        let where_ = o.label();
         let help = setting_help_line(s);
         rows.push((s.key.into(), val, where_, help, is_default, false, String::new()));
 
@@ -1685,18 +1924,44 @@ pub fn extract_archive(path: &Path, into: &Path) -> Result<usize> {
 }
 
 #[cfg(test)]
+mod explicit_only_store_tests {
+    use filament_peerloop::access_store::PersistentAccessStore;
+
+    /// `setup` no longer copies the explicit-only setting into the access
+    /// store, so `set explicit-only` writes the store's local state itself:
+    /// the gates read it there, and a setting that only a migration read
+    /// would do nothing.
+    #[test]
+    fn set_explicit_only_takes_effect_in_the_access_store() {
+        let _cfg = crate::tests::scratch_config_dir("explicit_only_store");
+        let dir = super::config_dir();
+        PersistentAccessStore::open(&dir).unwrap().update_local_settings(|l| l.explicit_only = Some(true)).unwrap();
+        let read = || PersistentAccessStore::open(&dir).unwrap().local_state().explicit_only;
+        super::set_with("explicit-only", "off", None, false).unwrap();
+        assert_eq!(read(), Some(false));
+        super::set_with("explicit-only", "on", None, false).unwrap();
+        assert_eq!(read(), Some(true));
+        super::set_with("explicit-only", "auto", None, false).unwrap();
+        assert_eq!(read(), None, "auto: the owner-device default decides");
+    }
+
+    #[test]
+    fn set_explicit_only_without_a_store_writes_none() {
+        let _cfg = crate::tests::scratch_config_dir("explicit_only_nostore");
+        super::set_with("explicit-only", "off", None, false).unwrap();
+        assert!(!PersistentAccessStore::has_files(&super::config_dir()), "no store is created by a setting");
+    }
+}
+
+#[cfg(test)]
 mod tests {
 
-    /// Clearing a list is how a node WITHDRAWS what it offers. `set
-    /// advertise-routes ''` is the documented way to stop being a subnet router
-    /// or exit node, and it used to fail with "needs a comma-separated list",
-    /// so a node could start carrying its peers' traffic and had no supported
-    /// way to stop.
+    /// Clearing a list is a change, not a failure: `set avoid ''` empties it.
     #[test]
     fn an_empty_list_clears_the_setting_rather_than_failing() {
-        let spec = lookup("advertise-routes").expect("advertise-routes is a registered key");
+        let spec = lookup("avoid").expect("avoid is a registered key");
         assert_eq!(canonicalize(spec, "").ok().as_deref(), Some(""));
-        assert_eq!(canonicalize(spec, "10.0.0.0/8").ok().as_deref(), Some("10.0.0.0/8"));
+        assert_eq!(canonicalize(spec, "eth0").ok().as_deref(), Some("eth0"));
     }
     use super::*;
 
@@ -1758,6 +2023,145 @@ mod tests {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     }
 
+
+    #[test]
+    fn setup_answers_default_to_telemetry_and_google_stun() {
+        assert!(!yes_no_answer("", false) && yes_no_answer("", true));
+        assert!(yes_no_answer("Y", false) && !yes_no_answer("no", true));
+        assert_eq!(privacy_values(false, true), [("telemetry", "off"), ("stun", "stun:stun.l.google.com:19302")]);
+        assert_eq!(privacy_values(true, false), [("telemetry", "on"), ("stun", "none")]);
+        assert!(TELEMETRY_PROMPT.ends_with("[Y/n] ") && STUN_PROMPT.ends_with("[Y/n] "));
+        with_tmp_cfg(|| {
+            // No terminal: nothing asked, nothing written, defaults stand.
+            ask_privacy_once(false).unwrap();
+            assert!(global_get("telemetry").is_none() && global_get("stun").is_none());
+            assert!(get_bool("telemetry", None), "a non-interactive setup leaves diagnostics on");
+            // A "no" to Google is stored as the empty list and reads as no STUN.
+            for (k, v) in privacy_values(false, false) {
+                set(k, v, None).unwrap();
+            }
+            assert!(filament_transport::net::stun_list(get_str("stun", None).as_deref()).is_empty());
+        });
+    }
+
+    /// GUARD (owner decision 2027-01-01): connection diagnostics are on by
+    /// default, like the Google STUN server. Fails if the registry default
+    /// flips back to off, or if setup's question or an unset config stops
+    /// following it. tunlion-source-guards' one_decision_guard fails if a
+    /// second place names the key to decide it again.
+    #[test]
+    fn diagnostics_are_on_by_default() {
+        assert_eq!(find("telemetry").unwrap().default, "on", "diagnostics are on unless turned off");
+        assert!(default_on("telemetry"));
+        assert!(TELEMETRY_PROMPT.ends_with("[Y/n] "), "setup's bracket shows the setting's default");
+        assert!(yes_no_answer("", default_on("telemetry")), "Enter at setup keeps diagnostics on");
+        with_tmp_cfg(|| {
+            ask_privacy_once(false).unwrap();
+            let (value, origin) = resolve(find("telemetry").unwrap(), None);
+            assert!(value == "on" && matches!(origin, Origin::Default), "get and the desktop's Settings read on: {value}");
+            assert!(crate::diag::telemetry_opted_in(), "the daemon reads on");
+            set("telemetry", "off", None).unwrap();
+            assert!(!crate::diag::telemetry_opted_in(), "off still turns it off");
+        });
+    }
+
+    #[test]
+    fn telemetry_is_on_and_stun_is_google_by_default() {
+        with_tmp_cfg(|| {
+            assert!(get_bool("telemetry", None), "telemetry is on unless turned off");
+            assert_eq!(resolve(find("stun").unwrap(), None).0, "stun:stun.l.google.com:19302");
+            assert_eq!(get_str("stun", None).as_deref(), Some(filament_transport::net::DEFAULT_STUN));
+        });
+    }
+
+    #[test]
+    fn a_list_takes_plus_to_add_and_minus_to_remove() {
+        assert_eq!(list_edit(Kind::List, "a,b", "+c").unwrap(), "a,b,c");
+        assert_eq!(list_edit(Kind::List, "a,b", "+b").unwrap(), "a,b", "adding what is there changes nothing");
+        assert_eq!(list_edit(Kind::List, "a,b", "-a").unwrap(), "b");
+        assert_eq!(list_edit(Kind::List, "a", "-a").unwrap(), "");
+        assert_eq!(list_edit(Kind::List, "none", "+stun:x:1").unwrap(), "stun:x:1");
+        assert_eq!(list_edit(Kind::List, "", "+c,d").unwrap(), "c,d");
+        assert_eq!(list_edit(Kind::List, "a,b", "x,y").unwrap(), "x,y", "a plain value replaces the list");
+        assert!(list_edit(Kind::List, "a,b", "-z").is_err(), "removing what is absent says so");
+        assert!(list_edit(Kind::List, "a", "-").is_err());
+        assert!(list_edit(Kind::Str, "x", "-v").is_err(), "a single-value setting never takes a stray flag as its value");
+        assert_eq!(list_edit(Kind::Str, "x", "y").unwrap(), "y");
+    }
+
+    #[test]
+    fn list_add_and_remove_parse_as_documented() {
+        use clap::Parser;
+        let parse = |a: &[&str]| crate::Cli::try_parse_from(std::iter::once("tunlion").chain(a.iter().copied()));
+        assert!(parse(&["set", "stun", "+stun:stun.example.net:3478"]).is_ok());
+        assert!(parse(&["set", "stun", "--", "-stun:stun.example.net:3478"]).is_ok());
+        assert!(parse(&["set", "stun", "none"]).is_ok());
+    }
+
+    #[test]
+    fn direct_port_takes_a_port_or_auto_and_needs_a_restart() {
+        assert_eq!(validate_direct_port("auto").unwrap(), "auto");
+        assert_eq!(validate_direct_port("AUTO").unwrap(), "auto");
+        assert_eq!(validate_direct_port("").unwrap(), "auto");
+        assert_eq!(validate_direct_port("41641").unwrap(), "41641");
+        assert_eq!(validate_direct_port(" 041641 ").unwrap(), "41641");
+        assert_eq!(validate_direct_port("1").unwrap(), "1");
+        assert_eq!(validate_direct_port("65535").unwrap(), "65535");
+        for bad in ["0", "65536", "-5", "udp", "47820", "47821", "4164 1"] {
+            assert!(validate_direct_port(bad).is_err(), "{bad} accepted");
+        }
+        let s = find("direct-port").expect("direct-port is in the registry");
+        assert!(s.daemon, "the daemon binds the port at start: a change needs a restart");
+        assert!(s.scope == ScopeKind::GlobalOnly);
+        assert_eq!(canonicalize(s, "Auto").unwrap(), "auto");
+        assert!(canonicalize(s, "70000").is_err());
+        assert_eq!(crate::set_menu::group_of("direct-port"), "Connections");
+    }
+
+    #[test]
+    fn set_direct_port_round_trips_through_the_store() {
+        with_tmp_cfg(|| {
+            assert_eq!(get_str("direct-port", None).as_deref(), Some("auto"));
+            set("direct-port", "41641", None).unwrap();
+            assert_eq!(get_str("direct-port", None).as_deref(), Some("41641"));
+            assert_eq!(filament_transport::direct::port::wanted(get_str("direct-port", None).as_deref()), 41641);
+            assert!(set("direct-port", "0", None).is_err());
+            assert_eq!(get_str("direct-port", None).as_deref(), Some("41641"), "a refused value leaves the stored one");
+            unset("direct-port", None).unwrap();
+            assert_eq!(filament_transport::direct::port::wanted(get_str("direct-port", None).as_deref()), 47822);
+        });
+    }
+
+    #[test]
+    fn stun_values_are_urls_and_empty_is_none() {
+        assert_eq!(validate_stun("stun:a.example:3478").unwrap(), "stun:a.example:3478");
+        assert_eq!(validate_stun("a.example:3478").unwrap(), "stun:a.example:3478");
+        assert_eq!(validate_stun("stun:a:1,stun:a:1,stuns:b:2").unwrap(), "stun:a:1,stuns:b:2");
+        assert_eq!(validate_stun("").unwrap(), "none");
+        assert_eq!(validate_stun("none").unwrap(), "none");
+        assert!(validate_stun("turn:relay.example:3478").is_err());
+        assert!(validate_stun("stun:").is_err());
+        assert!(validate_stun("+stun:a:1").is_err(), "an edit sign is never part of a URL");
+    }
+
+    #[test]
+    fn set_stun_adds_removes_and_empties_through_the_store() {
+        with_tmp_cfg(|| {
+            let g = filament_transport::net::DEFAULT_STUN;
+            set("stun", "+stun:stun.example.net:3478", None).unwrap();
+            assert_eq!(get_str("stun", None).unwrap(), format!("{g},stun:stun.example.net:3478"));
+            set("stun", &format!("-{g}"), None).unwrap();
+            assert_eq!(get_str("stun", None).unwrap(), "stun:stun.example.net:3478");
+            set("stun", "-stun:stun.example.net:3478", None).unwrap();
+            assert_eq!(get_str("stun", None).unwrap(), "none", "the last one removed is the empty list, not the default");
+            assert!(filament_transport::net::stun_list(get_str("stun", None).as_deref()).is_empty());
+            set("stun", "+stun.example.org:19302", None).unwrap();
+            assert_eq!(get_str("stun", None).unwrap(), "stun:stun.example.org:19302");
+            assert!(set("stun", "-stun:absent:1", None).is_err());
+            unset("stun", None).unwrap();
+            assert_eq!(get_str("stun", None).unwrap(), g, "unset brings Google back");
+        });
+    }
 
     #[test]
     fn find_resolves_aliases_and_did_you_mean() {

@@ -110,18 +110,20 @@ impl Store {
                 if kinds.is_none() {
                     return Err(Refusal::UnknownSigner);
                 }
-                // A credential is added only by a signer of at least its rank,
-                // and the phrase only as the genesis; removing a credential or
-                // making an allowance takes rank 2 (section 4). Which ranks a
-                // removal may reach is the engine's rule: this check stays
-                // monotone in what the store holds.
-                let needs = match &s.object {
-                    Object::CredAdd { cred } if cred.kind == CredKind::Phrase => u8::MAX,
-                    Object::CredAdd { cred } => cred.kind.rank(),
-                    Object::CredRm { .. } | Object::Exception { .. } => 2,
-                    _ => 0,
+                // A credential is added only by a signer the engine's one rule
+                // lets add it (`tunlion_access::may_add`: at least its rank,
+                // and the phrase only as the genesis), judged on the same
+                // static rank the engine admits declarations by; removing a
+                // credential or making an allowance takes rank 2 (section 4).
+                // Which ranks a removal may reach, and whether a key still
+                // counts, is the engine's: this check stays monotone in what
+                // the store holds.
+                let allowed = match &s.object {
+                    Object::CredAdd { cred } => tunlion_access::may_add(rank, cred.kind.rank()),
+                    Object::CredRm { .. } | Object::Exception { .. } => rank >= 2,
+                    _ => true,
                 };
-                if rank < needs {
+                if !allowed {
                     return Err(Refusal::SignerNotAllowed);
                 }
             }

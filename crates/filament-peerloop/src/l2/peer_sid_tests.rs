@@ -20,15 +20,15 @@ use std::sync::{Arc, Mutex};
 const PEER_BIT: u32 = 0x4000_0000;
 
 /// A live link on which this end is not the answerer; records controls.
-struct Recording {
+pub(crate) struct Recording {
     controls: Mutex<Vec<Value>>,
 }
 
 impl Recording {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Recording { controls: Mutex::new(Vec::new()) })
     }
-    fn sent(&self) -> Vec<Value> {
+    pub(crate) fn sent(&self) -> Vec<Value> {
         self.controls.lock().unwrap().clone()
     }
 }
@@ -184,12 +184,16 @@ async fn mount_open_in_our_half_is_accepted_as_before() {
     let mut muxes = MuxMap::new();
     let open = |sid: u32| json!({ "type": "mount-open", "sid": sid, "root": "." });
     let before = counted();
-    let h = crate::mount::handle_mount_open(&mut c, PID, &open(ours(11)), &mut muxes, dir.path()).await;
-    assert!(h.is_none());
+    let crate::mount::MountOpen::Denied(d) =
+        crate::mount::handle_mount_open(&mut c, PID, &open(ours(11)), &mut muxes, dir.path()).await
+    else {
+        panic!("our half reaches the gate, which refuses it");
+    };
     assert!(counted() > before);
+    d.refuse(&c).await;
     assert!(
         t.sent().iter().any(|m| m["type"] == "l2-close" && m["sid"] == ours(11)),
-        "our half reaches the gate, which refuses by name"
+        "the refusal names the open's sid"
     );
 }
 

@@ -4,7 +4,8 @@
 // Every component:
 // - says what it is to a screen reader (role, label, value, state);
 // - works from the keyboard (Tab to reach it, Space or Enter to press it,
-//   Up and Down in a select), with a visible focus ring in ink;
+//   Up and Down in a select), with a visible focus ring in ink while the
+//   keyboard is in use (FocusVisible: a click leaves no ring);
 // - takes its colours, sizes and radii from the tokens only.
 import { Theme, Space, Radius, TypeSize, Control } from "tokens.slint";
 
@@ -37,6 +38,52 @@ component FocusRing inherits Rectangle {
     border-width: Control.ring;
     border-color: Theme.ink;
     accessible-role: none;
+}
+
+// When a focused control shows that it has the keyboard (its ring, or the
+// ink border or fill that stands for one): as CSS :focus-visible, only when
+// the keyboard is in use. A click focuses a control with no ring; Tab, or
+// any key while a control has focus, shows it. Every control asks `shown`;
+// the windows report keys (`key`, from their root FocusScope's capture), the
+// controls report a focus move (`moved`) and a press that focuses them
+// (`pointer`). Text fields keep their focus border: typing needs it.
+export global FocusVisible {
+    // The last input that reached a control was a key, not a pointer.
+    in-out property <bool> keyboard;
+    // The one rule: a control's focus shows only while it has focus and
+    // the keyboard is in use.
+    public pure function shown(focused: bool) -> bool {
+        return focused && root.keyboard;
+    }
+    // A pointer press is about to focus a control.
+    public function pointer() {
+        root.keyboard = false;
+    }
+    // A key reached the window. A shortcut (with Control, Command or Alt)
+    // does not count: it acts without moving through the controls.
+    public function key(e: KeyEvent) {
+        if (!e.modifiers.control && !e.modifiers.meta && !e.modifiers.alt) {
+            root.keyboard = true;
+        }
+    }
+    // Focus moved: Tab is the keyboard, a click the pointer; a move the
+    // app made itself keeps whichever was last.
+    public function moved(why: FocusReason) {
+        if (why == FocusReason.tab-navigation) {
+            root.keyboard = true;
+        } else if (why == FocusReason.pointer-click) {
+            root.keyboard = false;
+        }
+    }
+}
+
+// Where the keyboard goes when the control that had it may be gone (the
+// page changed, a sheet opened or closed, a page moved a step): the
+// window's land() decides and asks; the selected tab in the sidebar
+// answers, or, with in-page, the page's own picked item.
+export global Landing {
+    in-out property <int> asked;
+    in-out property <bool> in-page;
 }
 
 // The mark: an arch with the accent door.
@@ -132,7 +179,7 @@ export global Icons {
 }
 
 // Words that differ by OS: the owner proof this device offers ("Touch ID"
-// on a Mac; elsewhere the owner's passkey).
+// on a Mac, set from window_model::proof_word).
 export global Words {
     in property <string> proof: "Touch ID";
     // The requests card's button words, from common::request_ux's table so
@@ -219,11 +266,15 @@ export component Button inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => {
+            FocusVisible.pointer();
             fs.focus();
             root.clicked();
         }
     }
     fs := FocusScope {
+        focus-changed-event(why) => {
+            FocusVisible.moved(why);
+        }
         // The TouchArea under it takes the click (and focuses this); a
         // FocusScope that took the first click itself would swallow it.
         focus-on-click: false;
@@ -236,7 +287,7 @@ export component Button inherits Rectangle {
             reject
         }
     }
-    if fs.has-focus: FocusRing {
+    if FocusVisible.shown(fs.has-focus): FocusRing {
         radius: root.quiet ? Radius.small : Radius.control;
         around-width: root.width;
         around-height: root.height;
@@ -272,11 +323,15 @@ export component Row inherits Rectangle {
         enabled: root.clickable;
         mouse-cursor: root.clickable ? pointer : default;
         clicked => {
+            FocusVisible.pointer();
             fs.focus();
             root.clicked();
         }
     }
     fs := FocusScope {
+        focus-changed-event(why) => {
+            FocusVisible.moved(why);
+        }
         // The TouchArea under it takes the click (and focuses this); a
         // FocusScope that took the first click itself would swallow it.
         focus-on-click: false;
@@ -289,7 +344,7 @@ export component Row inherits Rectangle {
             reject
         }
     }
-    if fs.has-focus: FocusRing {
+    if FocusVisible.shown(fs.has-focus): FocusRing {
         around-width: root.width;
         around-height: root.height;
     }
@@ -311,11 +366,6 @@ export component SelectField inherits Rectangle {
     callback pick(int);
     height: Control.height;
     width: 92px;
-    border-radius: Radius.control;
-    border-width: 1px;
-    border-color: open ? Theme.ink : Theme.rule;
-    background: ta.has-hover ? Theme.soft : Theme.surf;
-    opacity: enabled ? 1 : 0.5;
     accessible-role: combobox;
     accessible-label: spoken;
     property <string> label: picked >= 0 && picked < choices.length ? choices[picked].label : raw-value;
@@ -337,33 +387,42 @@ export component SelectField inherits Rectangle {
             pick(picked - 1);
         }
     }
-    HorizontalLayout {
-        padding-left: 10px;
-        padding-right: Space.s8;
-        Text {
-            text: root.label;
-            font-size: TypeSize.body;
-            font-weight: 500;
-            color: Theme.ink;
-            vertical-alignment: center;
-            overflow: elide;
-            accessible-role: none;
-        }
-        // The chevron: a stroked vector path, never a font glyph.
-        Rectangle {
-            width: 10px;
-            accessible-role: none;
-            Path {
-                x: 0px;
-                y: (parent.height - 6px) / 2;
+    // The face carries the look and the dimming, as in Button: opacity on
+    // the root would make Slint copy the whole select into every use.
+    Rectangle {
+        border-radius: Radius.control;
+        border-width: 1px;
+        border-color: root.open ? Theme.ink : Theme.rule;
+        background: ta.has-hover ? Theme.soft : Theme.surf;
+        opacity: root.enabled ? 1 : 0.5;
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: Space.s8;
+            Text {
+                text: root.label;
+                font-size: TypeSize.body;
+                font-weight: 500;
+                color: Theme.ink;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
+            }
+            // The chevron: a stroked vector path, never a font glyph.
+            Rectangle {
                 width: 10px;
-                height: 6px;
-                viewbox-width: 10;
-                viewbox-height: 6;
-                commands: "M 1 1 L 5 5 L 9 1";
-                stroke: Theme.sub;
-                stroke-width: 1.5px;
-                fill: transparent;
+                accessible-role: none;
+                Path {
+                    x: 0px;
+                    y: (parent.height - 6px) / 2;
+                    width: 10px;
+                    height: 6px;
+                    viewbox-width: 10;
+                    viewbox-height: 6;
+                    commands: "M 1 1 L 5 5 L 9 1";
+                    stroke: Theme.sub;
+                    stroke-width: 1.5px;
+                    fill: transparent;
+                }
             }
         }
     }
@@ -371,11 +430,15 @@ export component SelectField inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => {
+            FocusVisible.pointer();
             fs.focus();
             root.open = !root.open;
         }
     }
     fs := FocusScope {
+        focus-changed-event(why) => {
+            FocusVisible.moved(why);
+        }
         // The TouchArea under it takes the click (and focuses this); a
         // FocusScope that took the first click itself would swallow it.
         focus-on-click: false;
@@ -404,9 +467,10 @@ export component SelectField inherits Rectangle {
             reject
         }
     }
-    if fs.has-focus: FocusRing {
+    if FocusVisible.shown(fs.has-focus): FocusRing {
         around-width: root.width;
         around-height: root.height;
+        opacity: root.enabled ? 1 : 0.5;
     }
 }
 
@@ -432,6 +496,9 @@ export component SelectList inherits Rectangle {
     // name and, as its value, the row the keyboard is on; that row is the
     // selected item while the list has the keyboard.
     keys := FocusScope {
+        focus-changed-event(why) => {
+            FocusVisible.moved(why);
+        }
         accessible-role: list;
         accessible-label: root.spoken;
         accessible-value: root.any && self.has-focus ? root.choices[min(root.current, root.choices.length - 1)].label : "";
@@ -461,7 +528,7 @@ export component SelectList inherits Rectangle {
             for c[i] in root.choices: Rectangle {
                 height: Control.item-height;
                 border-radius: Radius.small;
-                background: cta.has-hover || (keys.has-focus && i == root.current) ? Theme.soft : transparent;
+                background: cta.has-hover || (FocusVisible.shown(keys.has-focus) && i == root.current) ? Theme.soft : transparent;
                 accessible-role: list-item;
                 accessible-label: c.label;
                 accessible-item-selected: keys.has-focus ? i == root.current : i == root.picked;
@@ -608,11 +675,15 @@ export component Toggle inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => {
+            FocusVisible.pointer();
             fs.focus();
             root.toggled(!root.checked);
         }
     }
     fs := FocusScope {
+        focus-changed-event(why) => {
+            FocusVisible.moved(why);
+        }
         focus-on-click: false;
         enabled: root.enabled;
         key-pressed(e) => {
@@ -623,7 +694,7 @@ export component Toggle inherits Rectangle {
             reject
         }
     }
-    if fs.has-focus: FocusRing {
+    if FocusVisible.shown(fs.has-focus): FocusRing {
         radius: root.height / 2;
         around-width: root.width;
         around-height: root.height;
@@ -697,6 +768,12 @@ export component NavItem inherits Rectangle {
     // Its key ("⌘,"), quiet, on the right.
     in property <string> hint;
     callback clicked;
+    property <int> landing: Landing.asked;
+    changed landing => {
+        if (root.selected && !Landing.in-page) {
+            fs.focus();
+        }
+    }
     height: Control.item-height;
     border-radius: Radius.control;
     background: selected ? Theme.soft : (ta.has-hover ? Theme.soft.transparentize(40%) : transparent);
@@ -738,11 +815,15 @@ export component NavItem inherits Rectangle {
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => {
+            FocusVisible.pointer();
             fs.focus();
             root.clicked();
         }
     }
     fs := FocusScope {
+        focus-changed-event(why) => {
+            FocusVisible.moved(why);
+        }
         focus-on-click: false;
         key-pressed(e) => {
             if (e.text == " " || e.text == "\n") {
@@ -752,7 +833,7 @@ export component NavItem inherits Rectangle {
             reject
         }
     }
-    if fs.has-focus: FocusRing {
+    if FocusVisible.shown(fs.has-focus): FocusRing {
         around-width: root.width;
         around-height: root.height;
     }

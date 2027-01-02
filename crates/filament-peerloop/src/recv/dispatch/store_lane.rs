@@ -186,10 +186,12 @@ pub(super) enum StoreDone {
 pub(super) enum L3AnnounceOutcome {
     /// Checks passed; subnets to install (possibly empty: a withdrawal).
     Proceed {
-        accepted: Vec<String>,
-        declined: usize,
-        accept: bool,
-        advertised_len: usize,
+        /// What [`crate::mesh::decide_route`] said of each prefix.
+        acceptance: crate::mesh::RouteAcceptance,
+        /// The verified advertised set, kept so a later grant or revoke, or
+        /// a change of this device's own networks, is judged again
+        /// (`l3_route_rejudge`) without waiting for the next announce.
+        advertised: Vec<String>,
     },
     /// The access store was busy: install the peer, keep its subnet routes.
     Busy,

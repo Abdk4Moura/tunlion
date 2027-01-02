@@ -16,6 +16,14 @@
 # claim, expires in 2h, belongs to an identity created for this run only, and
 # the owner deletes the artifact as soon as the Windows box has claimed it.
 #
+#   windows-overlay-service   (no peer) a standard local user gets the kernel
+#                    overlay through the overlay service: installed as
+#                    Administrator for that user, the user's daemon unelevated,
+#                    doctor KERNEL, the device name resolving system-wide and
+#                    `ping <device>` answering over the overlay, the pipe
+#                    refusing another account, teardown on stop, uninstall
+#                    (scripts/windows-overlay-service-acceptance.ps1).
+#
 # Not a merge gate (dispatch, or a push to a ci/windows-native-overlay* branch).
 name: Windows native overlay
 
@@ -163,5 +171,60 @@ jobs:
         with:
           name: native-overlay-windows-${{ github.run_id }}
           path: ${{ runner.temp }}\native\evidence\
+          if-no-files-found: warn
+          retention-days: 14
+
+  windows-overlay-service:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: PowerShell syntax
+        shell: pwsh
+        run: |
+          $t = $null; $e = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/windows-overlay-service-acceptance.ps1), [ref]$t, [ref]$e) | Out-Null
+          if ($e.Count) { $e | Format-List | Out-String | Write-Host; throw 'parse failed' }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target
+          key: native-overlay-windows-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: native-overlay-windows-
+      - name: Build the CLI (debug) at this commit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:TUNLION_BUILD_SHA = "${{ github.sha }}".Substring(0,7)
+          cargo build --locked -p tunlion --bin tunlion
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+      - name: Overlay service unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked -p tunlion-peerloop --features l3 --lib l3::tun::
+          if ($LASTEXITCODE -ne 0) { throw "peerloop tun tests failed" }
+      - name: Overlay service acceptance (standard user, kernel overlay, ping by name)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./scripts/windows-overlay-service-acceptance.ps1 `
+            -Exe (Resolve-Path target/debug/tunlion.exe).Path `
+            -Work "$env:RUNNER_TEMP\overlay-service"
+          if ($LASTEXITCODE -ne 0) { throw "acceptance exited $LASTEXITCODE" }
+      - name: Acceptance evidence (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: overlay-service-windows-${{ github.run_id }}
+          path: ${{ runner.temp }}\overlay-service\evidence\
           if-no-files-found: warn
           retention-days: 14

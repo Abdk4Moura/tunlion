@@ -1,4 +1,4 @@
-//! Per-OS capability CI harmer (docs/design-per-os-ci.md steps 1-2).
+//! Per-OS capability CI harmer (docs/contributing/testing/per-os-ci.md steps 1-2).
 //!
 //! Integration test that starts a local tunlion backend + two tunlion
 //! daemons, pairs them, and runs smoke tests. Needs the tunlion binary
@@ -8,7 +8,7 @@
 //! The compiler strips it from default/release builds, so the signaling-bypass
 //! path can NEVER end up in a published binary (security gate per Claude).
 //!
-//! ACCESS: every daemon decision is the access engine's (docs/design-access.md).
+//! ACCESS: every daemon decision is the access engine's (docs/design/access.md).
 //! A cell that opens a shell on a peer grants it there first through the
 //! owner-proof CLI (`setup`, `enrol`, `grant`, `pending confirm`), in
 //! `access_allow` below; a cell that cuts a device freezes it the same way.
@@ -546,17 +546,7 @@ fn spawn_daemon_with(
     let label1 = name.to_string();
     let label2 = name.to_string();
     if let Some(stderr) = child.stderr.take() {
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines() {
-                if let Ok(l) = line {
-                    eprintln!("[{label1} stderr] {l}");
-                    if let Ok(mut log) = log_clone.lock() {
-                        log.push(l);
-                    }
-                    log_arrived();
-                }
-            }
-        });
+        drain_daemon_stderr(stderr, label1, log_clone);
     }
     if let Some(stdout) = child.stdout.take() {
         std::thread::spawn(move || {
@@ -566,6 +556,23 @@ fn spawn_daemon_with(
         });
     }
     (child, stderr_log)
+}
+
+/// Store a daemon's stderr lines in `log`, in order, on a thread of their own,
+/// echoing each one. It runs behind the daemon: read a line the daemon wrote
+/// through [`daemon_logged`] or a `wait_for_*`, never off a snapshot.
+fn drain_daemon_stderr(stderr: impl Read + Send + 'static, label: String, log: Arc<Mutex<Vec<String>>>) {
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            if let Ok(l) = line {
+                eprintln!("[{label} stderr] {l}");
+                if let Ok(mut log) = log.lock() {
+                    log.push(l);
+                }
+                log_arrived();
+            }
+        }
+    });
 }
 
 /// Wakes every `wait_for_line` when any daemon log gains a line.
@@ -618,6 +625,43 @@ fn wait_for_matching_line(log: &Arc<Mutex<Vec<String>>>, found: impl Fn(&str) ->
         }
         gate = LOG_ARRIVED.1.wait_timeout(gate, left).unwrap().0;
     }
+}
+
+/// How long the drain thread may run behind a daemon's stderr. See
+/// [`daemon_logged`].
+const DRAIN_CATCH_UP: Duration = Duration::from_secs(30);
+
+/// Did the daemon log a line satisfying `found`, written before something the
+/// test already saw finish (a client's exec, forward or send)? The daemon's
+/// stderr reaches `log` through the drain thread in `spawn_daemon_with`, which
+/// echoes each line before it stores it and runs behind the daemon's writes:
+/// on the Windows runner it was some seventy lines behind when `tunlion exec`
+/// returned (Capability CI run 52295902784), and a snapshot of `log` taken then
+/// missed the exec's placement, which the daemon had written before the exec
+/// even ran ("warm-exec: ... placed on ... route=direct-quic gen=3", echoed a
+/// line later). The pipe delivers the daemon's lines in order, so the drain
+/// thread reaches the line; this waits for it to, never reading a snapshot.
+fn daemon_logged(log: &Arc<Mutex<Vec<String>>>, found: impl Fn(&str) -> bool) -> bool {
+    wait_for_matching_line(log, found, DRAIN_CATCH_UP)
+}
+
+/// Had the daemon NOT logged a line satisfying `absent` by the time it logged
+/// the one satisfying `point`? An absence cannot be waited for, and a snapshot
+/// of `log` taken while the drain thread runs behind reads a line the daemon
+/// already wrote as absent. So the absence is read only up to an ordering
+/// point: once `point` has drained ([`daemon_logged`]), every line the daemon
+/// wrote before it is in `log`, in order. `None`: `point` never came.
+fn daemon_not_logged_before(
+    log: &Arc<Mutex<Vec<String>>>,
+    absent: impl Fn(&str) -> bool,
+    point: impl Fn(&str) -> bool,
+) -> Option<bool> {
+    if !daemon_logged(log, &point) {
+        return None;
+    }
+    let lines = log.lock().unwrap();
+    let at = lines.iter().position(|l| point(l))?;
+    Some(!lines[..at].iter().any(|l| absent(l)))
 }
 
 /// Block until a daemon holds a link to `peer`, up to `timeout`. A device the
@@ -1032,6 +1076,84 @@ fn code_ceremony(bin: &Path, server: &str, owner: &Path, subject: &Path, expect_
     format!("offer: {} {}\njoin: {} {}", offered.stdout, offered.stderr, joined.stdout, joined.stderr)
 }
 
+/// The desktop's "My own new device": `add --for device --via code --json`
+/// run by a program that holds its stdin and says a person is at it
+/// (`pair_host::PERSON_HERE`). The question arrives as one `confirm` event
+/// naming the joiner and its key, exactly what the terminal prompt shows;
+/// only a `{"answer":"yes"}` line makes the joiner one of the owner's devices
+/// (FLEET on the owner, its certificate stored on the joiner). "no", or a
+/// program that goes away without answering, signs nothing.
+#[test]
+fn add_json_asks_the_program_and_signs_only_on_its_yes() {
+    use filament_peerloop::pair_host::{confirm_event, PERSON_HERE};
+    let h = Harness::new();
+    let bin = h.filament_bin().to_path_buf();
+    let server = h.server_url();
+    let owner_rows = |key: &str| -> Option<Value> {
+        let o = Command::new(&bin).env("TUNLION_CONFIG_DIR", &h.a_dir).args(["devices", "--json"]).output().expect("devices");
+        let v: Value = serde_json::from_slice(&o.stdout).expect("devices json");
+        v["data"]["devices"].as_array().and_then(|d| d.iter().find(|r| r["key"] == key).cloned())
+    };
+    for answer in [Some("yes"), Some("no"), None] {
+        let joiner = clean_joiner_dir(&h, &format!("own-{}", answer.unwrap_or("silent")));
+        let mut offer = Command::new(&bin);
+        offer
+            .env("TUNLION_CONFIG_DIR", &h.a_dir)
+            // The desktop's environment: no terminal prompt, ever.
+            .env("TUNLION_NONINTERACTIVE", "1")
+            .args(["--server", &server, "--json", "add", "--for", "device", "--via", "code"])
+            .stdin(Stdio::piped());
+        let mut offer_proc = spawn_captured(offer).expect("offer spawn");
+        let mut stdin = offer_proc.child.stdin.take().expect("offer stdin");
+        writeln!(stdin, "{PERSON_HERE}").expect("say a person is here");
+        let events = |stdout: &str, kind: &str| -> Option<Value> {
+            stdout.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v["event"] == kind)
+        };
+        let code = offer_proc
+            .wait_stdout(Duration::from_secs(60), |o| events(o, "code").and_then(|v| v["code"].as_str().map(str::to_string)))
+            .unwrap_or_else(|| panic!("the offer minted no code within 60s: {:?}", offer_proc.snapshot()));
+        let mut join = Command::new(&bin);
+        join.env("TUNLION_CONFIG_DIR", &joiner).env("TUNLION_NAME", "own-phone").args(["--server", &server, "join", &code, "--yes"]);
+        let join_proc = spawn_captured(join).expect("join spawn");
+        let asked = offer_proc
+            .wait_stdout(Duration::from_secs(90), |o| events(o, "confirm"))
+            .unwrap_or_else(|| panic!("the program was never asked: offer {:?} join {:?}", offer_proc.snapshot(), join_proc.snapshot()));
+        let key = device_key_hex(&joiner);
+        let key_bytes: [u8; 32] = hex::decode(&key).unwrap().try_into().unwrap();
+        // What the terminal prompt shows, for the key the joiner holds.
+        assert_eq!(asked, confirm_event(asked["name"].as_str().unwrap_or_default(), &key_bytes), "{asked}");
+        assert!(asked["name"].as_str().is_some_and(|n| n.contains("own-phone")), "{asked}");
+        match answer {
+            Some(a) => writeln!(stdin, "{}", serde_json::json!({ "answer": a })).expect("answer"),
+            None => drop(stdin),
+        }
+        let offered = offer_proc.wait_until(Duration::from_secs(90));
+        let joined = join_proc.wait_until(Duration::from_secs(if answer.is_none() { 30 } else { 90 }));
+        let said = format!("offer: {:?}\n{}\n{}\njoin: {:?}\n{}\n{}", offered.outcome, offered.stdout, offered.stderr, joined.outcome, joined.stdout, joined.stderr);
+        let row = owner_rows(&key);
+        let cert = std::fs::read_to_string(joiner.join("identity").join("device-cert.json")).ok();
+        if answer == Some("yes") {
+            let result = offered.stdout.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v.get("event").is_none());
+            assert_eq!(result.as_ref().map(|r| r["outcome"].clone()), Some(Value::from("member")), "{said}");
+            assert!(row.as_ref().is_some_and(|r| r["tier"] == "FLEET"), "yes makes the joiner one of the owner's devices: {row:?}\n{said}");
+            let cert: Value = serde_json::from_str(cert.as_deref().unwrap_or_else(|| panic!("the joiner stored no certificate\n{said}"))).unwrap();
+            assert_eq!(cert["cert"]["devicePub"].as_str(), Some(key.as_str()), "the certificate is the joiner's own: {cert}");
+        } else {
+            assert!(!row.as_ref().is_some_and(|r| r["tier"] == "FLEET"), "{answer:?} signed the joiner in: {row:?}\n{said}");
+            assert!(cert.is_none(), "{answer:?}: the joiner stored a certificate: {cert:?}\n{said}");
+        }
+        if answer == Some("no") {
+            // The person's no, said as theirs: never another owner's device.
+            let result = offered.stdout.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v.get("event").is_none());
+            assert_eq!(result.as_ref().map(|r| r["outcome"].clone()), Some(Value::from("declined")), "{said}");
+            assert!(matches!(offered.outcome, ChildOutcome::ExitedSuccess(_)), "a no is not a failure: {said}");
+        }
+        if answer.is_none() {
+            assert!(matches!(offered.outcome, ChildOutcome::ExitedFailure(_)), "a program that went away ends the code: {said}");
+        }
+    }
+}
+
 /// Make `subject_dir` a device of `config_dir`'s mesh the way a script does it
 /// with the product's own verbs (an owner-signed Enrol, a real member):
 ///   1. a first code ceremony gives the other device a key (it joins as an
@@ -1243,7 +1365,7 @@ fn revoked_device_direct_blocked_gets_no_fallback_access() {
 
     // 1. REAL pairing first: `add --word` mints, `add <code>` claims, and B
     // stores A's record with the REAL code-derived secret. This is the
-    // pair-for-real rule (USER-FLOWS.md): a seeded placeholder secret is
+    // pair-for-real rule (docs/contributing/testing/user-flows.md): a seeded placeholder secret is
     // exactly what made the first version of this test stall forever (the
     // pair-proof over the link failed, the link dropped and re-established,
     // silent until a happy path ran next to it). Do not reseed a store here.
@@ -1321,6 +1443,7 @@ fn revoked_device_direct_blocked_gets_no_fallback_access() {
     let rev_send = run_send_to(&bin, &server, &env, &h.a_dir, "test-b", &revoked_payload);
     let rev_out = format!("{}\n{}", rev_send.stdout, rev_send.stderr);
     let file_landed = h.b_dir.join("drops").join("revoked-blocked-payload.bin").exists();
+    let named = daemon_logged(&h.daemon_b_log, |l| l.contains("device revoked"));
     let daemon_log = h.daemon_b_log.lock().unwrap().join("\n");
     assert!(
         !file_landed,
@@ -1329,7 +1452,7 @@ fn revoked_device_direct_blocked_gets_no_fallback_access() {
          send:\n{rev_out}\ndaemon log:\n{daemon_log}"
     );
     assert!(
-        daemon_log.contains("device revoked"),
+        named,
         "FAIL-CLOSED-SILENT: the revoked device was refused (no file landed) but \
          the daemon did not NAME revocation. Message defect (#206 class), not a \
          fail-open hole.\nsend:\n{rev_out}\ndaemon log:\n{daemon_log}"
@@ -1340,7 +1463,8 @@ fn revoked_device_direct_blocked_gets_no_fallback_access() {
 /// A: a member of B's mesh holding `verbs` on B (the owner's ceremony, as
 /// `revoked_device_direct_blocked_gets_no_fallback_access` sets it up), both
 /// daemons up, and A's daemon holding its link to B. `before_b` runs on B's
-/// config dir before its access store is made and before its daemon starts. Both control channels are the
+/// config dir once its access store is made (a share is written there) and
+/// before its daemon starts. Both control channels are the
 /// platform's own transport (a named pipe on Windows), which is what the warm
 /// cells below cross.
 fn daemons_with_a_held_link(h: &mut Harness, env: &[(&str, &str)], word: &str, verbs: &[&str], before_b: impl FnOnce(&Path)) {
@@ -1348,9 +1472,9 @@ fn daemons_with_a_held_link(h: &mut Harness, env: &[(&str, &str)], word: &str, v
     let server = h.server_url();
     live_pair(&bin, &server, env, &h.a_dir, &h.b_dir, &format!("{word}-p{:x}", std::process::id()));
     h.stop_daemons();
-    // Before the access store is made: it reads B's saved shares.
-    before_b(&h.b_dir);
     access_allow(&bin, &server, &h.b_dir, &h.a_dir, verbs);
+    // After B's access store is made: a share is written to it.
+    before_b(&h.b_dir);
     let (daemon_a, log_a) = spawn_daemon_inner(&bin, &server, "test-a", &h.a_dir);
     h.daemon_a = Some(daemon_a);
     h.daemon_a_log = log_a;
@@ -1410,8 +1534,7 @@ fn a_warm_exec_placed_just_before_the_upgrade_completes_runs_to_its_end() {
         |l| l.contains("link verdict new -> ") && l.contains("route=direct-quic"),
         Duration::from_secs(30),
     );
-    let a_moved = h.daemon_a_log.lock().unwrap().iter().any(|l| l.contains("link verdict new -> ") && l.contains("route=direct-quic"));
-    assert!(b_moved && !a_moved, "premise: B moved onto the direct path and A not yet (b={b_moved} a={a_moved})");
+    assert!(b_moved, "premise: B moved onto the direct path");
 
     let mut exec = Command::new(&bin);
     exec.envs(env.iter().map(|(k, v)| (*k, *v)))
@@ -1419,12 +1542,16 @@ fn a_warm_exec_placed_just_before_the_upgrade_completes_runs_to_its_end() {
         .args(["--server", &server, "exec", "test-b", "--", "/bin/sh", "-c", "sleep 4; echo ran-across-the-upgrade"])
         .stdin(Stdio::null());
     let running = spawn_captured(exec).expect("spawn exec");
-    let placed = wait_for_matching_line(
-        &h.daemon_a_log,
-        |l| l.contains("warm-exec: '") && l.contains(" placed on ") && l.contains("route=webrtc"),
-        Duration::from_secs(30),
+    // A had not moved when it placed the exec: no direct-quic verdict among
+    // the lines A wrote before the placement (read once the placement drained).
+    let a_moved = |l: &str| l.contains("link verdict new -> ") && l.contains("route=direct-quic");
+    let placed_on_webrtc = |l: &str| l.contains("warm-exec: '") && l.contains(" placed on ") && l.contains("route=webrtc");
+    let premise = daemon_not_logged_before(&h.daemon_a_log, a_moved, placed_on_webrtc);
+    assert_eq!(
+        premise,
+        Some(true),
+        "premise: the exec was placed on the WebRTC path (None: no such placement) before A moved onto the direct path (false: A had moved)"
     );
-    assert!(placed, "premise: the exec was placed on the WebRTC path");
     let out = running.wait_until(Duration::from_secs(90));
     let daemon_log = h.daemon_a_log.lock().unwrap().join("\n");
     let b_log = h.daemon_b_log.lock().unwrap().join("\n");
@@ -1461,6 +1588,12 @@ fn warm_exec_rides_the_daemon_link_over_the_control_channel() {
         .arg("--version")
         .stdin(Stdio::null());
     let out = run_captured(exec, Duration::from_secs(90));
+    // A member is placed by its key name; the line names the link's device.
+    // The link's name is "fleet: unverified" until its fleet hello is indexed,
+    // which can come after the exec was placed; its verified name does not.
+    let placed = daemon_logged(&h.daemon_a_log, |l| {
+        l.contains("warm-exec: '") && l.contains(" placed on ") && (l.contains("name=\"test-b\"") || l.contains("verified=Some(\"test-b\")"))
+    });
     let daemon_log = h.daemon_a_log.lock().unwrap().join("\n");
     assert!(
         matches!(out.outcome, ChildOutcome::ExitedSuccess(_)),
@@ -1470,12 +1603,6 @@ fn warm_exec_rides_the_daemon_link_over_the_control_channel() {
         out.stderr
     );
     assert!(out.stdout.contains("tunlion"), "the remote command's stdout did not come back: {:?}", out.stdout);
-    // A member is placed by its key name; the line names the link's device.
-    // The link's name is "fleet: unverified" until its fleet hello is indexed,
-    // which can come after the exec was placed; its verified name does not.
-    let placed = daemon_log.lines().any(|l| {
-        l.contains("warm-exec: '") && l.contains(" placed on ") && (l.contains("name=\"test-b\"") || l.contains("verified=Some(\"test-b\")"))
-    });
     assert!(
         placed,
         "the exec did not cross A's control channel onto its held link (a cold path also works, so the output alone proves nothing):\nA daemon log:\n{daemon_log}"
@@ -1522,7 +1649,7 @@ fn warm_forward_rides_the_daemon_link_over_the_control_channel() {
             .output()
             .expect("expose");
         // With no daemon up yet `expose` exits nonzero by design; the share
-        // is saved either way, and that is what the store's setup reads.
+        // is in B's access store and its request in expose.json either way.
         let json = std::fs::read_to_string(dir.join("expose.json")).unwrap_or_default();
         assert!(
             json.contains(&rport.to_string()),
@@ -1573,6 +1700,9 @@ fn warm_forward_rides_the_daemon_link_over_the_control_channel() {
     let echoed = c.read_exact(&mut echo).is_ok();
     drop(c);
     let out = live.wait_until(Duration::from_millis(0));
+    let placed = daemon_logged(&h.daemon_a_log, |l| {
+        l.contains("warm-open: '") && l.contains(&format!(" port {rport} placed on ")) && l.contains("name=\"test-b\"")
+    });
     let daemon_log = h.daemon_a_log.lock().unwrap().join("\n");
     assert_eq!(
         String::from_utf8_lossy(&got),
@@ -1581,9 +1711,6 @@ fn warm_forward_rides_the_daemon_link_over_the_control_channel() {
         out.stderr
     );
     assert!(echoed && echo == b"ping through the pipe\n", "bytes did not come back through the forward: {:?}", String::from_utf8_lossy(&echo));
-    let placed = daemon_log
-        .lines()
-        .any(|l| l.contains("warm-open: '") && l.contains(&format!(" port {rport} placed on ")) && l.contains("name=\"test-b\""));
     assert!(
         placed,
         "the forward did not cross A's control channel onto its held link:\nforward stderr:\n{}\nA daemon log:\n{daemon_log}",
@@ -1651,7 +1778,7 @@ fn a_renamed_paired_device_still_receives_a_send() {
     let phrase = access_root(&bin, &h.b_dir);
     let renamed = Command::new(&bin)
         .env("TUNLION_CONFIG_DIR", &h.b_dir)
-        .args(["devices", "rename", "test-a", "renamed-a"])
+        .args(["devices", "rename", "test-a", "renamed-a", "--yes"])
         .output()
         .expect("rename");
     let out = format!("exit {:?}\n{}{}", renamed.status.code(), String::from_utf8_lossy(&renamed.stdout), String::from_utf8_lossy(&renamed.stderr));
@@ -3645,4 +3772,94 @@ fn join_does_not_change_the_access_store() {
         );
     }
 
+}
+
+/// A daemon line is read through the drain thread, never off a snapshot.
+#[cfg(test)]
+mod drained_log_tests {
+    use super::*;
+
+    fn child_that_logs(line: &str) -> Child {
+        let mut command = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", &format!("echo {line} 1>&2")]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", &format!("echo '{line}' >&2")]);
+            c
+        };
+        command.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().expect("spawn")
+    }
+
+    /// The child writes its line and exits before the test reads the log, as
+    /// the daemon wrote the exec's placement before `tunlion exec` returned.
+    /// While the drain thread cannot store it yet (here: the log is held), a
+    /// snapshot misses the line, which is how run 52295902784 read "the exec
+    /// did not cross A's control channel" for an exec that did. The
+    /// drain-aware read finds it.
+    #[test]
+    fn a_line_written_before_the_client_returned_is_found_although_the_drain_is_behind() {
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let held = log.lock().unwrap();
+        let mut child = child_that_logs("warm-exec: placed on test-b");
+        drain_daemon_stderr(child.stderr.take().unwrap(), "drain-test".into(), log.clone());
+        assert!(child.wait().expect("child").success());
+        let snapshot = held.join("\n");
+        drop(held);
+        assert!(!snapshot.contains("placed on"), "the drain stored a line through a held log");
+        assert!(
+            daemon_logged(&log, |l| l.contains("warm-exec: placed on test-b")),
+            "a line the daemon wrote before the client returned was not found"
+        );
+    }
+
+    /// An absence read off a snapshot passes falsely: the daemon wrote "moved"
+    /// before the placement, the drain has stored neither (here: the log is
+    /// held), and the snapshot reads "not moved". Read up to the drained
+    /// placement, the same log says A had moved.
+    #[test]
+    fn an_absence_is_read_only_up_to_a_drained_ordering_point() {
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let held = log.lock().unwrap();
+        let mut command = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "echo verdict new route=direct-quic 1>&2 && echo placed route=webrtc 1>&2"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo 'verdict new route=direct-quic' >&2; echo 'placed route=webrtc' >&2"]);
+            c
+        };
+        let mut child = command.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().expect("spawn");
+        drain_daemon_stderr(child.stderr.take().unwrap(), "absence-test".into(), log.clone());
+        assert!(child.wait().expect("child").success());
+        let moved = |l: &str| l.contains("route=direct-quic");
+        let snapshot_says_absent = !held.iter().any(|l| moved(l));
+        drop(held);
+        assert!(snapshot_says_absent, "the drain stored a line through a held log");
+        assert_eq!(
+            daemon_not_logged_before(&log, moved, |l| l.contains("placed route=webrtc")),
+            Some(false),
+            "a line written before the ordering point was read as absent"
+        );
+    }
+
+    /// Source guard: no test in this file decides a daemon line off a
+    /// snapshot of its log, present or absent.
+    #[test]
+    fn no_test_reads_a_daemon_line_off_a_snapshot() {
+        let src = tunlion_source_scan::source!("capability_harness.rs");
+        let body = &src[..src.find("mod drained_log_tests").expect("this module")];
+        for snapshot_read in [
+            "daemon_log.lines()",
+            "daemon_log.contains(",
+            "b_log.contains(",
+            "daemon_log\n        .lines()",
+            "daemon_a_log.lock().unwrap().iter()",
+            "daemon_b_log.lock().unwrap().iter()",
+        ] {
+            assert!(!body.contains(snapshot_read), "a daemon line is read off a snapshot (`{snapshot_read}`): use daemon_logged, or daemon_not_logged_before for an absence");
+        }
+    }
 }

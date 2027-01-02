@@ -5,7 +5,9 @@
 //! `user_label`) and the name a device gives itself was made in a dozen places,
 //! each with its own fallback (the OS host name on `join` and `addr`, the word
 //! "device" in the core). A device now has one maker of its own name
-//! ([`own_name`]) and one label rule ([`label`]).
+//! ([`own_name`]) and one label rule ([`label`]), and one owner of "this
+//! device's name" that every surface asks ([`this_device`]): the owner-signed
+//! name first.
 //!
 //! Which name another device is shown under is `device_ref` and the owner's
 //! signed names, not this module.
@@ -85,6 +87,97 @@ pub fn my_name(signed: Option<&str>, configured: Option<&str>, host: &str, key: 
         Some(name) => name.to_string(),
         None => own_name(configured, host, key),
     }
+}
+
+/// What a read of this device's owner-signed name came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignedName {
+    /// The owner named it (its `Enrol`, or the newest `Rename`).
+    Named(String),
+    /// The store answered: the owner has not named it, or there is no mesh.
+    Unnamed,
+    /// The access store is there but did not open: whether the owner named
+    /// this device is not known, which is not "unnamed".
+    NoAnswer,
+}
+
+impl SignedName {
+    /// The signed name, when there is one.
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            SignedName::Named(n) => Some(n),
+            _ => None,
+        }
+    }
+}
+
+/// This device's name as its config directory holds it: the owner-signed
+/// name, the proposal before it (the `name` setting, `TUNLION_NAME`), and the
+/// key. Asked, never copied: [`this_device`] reads it each time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThisDevice {
+    pub signed: SignedName,
+    /// The name this device proposes for itself until the owner names it.
+    pub proposed: Option<String>,
+    pub key: Option<DeviceKey>,
+}
+
+impl ThisDevice {
+    /// The name this device goes by: the signed one, else the proposal, else
+    /// the host's label (`host`: the platform's word for the machine, empty
+    /// where there is none, such as a phone), else `device-<4 hex of the key>`.
+    pub fn name(&self, host: &str) -> String {
+        my_name(self.signed.name(), self.proposed.as_deref(), host, self.key.as_ref())
+    }
+
+    /// The name chosen for this device, signed or proposed, with nothing
+    /// derived: `None` before anyone chose one (a phone asks its person then).
+    pub fn chosen(&self) -> Option<String> {
+        self.signed.name().map(str::to_string).or_else(|| self.proposed.clone())
+    }
+
+    /// The name this device would take with nothing chosen: the host's, else
+    /// the key's. What the `name` setting's readout calls its default.
+    pub fn unchosen(&self, host: &str) -> String {
+        own_name(None, host, self.key.as_ref())
+    }
+}
+
+/// THE owner of "this device's name": every surface (the CLI, the daemon,
+/// the core behind Android, the desktop through the CLI) asks here and
+/// renders [`ThisDevice::name`]. The signed name is read from the access
+/// store each time (`open_shared`: in the daemon its loop's facts, in a
+/// command the store it opens once per process), never from a copy; the
+/// proposal is `TUNLION_NAME`, else `proposed` (the `name` setting as the
+/// caller's config holds it).
+///
+/// An active store that does not open is [`SignedName::NoAnswer`], and the
+/// name falls to the proposal for that read. That is the honest answer with
+/// nothing cached: a store this build cannot read is refused before any
+/// command or daemon runs on it (`access_store::state_refusal`), and a
+/// command's read waits on the store's lock rather than failing.
+pub fn this_device(dir: &std::path::Path, proposed: Option<String>) -> ThisDevice {
+    let key = crate::recv::store::OverlayKey::in_dir(dir).existing_public_key_bytes();
+    this_device_at(dir, proposed, key, crate::access_store::now_utc_secs())
+}
+
+/// [`this_device`] for a caller that holds its key and clock (the daemon,
+/// on its host's clock).
+pub fn this_device_at(dir: &std::path::Path, proposed: Option<String>, key: Option<DeviceKey>, now: u64) -> ThisDevice {
+    use crate::access_store::{owner_given_names, PersistentAccessStore};
+    let signed = match key {
+        None => SignedName::Unnamed,
+        Some(_) if !PersistentAccessStore::exists(dir) => SignedName::Unnamed,
+        Some(k) => match PersistentAccessStore::open_shared(dir) {
+            Ok(ps) => owner_given_names(ps.store(), Some(&k), ps.local_state(), now)
+                .remove(&k)
+                .map_or(SignedName::Unnamed, SignedName::Named),
+            Err(_) => SignedName::NoAnswer,
+        },
+    };
+    let env = std::env::var("TUNLION_NAME").ok().filter(|n| !n.trim().is_empty());
+    let proposed = env.or(proposed).filter(|n| !n.trim().is_empty());
+    ThisDevice { signed, proposed, key }
 }
 
 /// The comparison key for the forgiving name match: the label with its dashes

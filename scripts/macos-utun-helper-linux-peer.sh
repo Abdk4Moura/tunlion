@@ -22,6 +22,10 @@
 #   GET /claimed              the Mac joined (the invitation artifact can go)
 #   GET /done                 the Mac finished
 #   GET /chaos/grant/<key>    sign the owner device a shell grant on the Mac
+#   GET /exit/grant/<key>     sign the Mac an exit route through this device
+#                             (route:0.0.0.0/0, recovery phrase: rank 3); this
+#                             device forwards and NATs the overlay to the
+#                             internet, so it is a real exit node
 #   POST /chaos/exec          start a remote exec on the Mac whose setsid child
 #                             holds the inherited utun fd on an unfixed build
 #
@@ -124,6 +128,26 @@ class H(http.server.BaseHTTPRequestHandler):
             except Exception:
                 return self.reply(b"grant setup error\n")
             return self.reply(b"ok\n")
+        if len(parts) == 3 and parts[0] == "exit" and parts[1] == "grant":
+            if not hmac.compare_digest(self.headers.get("X-Chaos-Secret", ""), SECRET):
+                self.send_response(403); self.end_headers(); return
+            key = parts[2]
+            if len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
+                return self.reply(b"bad key\n")
+            try:
+                phrase = subprocess.check_output(["sudo", "-n", "cat", PHRASE])
+                # Unattended, a grant only queues (owner_sign::mode); the
+                # phrase signs it at `pending confirm`.
+                g = subprocess.run(owner_argv("grant", key, "route:0.0.0.0/0", "--on", OWNER_KEY, "--json"),
+                                   capture_output=True)
+                if g.returncode in (0, 17):
+                    g = subprocess.run(owner_argv("pending", "confirm", "--phrase-file", "-", "--yes", "--json"),
+                                       input=phrase, capture_output=True)
+                if g.returncode != 0:
+                    return self.reply(("exit grant failed rc %d: %s\n" % (g.returncode, (g.stdout + g.stderr)[-300:].decode(errors="replace"))).encode())
+            except Exception as e:
+                return self.reply(("exit grant setup error %s\n" % e).encode())
+            return self.reply(b"ok\n")
         if len(parts) == 3 and parts[0] == "probe":
             addr = ipaddress.ip_address(parts[1]); port = int(parts[2])
             host = f"[{addr}]" if addr.version == 6 else str(addr)
@@ -223,6 +247,16 @@ outsider() {
   log "outsider $OUT_NAME up: $(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("role"), d.get("membership"), (d.get("l3") or {}).get("state"), (d.get("l3") or {}).get("mode"))' "$EV/outsider-status.json" 2>&1)"
 }
 outsider || { log "outsider setup failed"; echo "setup failed (see peer.log, outsider.log)" > "$WORK/outsider/joined"; }
+
+# This device is a real exit node for the Mac's exit arm: it forwards the
+# overlay's IPv4 to the internet with NAT, and says its public address.
+dev=$(ip route show default | awk '{print $5; exit}')
+sudo sysctl -qw net.ipv4.ip_forward=1
+sudo iptables -t nat -A POSTROUTING -s 198.18.0.0/15 -o "$dev" -j MASQUERADE
+sudo iptables -I FORWARD -s 198.18.0.0/15 -j ACCEPT
+sudo iptables -I FORWARD -d 198.18.0.0/15 -j ACCEPT
+curl -fsS --max-time 15 https://ifconfig.me > "$INV/peer-public-ip.txt" 2>>"$EV/peer.log" || log "no public address for the exit arm"
+log "exit node: forwarding 198.18.0.0/15 out $dev as $(cat "$INV/peer-public-ip.txt" 2>/dev/null)"
 
 # The mesh's names are the owner's: a local mesh name, signed here with the
 # recovery phrase, reaches the Mac by gossip; the Mac runs no `setup`.

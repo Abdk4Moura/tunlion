@@ -307,8 +307,9 @@ async function rawShellOpen(page) {
     record('N1 card: the guest of a non-root host is never told root',
       /Shell on that device, as its owner's account/.test(review) && !/as root/.test(review),
       `card ${JSON.stringify(review.replace(/\s+/g, ' ').slice(0, 160))}`);
-    // 10 minutes counted from the end of the 10-minute claim window.
-    const reviewOk = /Shell on that device/.test(review) && /for (19|20) min more \(ends at /.test(review)
+    // `--expires 10m`: the 10 minutes asked for, counted from when the code
+    // was made, never 10 more for the claim window.
+    const reviewOk = /Shell on that device/.test(review) && /for (9|10) min more \(ends at /.test(review)
       && /claim by \d\d:\d\d .* access ends by \d\d:\d\d at the latest/.test(host.log());
     await accept(page, 'a1-desktop');
     const shell = await runInShell(page, 'a1');
@@ -341,9 +342,9 @@ async function rawShellOpen(page) {
 
   // ---- A3: the time limit ends it on both sides.
   if (want('A3')) {
-    // A test-hooks build shortens the claim window (TUNLION_TEST_CLAIM_WINDOW_SECS)
-    // so the limit, which counts from its end, is reached in this step.
-    const host = await startAdd(['--allow', 'shell', '--expires', '1m'], [], { TUNLION_TEST_CLAIM_WINDOW_SECS: '20' });
+    // The limit counts from when the code is made, so a 1-minute code ends
+    // inside this step.
+    const host = await startAdd(['--allow', 'shell', '--expires', '1m'], []);
     const t0 = Date.now();
     const { ctx, page } = await openPage(browser, { width: 1280, height: 800 });
     await redeem(page, host.code);
@@ -420,8 +421,7 @@ async function rawShellOpen(page) {
     // code: exit 2, the reason, "Nothing was shared", no code-shaped token
     // and no shell line in the output, and nothing written under its own
     // fresh HOME and config dir (no offer, binding or key) except the
-    // config dir itself and the permissions-migration stamp every command
-    // writes at startup (platform::repair_sensitive_permissions).
+    // config dir itself.
     {
       const r2home = path.join(W, 'root-home-r2');
       fs.mkdirSync(r2home, { recursive: true });
@@ -430,7 +430,7 @@ async function rawShellOpen(page) {
         { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'] });
       const out = (r.stdout || '') + (r.stderr || '');
       const codeShaped = out.match(/\b[a-z]+(?:-[a-z]+)+-[0-9]{3,5}\b/i);
-      const startup = new Set([path.join(r2home, 'cfg'), path.join(r2home, 'cfg', 'permissions-migration')]);
+      const startup = new Set([path.join(r2home, 'cfg')]);
       const written = spawnSync('sudo', ['-n', 'find', r2home, '-mindepth', '1'], { encoding: 'utf8' }).stdout.split('\n')
         .filter((f) => f && !startup.has(f)).join('\n');
       record('R2 root without a terminal: refused before any code, says why',

@@ -14,7 +14,10 @@
 #                peer over the utun, the inbound gate (allowed, denied, and the
 #                denied port answering once shared), the helper's peer-uid
 #                check and request validation, and uninstall
-#                (scripts/macos-utun-helper-acceptance.sh).
+#                (scripts/macos-utun-helper-acceptance.sh), and the exit arm:
+#                the Linux owner forwards and NATs the overlay, so it is a
+#                real exit node the Mac turns on and off, through a SIGKILLed
+#                daemon and helper (scripts/macos-utun-helper-exit.sh).
 #
 # The invitation crosses between the jobs as a run artifact: one claim, 2h,
 # for an identity created for this run only; the owner deletes the artifact
@@ -33,6 +36,7 @@ on:
       - "cli/src/exec_recv.rs"
       - "cli/src/up_logs.rs"
       - "crates/filament-peerloop/src/l3/**"
+      - "crates/filament-transport/src/underlay.rs"
       - "crates/filament-peerloop/src/recv/**"
       - "crates/filament-peerloop/src/conn/**"
       - "crates/filament-peerloop/src/mesh.rs"

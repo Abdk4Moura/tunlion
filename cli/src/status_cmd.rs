@@ -24,7 +24,6 @@ use crate::local_request;
 use crate::pidfile;
 use crate::request_entries;
 use crate::ui;
-use crate::up_log;
 use anyhow::{Result, anyhow};
 use filament_peerloop::authkey_access::SelfMembership;
 use serde_json::{Value, json};
@@ -301,7 +300,8 @@ pub(crate) async fn gather() -> Gathered {
     let degraded = h.degraded.clone();
     // The peers it holds a live link to: those links do not need the server,
     // so while it is off the server they are what still works (#940).
-    let warm = if responding == Some(true) { crate::ctl::try_list_warm().await } else { None };
+    // Data only: null in the report when the daemon gave no list of them.
+    let warm = if responding == Some(true) { crate::ctl::try_list_warm().await.answered().cloned() } else { None };
     let linked = crate::daemon_health::linked_names(warm.as_ref());
     // Links the daemon refused because the peer did not run the link key
     // exchange, with the reason (empty when none; null when no daemon answered).
@@ -318,6 +318,28 @@ pub(crate) async fn gather() -> Gathered {
     let daemon_version = crate::daemon_version::current();
     let devices = crate::dispatch::read_verbs::device_count().await;
     Gathered { h, pid_alive, responding, suspended, starting, signaling, read_lane, degraded, linked, refused, off_server, membership, code, proxy, daemon_version, devices }
+}
+
+/// The exit node line: the router in use, or none with the routers the
+/// owner granted when there are several and no `exit-node` picks one.
+/// Nothing when no exit route is granted. Pure.
+pub(crate) fn exit_node_line(l3: &Value) -> Option<String> {
+    if let Some(r) = l3["exits"]["inUse"].as_str() {
+        return Some(format!("exit node: {r}"));
+    }
+    let allowed: Vec<&str> = l3["exits"]["allowed"].as_array()?.iter().filter_map(Value::as_str).collect();
+    if allowed.is_empty() {
+        // Granted, but no router can carry it: say so, with the router's
+        // reason, in the words every client shows.
+        let unusable: Vec<String> = l3["exits"]["unusable"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|u| Some(crate::api_types::exit_unusable_words(u["router"].as_str()?, u["why"].as_str()?)))
+            .collect();
+        return (!unusable.is_empty()).then(|| format!("exit node: none. {}", unusable.join(" ")));
+    }
+    Some(format!("exit node: none (granted: {}; `tunlion set exit-node` picks one)", allowed.join(", ")))
 }
 
 /// The JSON `status --json` prints, with the exit code it carries. Built here,
@@ -421,6 +443,10 @@ pub(crate) async fn status_json() -> (Value, i32) {
                 // never mints.
                 "identity": identity,
                 "role": role,
+                // This device can give owner proof now (an owner key here, or
+                // a phone to ask): without it a route for this device is
+                // asked of the owner (`grant` files the request).
+                "owner_proof_here": crate::grant_cmd::owner_proof_here_now(),
                 // This device's key (`key`, 64 hex) and the name others
                 // address it by when no petname is given (`keyName`), or
                 // null when the key cannot be read.
@@ -543,6 +569,9 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         let l3 = crate::l3_state::current().await;
         if crate::l3_state::is_ready(&l3) {
             ui::say(&format!("  overlay: {}", l3["mode"].as_str().unwrap_or("none")));
+            if let Some(line) = exit_node_line(&l3) {
+                ui::say(&format!("  {line}"));
+            }
             for note in crate::l3_state::native_notes(&l3) {
                 ui::say(&format!("    {}", ui::paint(ui::Tone::Dim, &note)));
             }
@@ -622,15 +651,6 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         ui::say(&ui::paint(ui::Tone::Dim, "  recent transfers:"));
         for r in &recent {
             ui::say(&format!("    {}", crate::transfer_history::human_line(r)));
-        }
-    } else if let Ok(log) = std::fs::read_to_string(up_log()) {
-        // A daemon from before the structured history only has its log.
-        let recent: Vec<&str> = log.lines().rev().take(RECENT).collect();
-        if !recent.is_empty() {
-            ui::say(&ui::paint(ui::Tone::Dim, "  recent receives:"));
-            for l in recent.iter().rev() {
-                ui::say(&format!("    {l}"));
-            }
         }
     }
     match code {
@@ -740,6 +760,34 @@ pub(crate) const STATUS_NOT_RUNNING: i32 = crate::exit_codes::STATUS_NOT_RUNNING
 /// A daemon runs but did not answer in time: the taxonomy's 6, `unreachable`
 /// ("did not answer in time"), so one number keeps one meaning across verbs.
 pub(crate) const STATUS_NOT_RESPONDING: i32 = 6;
+
+#[cfg(test)]
+mod status_exit_node_tests {
+    use serde_json::json;
+
+    #[test]
+    fn status_says_the_exit_node_in_use_or_why_none() {
+        let line = |v| super::exit_node_line(&v);
+        assert_eq!(line(json!({"exits": {"allowed": ["studio"], "inUse": "studio"}})).as_deref(), Some("exit node: studio"));
+        assert_eq!(
+            line(json!({"exits": {"allowed": ["nas", "studio"], "inUse": null}})).as_deref(),
+            Some("exit node: none (granted: nas, studio; `tunlion set exit-node` picks one)")
+        );
+        assert_eq!(line(json!({"exits": {"allowed": [], "inUse": null}})), None, "nothing granted, nothing said");
+        assert_eq!(
+            line(json!({"exits": {"allowed": [], "inUse": null, "unusable": [{"router": "dovm", "why": "userspace"}]}})).as_deref(),
+            Some("exit node: none. Granted, but dovm cannot carry it: it runs without the kernel overlay."),
+            "granted, but the router cannot forward: said with its reason"
+        );
+        // Every reason a router can give has its own words.
+        let fallback = crate::api_types::exit_unusable_words("r", filament_peerloop::mesh::route::NOT_SERVING);
+        for b in filament_peerloop::mesh::route::ForwardBlock::ALL {
+            let w = crate::api_types::exit_unusable_words("r", b.code());
+            assert!(w != fallback && !w.contains('\u{2014}'), "{b:?}: {w}");
+        }
+        assert_eq!(line(json!({"mode": "kernel"})), None);
+    }
+}
 
 #[cfg(test)]
 mod status_exit_tests {
@@ -1016,39 +1064,55 @@ mod deadline_text_tests {
 }
 
 /// CLI handler for `tunlion requests`
-pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
+pub(crate) async fn requests_cmd(action: Option<RequestsAction>, yes: bool) -> Result<()> {
     if crate::exit_codes::json_mode() && matches!(action, Some(RequestsAction::Approve { .. })) {
         return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, "--json does not answer a request; approve it without it"));
     }
-    let say_list = |text: String| ui::say(&text);
+    // The signed requests (a route ask among them) list under the consent
+    // asks, read from the access store with no daemon.
+    let signed = crate::signed_requests::render_here();
+    let say_list = |text: String| ui::say(&with_signed(text, &signed));
     match action {
         None | Some(RequestsAction::List { all: false }) => {
             let reply = crate::ctl::try_list_pending().await;
             match reply {
-                Some(v) => say_list(fleet_ui::requests::render_requests(&request_entries(
+                crate::ctl::DaemonReply::Answered(v) => say_list(fleet_ui::requests::render_requests(&request_entries(
                     &v, false,
                 ))),
-                // `None` means the control socket did not answer, which is not
-                // the same as "no daemon". Saying "not running" while `status`
-                // shows it up is the contradiction a first-time-user test hit.
-                None => match crate::shell_support::daemon_alive() {
-                    Some(pid) => ui::say(&format!(
-                        "  the daemon is running (pid {pid}) but did not answer on its control socket at {}; \
-                         check `tunlion up`'s output for why",
-                        crate::ctl::control_sock_path().display()
-                    )),
-                    None => ui::say("  daemon not running; no pending request state"),
-                },
+                _ if !signed.is_empty() => say_list(fleet_ui::requests::render_empty()),
+                crate::ctl::DaemonReply::Refused(why) => ui::say(&format!("  the daemon did not list its requests: {why}")),
+                // Not running is not the same as a daemon that runs and
+                // gave no answer. Saying "not running" while `status` shows
+                // it up is the contradiction a first-time-user test hit.
+                crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning) => {
+                    ui::say("  daemon not running; no pending request state")
+                }
+                crate::ctl::DaemonReply::NoAnswer(why) => ui::say(&format!(
+                    "  the daemon gave no answer on its control socket at {} ({why}); check `tunlion up`'s output for why",
+                    crate::ctl::control_sock_path().display()
+                )),
             }
         }
         Some(RequestsAction::List { all: true }) => {
             let reply = crate::ctl::try_list_pending().await;
             match reply {
-                Some(v) => say_list(fleet_ui::requests::render_requests(&request_entries(
+                crate::ctl::DaemonReply::Answered(v) => say_list(fleet_ui::requests::render_requests(&request_entries(
                     &v, true,
                 ))),
-                None => ui::say("  daemon not running; no request state"),
+                crate::ctl::DaemonReply::Refused(why) => ui::say(&format!("  the daemon did not list its requests: {why}")),
+                crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning) => ui::say("  daemon not running; no request state"),
+                crate::ctl::DaemonReply::NoAnswer(why) => ui::say(&format!("  no request state: {why}")),
             }
+        }
+        Some(RequestsAction::Approve {
+            id,
+            allow,
+            duration,
+        }) if crate::signed_requests::answers_signed(&id, allow.as_deref(), &crate::signed_requests::rows_here())? => {
+            crate::signed_requests::approve(&id, duration.as_deref(), crate::exit_codes::json_mode(), yes).await?;
+        }
+        Some(RequestsAction::Deny { id }) if crate::signed_requests::answers_signed(&id, None, &crate::signed_requests::rows_here())? => {
+            crate::signed_requests::deny(&id, crate::exit_codes::json_mode(), yes).await?;
         }
         Some(RequestsAction::Approve {
             id,
@@ -1063,7 +1127,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
             let allow = match (allow, req.as_ref()) {
                 (Some(a), _) => a,
                 (None, Some(r)) => r.capability.clone(),
-                (None, None) => return Err(request_reply_missing(id, "approve")),
+                (None, None) => return Err(request_not_here(id, "approve")),
             };
             let asked = req.as_ref().and_then(|r| r.ask());
             let plan = approve_window(duration.as_deref(), asked, now, approve_can_confirm())
@@ -1086,7 +1150,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
                 filament_peerloop::consent::Ask::For(s) => Some(now.saturating_add(s)),
                 filament_peerloop::consent::Ask::NoEnd => None,
             };
-            let why_window = window_reason(duration.is_some(), asked, window);
+            let why_window = (duration.is_some(), asked, window);
             // A revoked, forgotten or expired device cannot be let in by a
             // grant: the gate refuses it first. Approving used to exit 0 with
             // "ok ... can act as you" while every open was still refused.
@@ -1101,7 +1165,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
             }
             let reply = crate::ctl::try_approve_request(id, &allow, expires).await;
             match reply {
-                Some(v) if v.get("unchanged").and_then(|u| u.as_bool()) == Some(true) => {
+                crate::ctl::DaemonReply::Answered(v) if v.get("unchanged").and_then(|u| u.as_bool()) == Some(true) => {
                     // The device already holds it at least as long: an
                     // approval only widens, so nothing was written.
                     let peer = v.get("peer").and_then(|v| v.as_str()).unwrap_or("the device");
@@ -1111,7 +1175,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
                         filament_peerloop::consent::approval_unchanged_line(peer, cap, v.get("expires").and_then(|e| e.as_u64()))
                     ));
                 }
-                Some(v) => {
+                crate::ctl::DaemonReply::Answered(v) => {
                     let peer = v.get("peer").and_then(|v| v.as_str());
                     let cap = v.get("capability").and_then(|v| v.as_str());
                     // `expires: null` is a grant with no end (only after the
@@ -1123,21 +1187,9 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
                     };
                     match (peer, cap, granted) {
                         (Some(peer), Some(cap), Some(granted_expires)) => {
-                            let expiry = match granted_expires {
-                                Some(t) => format_approval_expiry(t),
-                                None => "you revoke it (NO END)".to_string(),
-                            };
-                            ui::say(&format!(
-                                "{} {}",
-                                fleet_ui::requests::render_approve_success(&crate::device_names::DeviceAddr::new(peer), cap, &expiry),
-                                ui::paint(ui::Tone::Dim, &format!("({why_window})"))
-                            ));
-                            // The earliest end applies: an invitation's
-                            // deadline or an owner grant's end before this
-                            // one ends the access sooner. Say so.
                             let held = crate::access_held_until(peer, cap, crate::capability::now_secs());
-                            if let Some(line) = clamped_line(&crate::device_names::DeviceAddr::new(peer), granted_expires, held) {
-                                ui::say(&format!("  {line}"));
+                            for line in approve_said(&crate::device_names::DeviceAddr::new(peer), cap, granted_expires, held, why_window) {
+                                ui::say(&line);
                             }
                         }
                         // The daemon said ok but the reply does not say what
@@ -1157,7 +1209,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
                         }
                     }
                 }
-                None => return Err(request_reply_missing(id, "approve")),
+                not_done => return Err(request_reply_missing(id, "approve", not_done.map(|_| ()))),
             }
         }
         Some(RequestsAction::Deny { id }) => {
@@ -1178,7 +1230,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
             let peer = local_request(id).map(|request| request.peer);
             let reply = crate::ctl::try_deny_request(id).await;
             match reply {
-                Some(_) => {
+                crate::ctl::DaemonReply::Answered(_) => {
                     if let Some(peer) = peer {
                         ui::say(&fleet_ui::requests::render_deny_success(&crate::device_names::DeviceAddr::new(peer.as_str())));
                     } else {
@@ -1188,11 +1240,25 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
                         ));
                     }
                 }
-                None => return Err(request_reply_missing(id, "deny")),
+                not_done => return Err(request_reply_missing(id, "deny", not_done.map(|_| ()))),
             }
         }
     }
     Ok(())
+}
+
+/// The consent asks' text with the signed requests' lines under it. When no
+/// consent ask waits, the signed ones stand alone under their count. Pure.
+pub(crate) fn with_signed(consent: String, signed: &[String]) -> String {
+    if signed.is_empty() {
+        return consent;
+    }
+    let count = signed.iter().filter(|l| l.starts_with("  ") && !l.starts_with("         ") && !l.trim().is_empty()).count();
+    if consent == fleet_ui::requests::render_empty() {
+        let head = format!("  {} {}", ui::paint(ui::Tone::Bold, &count.to_string()), ui::paint(ui::Tone::Dim, "waiting"));
+        return format!("{head}\n\n{}", signed.join("\n").trim_end());
+    }
+    format!("{}\n\n{}", consent.trim_end(), signed.join("\n").trim_end())
 }
 
 /// A request number from `requests approve|deny <id>`, once the id named no
@@ -1252,37 +1318,45 @@ pub(crate) fn approve_window(
     }
 }
 
-/// The line after an approval whose end an EARLIER end clamps (the
-/// earliest-end rule: the device's invitation deadline, or the end of the
-/// grant that backs the record), or None when the approval's own end holds.
-/// `granted`: the approval's end (None: no end); `held`: the end the gates
-/// now hold the capability to ([`crate::device_caps::existing_cap_end`]).
-/// Pure.
-pub(crate) fn clamped_line(peer: &crate::device_names::DeviceAddr, granted: Option<u64>, held: Option<Option<u64>>) -> Option<String> {
-    let Some(Some(t)) = held else { return None };
-    if granted.is_some_and(|g| g <= t) {
-        return None;
-    }
-    Some(format!(
-        "It ends earlier, at {}: {peer}'s access here ends then, and the earliest end applies.",
-        format_approval_expiry(t),
-        peer = peer.shown()
-    ))
+/// What a successful `requests approve` says: one sentence that leads with
+/// the end that applies, then the grant's own end when that differs
+/// ([`filament_peerloop::consent::access_end_words`]), then which window was
+/// picked and why. `granted`: the approval's end (None: no end); `held`: the
+/// engine's answer for the device now ([`crate::access_held_until`]). Pure.
+pub(crate) fn approve_said(
+    peer: &crate::device_names::DeviceAddr,
+    cap: &str,
+    granted: Option<u64>,
+    held: Option<Option<u64>>,
+    (typed, asked, window): (bool, Option<filament_peerloop::consent::Ask>, filament_peerloop::consent::Ask),
+) -> Vec<String> {
+    let clamped = filament_peerloop::consent::effective_end(granted, held) != granted;
+    vec![format!(
+        "{} {}",
+        fleet_ui::requests::render_approve_success(peer, cap, &filament_peerloop::consent::access_end_words(granted, held)),
+        ui::paint(ui::Tone::Dim, &format!("({})", window_reason(typed, asked, window, clamped)))
+    )]
 }
 
-/// The parenthetical after a successful approve: which window, and why. Pure.
+/// The parenthetical after a successful approve: which window, and why.
+/// `clamped`: an earlier end applies, and the sentence before it already
+/// named the grant's own window, so only the why is left. Pure.
 pub(crate) fn window_reason(
     typed: bool,
     asked: Option<filament_peerloop::consent::Ask>,
     window: filament_peerloop::consent::Ask,
+    clamped: bool,
 ) -> String {
-    let w = crate::ask_window::short(window);
-    if typed {
-        format!("{w}, as you chose with --for")
+    let why = if typed {
+        "as you chose with --for"
     } else if asked.is_some() {
-        format!("{w}, the window it asked for; --for changes it")
+        "the window it asked for; --for changes it"
     } else {
-        format!("{w}, the default; --for changes it")
+        "the default; --for changes it"
+    };
+    match clamped {
+        true => why.to_string(),
+        false => format!("{}, {why}", crate::ask_window::short(window)),
     }
 }
 
@@ -1291,7 +1365,7 @@ pub(crate) fn window_reason(
 /// count: "no end" is only ever granted by a person or by `--for never`.
 fn approve_can_confirm() -> bool {
     use std::io::IsTerminal;
-    std::io::stdin().is_terminal()
+    crate::platform::stdin_is_terminal()
         && std::io::stderr().is_terminal()
         && !crate::NO_INTERACTIVE.load(std::sync::atomic::Ordering::Relaxed)
         && std::env::var_os("TUNLION_NONINTERACTIVE").is_none()
@@ -1319,14 +1393,27 @@ fn confirm_no_end(peer: &crate::device_names::DeviceAddr, cap: &str) -> Result<b
 /// Why an approve/deny got no ok reply, as an error (nonzero exit). The two
 /// causes are told apart, because one is fixed by `tunlion up` and the other
 /// by picking an id from `tunlion requests`.
-fn request_reply_missing(id: u64, verb: &str) -> anyhow::Error {
+/// The error for a request this device holds no record of and no daemon
+/// named: it is not pending here.
+fn request_not_here(id: u64, verb: &str) -> anyhow::Error {
     match daemon_alive() {
         None => anyhow!(
             "could not {verb} request {id}: the daemon is not running (pending requests live in the daemon; start it with `tunlion up`)"
         ),
-        Some(pid) => anyhow!(
-            "could not {verb} request {id}: the daemon (pid {pid}) has no pending request with that id, or refused it; `tunlion requests` lists the pending ones"
+        Some(_) => anyhow!("could not {verb} request {id}: no pending request has that id; `tunlion requests` lists the pending ones"),
+    }
+}
+
+/// The error when the daemon did not do `verb` to request `id`: its refusal
+/// in its own words, or why it gave no answer. Never a guess between them.
+fn request_reply_missing(id: u64, verb: &str, reply: crate::ctl::DaemonReply<()>) -> anyhow::Error {
+    match reply {
+        crate::ctl::DaemonReply::Refused(why) => anyhow!("could not {verb} request {id}: the daemon refused: {why}"),
+        crate::ctl::DaemonReply::NoAnswer(crate::ctl::NoAnswer::NotRunning) => anyhow!(
+            "could not {verb} request {id}: the daemon is not running (pending requests live in the daemon; start it with `tunlion up`)"
         ),
+        crate::ctl::DaemonReply::NoAnswer(why) => anyhow!("could not {verb} request {id}: {why}"),
+        crate::ctl::DaemonReply::Answered(()) => anyhow!("could not {verb} request {id}"),
     }
 }
 
@@ -1725,16 +1812,61 @@ mod approve_window_tests {
         assert_eq!(approve_window(None, Some(Ask::For(3 * 86400)), NOW, false), Ok(ApprovePlan::Grant(Ask::For(3 * 86400))));
     }
 
+    /// What `requests approve` printed, plain, one string per line.
+    fn said(granted: Option<u64>, held: Option<Option<u64>>, window: Ask) -> Vec<String> {
+        let peer = crate::device_names::DeviceAddr::new("fancy-hummingbird");
+        super::approve_said(&peer, "shell", granted, held, (true, None, window))
+            .iter()
+            .map(|l| crate::ui::strip_ansi(l))
+            .collect()
+    }
+
+    /// The owner's case: `--for never` to a temporary device whose own
+    /// access here ends on 2027-01-01 16:02 UTC. The line used to say "until
+    /// you revoke it (NO END)" and then contradict itself on the next line.
     #[test]
-    fn an_end_clamped_by_an_earlier_one_says_so() {
-        use super::clamped_line;
-        assert_eq!(clamped_line(&crate::device_names::DeviceAddr::new("dvps"), Some(NOW + 3600), Some(Some(NOW + 3600))), None);
-        assert_eq!(clamped_line(&crate::device_names::DeviceAddr::new("dvps"), Some(NOW + 3600), Some(Some(NOW + 7200))), None);
-        let l = clamped_line(&crate::device_names::DeviceAddr::new("dvps"), Some(NOW + 7 * 86400), Some(Some(NOW + 3600))).unwrap();
-        assert!(l.contains("ends earlier") && l.contains("dvps's access here ends then"), "{l}");
-        assert!(clamped_line(&crate::device_names::DeviceAddr::new("dvps"), None, Some(Some(NOW + 3600))).is_some(), "no end, clamped by a deadline");
-        assert_eq!(clamped_line(&crate::device_names::DeviceAddr::new("dvps"), None, Some(None)), None);
-        assert_eq!(clamped_line(&crate::device_names::DeviceAddr::new("dvps"), Some(NOW + 60), None), None);
+    fn a_no_end_grant_to_a_temporary_device_leads_with_its_real_end() {
+        let standing = 1_798_819_320; // 2027-01-01 16:02 UTC
+        let l = said(None, Some(Some(standing)), Ask::NoEnd);
+        assert_eq!(l.len(), 1, "one sentence, no second line that contradicts it: {l:?}");
+        assert!(
+            l[0].contains(
+                "fancy-hummingbird can act as you through a shell (OWNER-EQUIVALENT) until 2027-01-01 16:02 UTC, \
+                 when its own access here ends. Your grant itself has no end."
+            ),
+            "{l:?}"
+        );
+        assert!(!l[0].contains("NO END") && !l[0].contains("revoke"), "{l:?}");
+        assert!(l[0].ends_with("(as you chose with --for)"), "{l:?}");
+    }
+
+    #[test]
+    fn a_timed_grant_shorter_than_the_standing_says_its_own_end() {
+        let end = NOW + 3600;
+        let l = said(Some(end), Some(Some(end)), Ask::For(3600));
+        assert_eq!(l.len(), 1, "{l:?}");
+        let at = crate::format_approval_expiry(end);
+        assert!(l[0].contains(&format!("can act as you through a shell (OWNER-EQUIVALENT) until {at}. (1h, as you chose with --for)")), "{l:?}");
+        assert!(!l[0].contains("grant itself"), "{l:?}");
+    }
+
+    #[test]
+    fn a_timed_grant_longer_than_the_standing_leads_with_the_standing() {
+        let (end, standing) = (NOW + 7 * 86400, NOW + 3600);
+        let l = said(Some(end), Some(Some(standing)), Ask::For(7 * 86400));
+        assert_eq!(l.len(), 1, "{l:?}");
+        let (at, own) = (crate::format_approval_expiry(standing), crate::format_approval_expiry(end));
+        assert!(
+            l[0].contains(&format!("until {at}, when its own access here ends. Your grant itself ends at {own}. (as you chose with --for)")),
+            "{l:?}"
+        );
+    }
+
+    #[test]
+    fn a_no_end_grant_with_no_standing_end_says_no_end() {
+        let l = said(None, Some(None), Ask::NoEnd);
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert!(l[0].contains("can act as you through a shell (OWNER-EQUIVALENT) until you revoke it (NO END). (no end, as you chose with --for)"), "{l:?}");
     }
 
     /// #881: the CLI's bare approve and every other surface read ONE rule
@@ -1780,8 +1912,9 @@ mod approve_window_tests {
 
     #[test]
     fn the_success_line_says_which_window_and_why() {
-        assert_eq!(window_reason(false, None, Ask::For(3600)), "1h, the default; --for changes it");
-        assert_eq!(window_reason(false, Some(Ask::For(86400)), Ask::For(86400)), "1d, the window it asked for; --for changes it");
-        assert_eq!(window_reason(true, Some(Ask::For(86400)), Ask::For(7200)), "2h, as you chose with --for");
+        assert_eq!(window_reason(false, None, Ask::For(3600), false), "1h, the default; --for changes it");
+        assert_eq!(window_reason(false, Some(Ask::For(86400)), Ask::For(86400), false), "1d, the window it asked for; --for changes it");
+        assert_eq!(window_reason(true, Some(Ask::For(86400)), Ask::For(7200), false), "2h, as you chose with --for");
+        assert_eq!(window_reason(true, None, Ask::NoEnd, true), "as you chose with --for", "the sentence already named it");
     }
 }

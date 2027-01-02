@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast local edit-to-run loop. See docs/dev-fast-loop.md.
+# Fast local edit-to-run loop. See docs/contributing/dev-loop.md.
 #
 # Everything here is opt-in and local: it builds with `--profile fast-dev`
 # into the usual target dir (or target/cranelift with --cranelift), and it
@@ -79,7 +79,7 @@ toolchain_lld() {
 
 # Flags for the fast linker. Linux: mold through clang when both exist.
 # macOS: Apple's ld, which measured as fast as or faster than the toolchain's
-# ld64.lld on an M1 Pro (docs/dev-fast-loop.md); DEV_LINKER=lld selects lld.
+# ld64.lld on an M1 Pro (docs/contributing/dev-loop.md); DEV_LINKER=lld selects lld.
 linker_flags() {
   [ "$USE_LINKER" -eq 1 ] || return 0
   case "$host_os" in
@@ -109,9 +109,9 @@ if [ "$USE_CRANELIFT" -eq 1 ]; then
   CARGO+=(--config 'profile.fast-dev.codegen-backend="cranelift"'
           --config 'profile.fast-dev.package."*".codegen-backend="llvm"')
   # The CLI crate stays on LLVM: on x86_64 Linux Clap's deep command tree once
-  # overflowed the stack under Cranelift (docs/fast-test-loop.md), and on both
+  # overflowed the stack under Cranelift (docs/contributing/ci-fast-lane.md), and on both
   # Linux and macOS putting it on Cranelift measured no faster than LLVM
-  # (docs/dev-fast-loop.md). DEV_CLI_BACKEND=cranelift overrides.
+  # (docs/contributing/dev-loop.md). DEV_CLI_BACKEND=cranelift overrides.
   cli_backend=${DEV_CLI_BACKEND:-llvm}
   CARGO+=(--config "profile.fast-dev.package.tunlion.codegen-backend=\"$cli_backend\"")
   ncpu=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)

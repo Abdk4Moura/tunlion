@@ -36,7 +36,8 @@ const RULES: &[Rule] = &[
         allowed: &["Connect.kt", "DevicePage.kt", "AskMyPhone.kt", "Feedback.kt"],
     },
     Rule { needle: "chunked(4)", also: None, use_instead: "the key words the core gives (DeviceFacts), never formatted from a key here", allowed: &[] },
-    Rule { needle: "Build.MODEL", also: None, use_instead: "Core.device_name(); the model is only the hint the adapter hands Core.suggest_device_name", allowed: &["NativeTunlionCore.kt"] },
+    Rule { needle: "Build.MODEL", also: None, use_instead: "Core.device_name(); the model is only the hint PhoneName.hint hands Core.proposed_name and Core.default_device_name", allowed: &["PhoneName.kt"] },
+    Rule { needle: "DEVICE_NAME", also: None, use_instead: "PhoneName.hint, the one choice of this phone's own word for itself", allowed: &["PhoneName.kt"] },
     Rule { needle: "devices.count {", also: None, use_instead: "Core.device_counts(), the one count behind \"N of M online\"", allowed: &[] },
     Rule { needle: "canAttemptSend", also: None, use_instead: "DeviceAccess.may_send from the core", allowed: &[] },
     Rule { needle: "isEffective(", also: None, use_instead: "DeviceAccess.may_send / may_shell from the core", allowed: &[] },
@@ -107,4 +108,100 @@ fn android_renders_the_core_and_decides_nothing() {
         }
     }
     assert!(report.is_empty(), "second sources in the Android app:\n{}", report.join("\n"));
+}
+
+/// Each of these sentences has one home; a second copy in any shipped Rust or
+/// Kotlin source fails here.
+const ONE_HOME: &[(&str, &[&str])] = &[
+    ("internet traffic would go out through", &["cli/src/request_words.rs"]),
+    ("can join group {g} with this key", &["cli/src/let_in.rs"]),
+    ("The code works once, for 10 minutes", &["cli/src/let_in.rs"]),
+    ("No, keep off", &["crates/tunlion-core/src/phone_net.rs"]),
+    // A person's lengths, the phone's included.
+    ("\"1 week\"", &["cli/src/let_in.rs"]),
+    // Which requests are listed.
+    ("r.target_is_here || r.target_owner_enrolled", &["crates/filament-peerloop/src/access_store.rs"]),
+];
+
+#[test]
+fn shared_wording_has_one_home() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scopes = ["crates", "cli/src", "desktop/common/src", "desktop/popover/src", "android/app/src/main"];
+    let files: Vec<String> = tunlion_source_scan::workspace_files_with(&scopes, "rs")
+        .into_iter()
+        .chain(tunlion_source_scan::workspace_files_with(&["android/app/src/main"], "kt"))
+        .map(|(rel, _)| rel)
+        .filter(|rel| !rel.contains("/tests/") && !rel.split('/').any(|c| c == "uniffi" || c == "target"))
+        .collect();
+    for (sentence, homes) in ONE_HOME {
+        let found: Vec<&String> = files
+            .iter()
+            .filter(|rel| {
+                let source = tunlion_source_scan::read(&root.join(rel));
+                let shipped = tunlion_source_scan::production(&source);
+                shipped.lines().any(|l| !is_comment(l) && l.contains(sentence))
+            })
+            .collect();
+        assert_eq!(found, *homes, "{sentence}");
+    }
+}
+
+/// Who may approve a request is the core's `RequestRow::approve_with`
+/// (`requests::approve_with`, from `may_approve`'s rule): the phone's core
+/// renders it, and never decides it again from the verb and the target.
+#[test]
+fn the_phone_reads_who_approves_from_the_core() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/phone_net.rs");
+    let source = tunlion_source_scan::read(&root);
+    let shipped = tunlion_source_scan::production(&source);
+    for l in shipped.lines().filter(|l| !is_comment(l) && l.contains("target_is_here")) {
+        for n in ["Asked::Route", "Asked::Use", "is_exit", "is_route"] {
+            assert!(!l.contains(n), "who approves is decided again: {l}");
+        }
+    }
+    assert!(shipped.contains("approve_with"), "the card reads approve_with");
+}
+
+/// A device nobody is at joins with a join key, through Let someone in alone
+/// (`phone_let_in`): the app makes no key or code for it itself, and keeps no
+/// lengths of its own.
+#[test]
+fn the_phone_makes_no_code_for_an_unattended_device() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for (rel, _) in tunlion_source_scan::workspace_files_with(&["android/app/src/main"], "kt") {
+        if rel.split('/').any(|c| c == "uniffi") {
+            continue;
+        }
+        let source = tunlion_source_scan::read(&root.join(&rel));
+        for l in source.lines().filter(|l| !is_comment(l)) {
+            let lengths = ["\"Today\"", "\"1 hour\"", "\"8 hours\"", "\"1 day\"", "\"7 days\"", "\"1 week\"", "\"30 days\"", "\"90 days\""];
+            for needle in ["CoreInviteKind.JOIN_KEY", "JoinCodeKind.JOIN_KEY", "CODE_LENGTHS", "untilMidnight"].into_iter().chain(lengths) {
+                assert!(!l.contains(needle), "{rel}: {}", l.trim());
+            }
+        }
+    }
+}
+
+/// Every way this phone introduces itself (a code, a join key, an invitation)
+/// is a core call from the adapter alone, handing the core the typed name and
+/// PhoneName.hint: the core's `Core::proposed_name` chooses, so a blank never
+/// becomes a key suffix (`device-557a`, what the owner saw).
+#[test]
+fn every_join_hands_the_core_the_phones_hint() {
+    let calls = ["session.redeemJoinCode(", "session.joinWithKey(", "session.joinInvitation("];
+    let mut seen = std::collections::BTreeMap::new();
+    for (rel, path) in tunlion_source_scan::workspace_files_with(&["android"], "kt") {
+        if rel.split('/').any(|c| c == "uniffi" || c == "build") {
+            continue;
+        }
+        let source = tunlion_source_scan::read(&path);
+        for l in source.lines().filter(|l| !is_comment(l)) {
+            for call in calls.iter().filter(|c| l.contains(*c)) {
+                assert!(rel.ends_with("/NativeTunlionCore.kt"), "{call} outside the adapter: {rel}: {}", l.trim());
+                assert!(l.contains("PhoneName.hint(context)"), "{call} must hand the core PhoneName.hint: {}", l.trim());
+                *seen.entry(*call).or_insert(0) += 1;
+            }
+        }
+    }
+    assert_eq!(seen.len(), calls.len(), "a join call is missing from the adapter: {seen:?}");
 }

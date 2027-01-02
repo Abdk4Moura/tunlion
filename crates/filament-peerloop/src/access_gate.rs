@@ -1,6 +1,6 @@
 //! Every daemon access decision: shell, exec, folders (mount, and a sync that
 //! may delete), files (file offers, a sync that only writes) and forwards. One question to the engine (`tunlion_access::Engine`) over the
-//! verified objects this device holds (docs/design-access.md sections 3, 17
+//! verified objects this device holds (docs/design/access.md sections 3, 17
 //! and 18). Nothing else allows: no capability file, no grant set, no pair
 //! secret, no launch flag and no user id.
 //!
@@ -26,10 +26,10 @@ pub struct Verdict {
     /// When an allow by grant or by exception ends (UTC seconds); `None` for
     /// a refusal, an allow with no end, and an allow that rests on neither.
     pub until: Option<u64>,
-    /// For a refusal for want of a grant: when the grant that allowed it
-    /// ended (UTC seconds), so the refusal says it ended rather than that
-    /// there never was any. `None` otherwise.
-    pub ended: Option<u64>,
+    /// For a refusal for want of a grant: how the grant that allowed it
+    /// ended (at its own end, or by its owner's revoke), so the refusal says
+    /// it ended rather than that there never was any. `None` otherwise.
+    pub ended: Option<GrantEnded>,
     /// With `ended`: the verb of the grant that ended, when the ask rested on
     /// a verb's grant other than its own (a forward to a loopback port nothing
     /// published rides the shell grant). The refusal names that grant, so its
@@ -38,6 +38,35 @@ pub struct Verdict {
     /// For a refusal by a never: that never's name, so the refusal can link
     /// to the rule (`error.rule`). `None` otherwise.
     pub rule: Option<tunlion_objects::Hash>,
+}
+
+/// How the grant a refusal wanted ended: the engine's answer
+/// (`Engine::ended_at`, `Engine::ended_by_revoke`), said by
+/// [`crate::refusal::access_ended_sentence`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantEnded {
+    /// It reached its own end at this time (UTC seconds).
+    At(u64),
+    /// Its owner ended it ("End now", `grants end-rule`) before its end.
+    ByOwner,
+    /// Both: a grant reached its end and another was ended by its owner.
+    /// A revoke carries no time, so which came last is not known here, and
+    /// the refusal says only that the access ended.
+    Ended,
+}
+
+impl GrantEnded {
+    /// THE reading of the engine's two answers: the latest own end among the
+    /// lapsed grants (`Engine::ended_at`) and whether its owner ended a grant
+    /// that would still allow (`Engine::ended_by_revoke`). Pure.
+    pub fn of(lapsed: Option<u64>, revoked: bool) -> Option<GrantEnded> {
+        match (lapsed, revoked) {
+            (Some(at), false) => Some(GrantEnded::At(at)),
+            (None, true) => Some(GrantEnded::ByOwner),
+            (Some(_), true) => Some(GrantEnded::Ended),
+            (None, false) => None,
+        }
+    }
 }
 
 impl Verdict {
@@ -735,9 +764,10 @@ pub fn with_decider<R>(
         // An owner device with no shell grant is refused as `OwnerShell`: a
         // grant it held that ended is an end for it too.
         let ended = (!allowed && matches!(reason, Reason::NoGrant | Reason::OwnerShell))
-            .then(|| engine.ended_at(&me, &them, ask))
-            .flatten()
-            .map(|t| t.max(0) as u64);
+            .then(|| {
+                GrantEnded::of(engine.ended_at(&me, &them, ask).map(|t| t.max(0) as u64), engine.ended_by_revoke(&me, &them, ask))
+            })
+            .flatten();
         let ended_on = ended.and_then(|_| match engine.basis(&me, &them, ask) {
             Ask::Use(verb) if Ask::Use(verb) != *ask => Some(verb),
             _ => None,
@@ -829,23 +859,48 @@ pub fn authenticated_key(resolved: bool, bound: bool, device: Option<DeviceKey>)
     if resolved && bound { device } else { None }
 }
 
+/// `cidr` as the network it names (host bits cleared), or `None`. The one
+/// reading of a CIDR for both the route grant check below and the subnet
+/// route decision (`mesh::route::decide_route`), so it is built whether or
+/// not the `mesh` feature is: an access decision must not change with it.
+pub fn parse_prefix(cidr: &str) -> Option<Prefix> {
+    let norm = filament_cap::capability::normalize_cidr(cidr).ok()?;
+    norm.parse().ok()
+}
+
+/// The exit rule ([`Prefix::is_exit`]) on a prefix written as text: what the
+/// daemon's and the CLI's JSON carry as `exit` beside each prefix, so no
+/// client decides it from the string. Not a prefix: not an exit.
+pub fn is_exit_cidr(cidr: &str) -> bool {
+    parse_prefix(cidr).is_some_and(|p| p.is_exit())
+}
+
+/// The prefixes live owner grants name this device the router for
+/// ([`tunlion_access::Engine::route_prefixes_on`]): what it may serve, with
+/// its own networks deciding the rest (`mesh::route::served_prefixes`).
+/// Pure over a store snapshot.
+pub fn routes_on_in(store: &Store, local: &LocalState, self_key: &DeviceKey, clock_now: u64) -> Vec<tunlion_access::Prefix> {
+    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else { return Vec::new() };
+    let b = access_store::bridge_store(store, Some(self_key), local, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    b.engine(now).route_prefixes_on(&access_store::device_id(self_key))
+}
+
 /// May this device route all of `cidr` through `via`, the device that
 /// advertised it? A route grant on `via` from this device must contain it.
 /// Pure over a store snapshot.
-pub fn route_via_in(
+pub fn route_rank_in(
     store: &Store,
     local: &LocalState,
     self_key: &DeviceKey,
     via: &DeviceKey,
     cidr: &str,
     clock_now: u64,
-) -> bool {
-    let Ok(norm) = filament_cap::capability::normalize_cidr(cidr) else { return false };
-    let Ok(prefix) = norm.parse::<tunlion_access::Prefix>() else { return false };
-    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else { return false };
+) -> u8 {
+    let Some(prefix) = parse_prefix(cidr) else { return 0 };
+    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else { return 0 };
     let b = access_store::bridge_store(store, Some(self_key), local, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
     let engine = b.engine(now);
-    engine.route_prefix_allowed(&access_store::device_id(via), &access_store::device_id(self_key), prefix)
+    engine.route_prefix_rank(&access_store::device_id(via), &access_store::device_id(self_key), prefix)
 }
 
 /// What the overlay gives a peer that announces itself: the one answer to "is
@@ -903,25 +958,19 @@ pub fn peer_overlay(host: &dyn HostServices, cache: &SharedAccessStore, peer: Op
     }
 }
 
-/// [`route_via_in`] against the store this device holds. No store or no
-/// authenticated key for `via`: not allowed.
-pub fn route_via(host: &dyn HostServices, cache: &SharedAccessStore, via: Option<DeviceKey>, cidr: &str) -> bool {
-    routes_via(host, cache, via, &[cidr.to_string()]).ok().and_then(|g| g.first().copied()).unwrap_or(false)
-}
-
-/// [`route_via`] for every prefix a peer advertises, in ONE wait for the
+/// [`route_rank_in`] for every prefix a peer advertises, in ONE wait for the
 /// store (at most `DECISION_WAIT`), so an announce of N prefixes never holds
 /// the caller N times over. `Err(StoreBusy)` when the store was not free:
 /// that is no answer, and the caller keeps the routes it has installed (an
 /// empty list would withdraw them, an exit route included). An unreadable
 /// store grants nothing.
-pub fn routes_via(
+pub fn route_ranks_via(
     host: &dyn HostServices,
     cache: &SharedAccessStore,
     via: Option<DeviceKey>,
     cidrs: &[String],
-) -> std::result::Result<Vec<bool>, StoreBusy> {
-    let none = || vec![false; cidrs.len()];
+) -> std::result::Result<Vec<u8>, StoreBusy> {
+    let none = || vec![0; cidrs.len()];
     let (Some(via), Some(self_key)) = (via, host.device_pubkey_bytes()) else { return Ok(none()) };
     let dir = host.config_dir();
     if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
@@ -931,11 +980,11 @@ pub fn routes_via(
     if let Some(snap) = cache.decision_snapshot(&dir) {
         return Ok(cidrs
             .iter()
-            .map(|c| route_via_in(&snap.store, &snap.local, &self_key, &via, c, now))
+            .map(|c| route_rank_in(&snap.store, &snap.local, &self_key, &via, c, now))
             .collect());
     }
     match cache.with_store_within(&dir, access_store::DECISION_WAIT, |ps| {
-        Ok(cidrs.iter().map(|c| route_via_in(ps.store(), ps.local_state(), &self_key, &via, c, now)).collect())
+        Ok(cidrs.iter().map(|c| route_rank_in(ps.store(), ps.local_state(), &self_key, &via, c, now)).collect())
     }) {
         Ok(granted) => Ok(granted),
         Err(e) if access_store::is_busy(&e) => Err(StoreBusy),
@@ -1232,6 +1281,14 @@ pub fn held_until_in_dir(
         return None;
     }
     let ps = PersistentAccessStore::open_shared(config_dir).ok()?;
+    held_until_in(&ps, self_key, subject, verb, clock_now)
+}
+
+/// [`held_until_in_dir`] from a store already open: what `subject` holds on
+/// this device for `verb` now, as the engine answers it (the earliest end
+/// applies). `None` when nothing allows it, `Some(None)` with no end. Pure
+/// over the opened store.
+pub fn held_until_in(ps: &PersistentAccessStore, self_key: DeviceKey, subject: DeviceKey, verb: Verb, clock_now: u64) -> Option<Option<u64>> {
     let v = decide_in(ps.store(), ps.local_state(), &self_key, &subject, &use_ask(verb), clock_now);
     v.allowed.then_some(v.until)
 }
@@ -1736,8 +1793,26 @@ mod tests {
     /// one listing (a daemon's gossip messages, admissions and listings),
     /// translate it once; a new object, a moved local state or another
     /// second translates it again and answers from what changed.
+    /// What a test running beside this one does: another thread translates
+    /// stores of its own, more of them than the process holds.
+    fn others_translate_their_stores() {
+        std::thread::spawn(|| {
+            let other = Mesh::new();
+            let local = LocalState { last_heard: now(), ..LocalState::default() };
+            for second in 0..16 {
+                let _ = decide_in(&other.store, &local, &other.me, &other.peer, &use_ask(Verb::Shell), now() + second);
+            }
+        })
+        .join()
+        .expect("the other thread translated");
+    }
+
     #[test]
     fn an_unchanged_store_is_translated_once_across_questions() {
+        access_store::with_own_translations(an_unchanged_store_is_translated_once);
+    }
+
+    fn an_unchanged_store_is_translated_once() {
         let mut m = Mesh::new();
         m.grant(GrantVerb::Use(ObjVerb::Shell));
         let local = LocalState { last_heard: now(), ..LocalState::default() };
@@ -1745,6 +1820,10 @@ mod tests {
         let ask = |m: &Mesh, local: &LocalState, at: u64| decide_in(&m.store, local, &m.me, &m.peer, &use_ask(Verb::Shell), at);
         let before = access_store::bridges_in_process();
         assert!(ask(&m, &local, at).allowed);
+        // The tests of this binary run in parallel, one thread each, and
+        // translate stores of their own: what they translate must not take
+        // this store's translation away (the flake "left: 2, right: 1").
+        others_translate_their_stores();
         assert!(ask(&m, &local, at).allowed);
         let scope = access_store::classify_peer_scope(&m.store, Some(&m.me), &local, &m.peer, at);
         assert_eq!(scope, access_store::GossipPeerScope::OwnerEnrolled);
@@ -2171,7 +2250,7 @@ mod tests {
         let (me, peer) = (m.me, m.peer);
         let local = LocalState { last_heard: now(), ..LocalState::default() };
         // `me` installs routes `peer` advertises.
-        assert!(!route_via_in(&m.store, &local, &me, &peer, "10.66.0.0/24", now()), "no grant, no route");
+        assert_eq!(route_rank_in(&m.store, &local, &me, &peer, "10.66.0.0/24", now()), 0, "no grant, no route");
         m.owner(Object::Grant(Grant { accounts: None,
             intro: None,
             from: Grantee::Device(me),
@@ -2179,13 +2258,13 @@ mod tests {
             target: Target::Device(peer),
             until: None,
         }));
-        assert!(route_via_in(&m.store, &local, &me, &peer, "10.66.0.0/24", now()));
-        assert!(route_via_in(&m.store, &local, &me, &peer, " 10.66.0.9/24", now()), "host bits are masked");
-        assert!(!route_via_in(&m.store, &local, &me, &peer, "0.0.0.0/0", now()), "never wider than the grant");
-        assert!(!route_via_in(&m.store, &local, &me, &peer, "192.168.1.0/24", now()));
-        assert!(!route_via_in(&m.store, &local, &peer, &me, "10.66.0.0/24", now()), "one direction per grant");
+        assert_eq!(route_rank_in(&m.store, &local, &me, &peer, "10.66.0.0/24", now()), 3, "the phrase signed it");
+        assert_eq!(route_rank_in(&m.store, &local, &me, &peer, " 10.66.0.9/24", now()), 3, "host bits are masked");
+        assert_eq!(route_rank_in(&m.store, &local, &me, &peer, "0.0.0.0/0", now()), 0, "never wider than the grant");
+        assert_eq!(route_rank_in(&m.store, &local, &me, &peer, "192.168.1.0/24", now()), 0);
+        assert_eq!(route_rank_in(&m.store, &local, &peer, &me, "10.66.0.0/24", now()), 0, "one direction per grant");
         m.owner(Object::Freeze { device: peer });
-        assert!(!route_via_in(&m.store, &local, &me, &peer, "10.66.0.0/24", now()), "a frozen router carries nothing");
+        assert_eq!(route_rank_in(&m.store, &local, &me, &peer, "10.66.0.0/24", now()), 0, "a frozen router carries nothing");
     }
 
     #[test]
@@ -2238,7 +2317,7 @@ mod tests {
             decide_in(&m.store, &local, &me, &peer, &use_ask(Verb::Shell), 0),
             Verdict::refused(Reason::FailClosed)
         );
-        assert!(!route_via_in(&m.store, &local, &peer, &me, "10.0.0.0/8", 0));
+        assert_eq!(route_rank_in(&m.store, &local, &peer, &me, "10.0.0.0/8", 0), 0);
         // The same ask with a trusted clock is allowed.
         assert!(decide_in(&m.store, &local, &me, &peer, &use_ask(Verb::Shell), now()).allowed);
     }

@@ -15,7 +15,7 @@ final-boss workflows; the branches are deleted afterwards.
 The change is one line of real code, not a comment:
   cli       cli/src/main.rs                    #[allow(dead_code)] const ...
   peerloop  crates/filament-peerloop/src/lib.rs
-  docs      docs/fast-test-loop.md             one line of prose
+  docs      docs/contributing/ci-fast-lane.md             one line of prose
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ REPO = "Abdk4Moura/tunlion"
 FILES = {
     "cli": "cli/src/main.rs",
     "peerloop": "crates/filament-peerloop/src/lib.rs",
-    "docs": "docs/fast-test-loop.md",
+    "docs": "docs/contributing/ci-fast-lane.md",
 }
 
 

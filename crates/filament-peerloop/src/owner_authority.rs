@@ -8,7 +8,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use tunlion_objects::DeviceKey;
-use tunlion_access::Engine;
 use tunlion_objects::{CredKind, Kind, Object, PublicKey};
 
 use crate::access_store::{
@@ -142,7 +141,8 @@ pub(crate) fn is_authority_file(path: &Path) -> bool {
     AUTHORITY_FILES.iter().any(|f| path.ends_with(f))
 }
 
-pub const AUTHORITY_FILES: [&str; 3] = ["access/owner-device.pkcs8", "access/touchid-key.bin", "access/touchid-key.pub"];
+pub const AUTHORITY_FILES: [&str; 4] =
+    ["access/owner-device.pkcs8", "access/touchid-key.bin", "access/touchid-key.pub", "access/phone-chip-key.pub"];
 
 /// Whether the sealed passkey file exists and its public half equals `expected`.
 pub fn passkey_files_match(
@@ -169,11 +169,123 @@ pub fn passkey_files_match(
             }
 }
 
+/// Whether this Mac's sealed Touch ID key is the passkey `expected` (its
+/// files under `access/`). Only the files: whether this build can sign with
+/// it is the registered signer's answer.
+pub fn touchid_files_match(dir: &Path, expected: &PublicKey) -> bool {
+    passkey_files_match(dir, "touchid-key.bin", "touchid-key.pub", expected)
+}
+
+/// The platform's answer to "can this program sign, now, with the passkey
+/// `key` held on the device whose config dir is `dir`": the CLI's is its
+/// Touch ID helper this build pins with the key's files here; the phone
+/// core's is its chip key. A program that carries no passkey signer
+/// registers none, and no passkey counts as held here for it.
+pub type PasskeySigner = fn(&Path, &PublicKey) -> bool;
+
+static PASSKEY_SIGNER: std::sync::RwLock<Option<PasskeySigner>> = std::sync::RwLock::new(None);
+
+/// Register the program's passkey signer ([`PasskeySigner`]), once at
+/// start, before any owner question is asked.
+pub fn register_passkey_signer(signer: PasskeySigner) {
+    *PASSKEY_SIGNER.write().unwrap_or_else(|e| e.into_inner()) = Some(signer);
+}
+
 fn passkey_signer_matches(dir: &Path, expected: &PublicKey) -> bool {
-    if cfg!(target_os = "macos") {
-        return passkey_files_match(dir, "touchid-key.bin", "touchid-key.pub", expected);
+    let signer = *PASSKEY_SIGNER.read().unwrap_or_else(|e| e.into_inner());
+    signer.is_some_and(|f| f(dir, expected))
+}
+
+/// One of the owner's credentials as declared held on this device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldKey {
+    pub key: PublicKey,
+    pub kind: CredKind,
+    /// It counts now. A declaration naming this device whose credential
+    /// does not count (frozen, removed, not yet declared by itself) is
+    /// listed with `live: false`.
+    pub live: bool,
+}
+
+/// The owner credentials declared as held on `me`: THE holder rule. A live
+/// credential is held here when the engine's deciding declaration names
+/// `me`; one that does not count is listed when a declaration of it names
+/// `me`. A credential declared held on no device (a roaming security key,
+/// a passkey added by its public key) is held on no device, never here.
+pub fn keys_held_here(ps: &PersistentAccessStore, me: &DeviceKey) -> Vec<HeldKey> {
+    let me_id = device_id(me);
+    let now = effective_now(now_utc_secs(), ps.store(), Some(me), ps.local_state());
+    let b = bridge_store(ps.store(), Some(me), ps.local_state(), Default::default(), Default::default(), Vec::new(), now);
+    let engine = b.engine(now);
+    let mut out: Vec<HeldKey> = Vec::new();
+    for (_, s) in ps.store().iter() {
+        let (Object::Genesis { cred } | Object::CredAdd { cred }) = &s.object else { continue };
+        if out.iter().any(|h| h.key == cred.key) {
+            continue;
+        }
+        let (live, declared) = engine.credential(&cred_id(&cred.key));
+        let declared_here = declared.and_then(|(_, h)| h).as_deref() == Some(me_id.as_str());
+        let named_here = cred.held_on.as_ref() == Some(me);
+        if declared_here && live || !live && (declared_here || named_here) {
+            out.push(HeldKey { key: cred.key.clone(), kind: cred.kind, live });
+        }
     }
-    false
+    out
+}
+
+/// Which owner key this device can sign with now: THE answer to "does this
+/// device hold an owner key". Every reader asks it (the owner's authority
+/// here, the signer loaders, request cards, `owner list --json`, the phone
+/// core); none decides it from the credentials again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnerKeyHere {
+    /// The owner-device key (rank 1): a live `Device` credential held here
+    /// whose key file is here.
+    pub device_key: bool,
+    /// A passkey (rank 2) held here that this program's registered signer
+    /// can sign with now: this Mac's Touch ID key, the phone's chip key.
+    pub passkey: Option<PublicKey>,
+}
+
+impl OwnerKeyHere {
+    /// Any owner key signs here.
+    pub fn any(&self) -> bool {
+        self.device_key || self.passkey.is_some()
+    }
+}
+
+/// [`OwnerKeyHere`] for the device `me` over the store `ps`, with the key
+/// files in `dir`.
+pub fn owner_key_here_for(dir: &Path, ps: &PersistentAccessStore, me: &DeviceKey) -> OwnerKeyHere {
+    let mut here = OwnerKeyHere::default();
+    for k in keys_held_here(ps, me).into_iter().filter(|k| k.live) {
+        match k.kind {
+            CredKind::Device if owner_device_signer_matches(dir, &k.key) => here.device_key = true,
+            CredKind::Passkey if here.passkey.is_none() && passkey_signer_matches(dir, &k.key) => here.passkey = Some(k.key),
+            _ => {}
+        }
+    }
+    here
+}
+
+/// [`OwnerKeyHere`] for this device (its key in `dir`).
+pub fn owner_key_here(dir: &Path) -> OwnerKeyHere {
+    match open_any(dir) {
+        Ok(opened) => owner_key_here_in(dir, opened.as_deref()),
+        Err(_) => OwnerKeyHere::default(),
+    }
+}
+
+/// [`owner_key_here`] over the access store the caller already opened.
+pub fn owner_key_here_in(dir: &Path, opened: Option<&PersistentAccessStore>) -> OwnerKeyHere {
+    static ANSWERS: Answers<OwnerKeyHere> = std::sync::Mutex::new(None);
+    let Some(ps) = opened.filter(|ps| is_rooted(ps)) else {
+        return OwnerKeyHere::default();
+    };
+    remembered(&ANSWERS, dir, ps, || match self_device(dir) {
+        Some(me) => owner_key_here_for(dir, ps, &me),
+        None => OwnerKeyHere::default(),
+    })
 }
 
 /// True only when `path` is proven not to exist (any other metadata error is not absence).
@@ -296,59 +408,36 @@ fn owner_authority_computed(dir: &Path, opened: Option<&PersistentAccessStore>) 
     let Some(me) = self_device(dir) else {
         return OwnerAuthority::None;
     };
+    let here = owner_key_here_in(dir, Some(ps));
+    if here.device_key {
+        return OwnerAuthority::OwnerDevice;
+    }
+    if here.passkey.is_some() {
+        return OwnerAuthority::PasskeyHere;
+    }
+    // Held on other devices: each live credential whose declaration names
+    // a holder that is not this device.
     let me_id = device_id(&me);
-    let clock = now_utc_secs();
-    let now = effective_now(clock, ps.store(), Some(&me), ps.local_state());
-    let b = bridge_store(
-        ps.store(),
-        Some(&me),
-        ps.local_state(),
-        Default::default(),
-        Default::default(),
-        Vec::new(),
-        now,
-    );
+    let now = effective_now(now_utc_secs(), ps.store(), Some(&me), ps.local_state());
+    let b = bridge_store(ps.store(), Some(&me), ps.local_state(), Default::default(), Default::default(), Vec::new(), now);
     let engine = b.engine(now);
-    let mut has_device = false;
-    let mut has_passkey = false;
     let mut elsewhere = Vec::new();
     for (_, s) in ps.store().iter() {
         if let Object::Genesis { cred } | Object::CredAdd { cred } = &s.object {
             let (live, declared) = engine.credential(&cred_id(&cred.key));
-            if !live {
-                continue;
-            }
-            let holder = declared.and_then(|(_, h)| h);
-            match holder.as_deref() {
-                Some(h) if h == me_id => match cred.kind {
-                    CredKind::Device if owner_device_signer_matches(dir, &cred.key) => {
-                        has_device = true;
-                    }
-                    CredKind::Passkey if passkey_signer_matches(dir, &cred.key) => {
-                        has_passkey = true;
-                    }
-                    _ => {}
-                },
-                Some(h) => {
-                    if let Some(dk) = crate::access_store::parse_device_id(h) {
-                        let label = device_label(dir, &dk);
-                        if !elsewhere.contains(&label) {
-                            elsewhere.push(label);
-                        }
-                    }
+            let Some(h) = declared.and_then(|(_, h)| h).filter(|h| live && *h != me_id) else { continue };
+            if let Some(dk) = crate::access_store::parse_device_id(&h) {
+                let label = device_label(dir, &dk);
+                if !elsewhere.contains(&label) {
+                    elsewhere.push(label);
                 }
-                None => {}
             }
         }
     }
-    if has_device {
-        OwnerAuthority::OwnerDevice
-    } else if has_passkey {
-        OwnerAuthority::PasskeyHere
-    } else if !elsewhere.is_empty() {
-        OwnerAuthority::Elsewhere(elsewhere)
-    } else {
+    if elsewhere.is_empty() {
         OwnerAuthority::None
+    } else {
+        OwnerAuthority::Elsewhere(elsewhere)
     }
 }
 
@@ -438,6 +527,20 @@ pub fn load_owner_device_signer(
     load_owner_device_signer_in(dir, &ps)
 }
 
+/// The owner-device signer in `dir`, when it signs for the device `me`
+/// ([`OwnerKeyHere::device_key`]); `None` otherwise.
+pub fn owner_device_signer_for(
+    dir: &Path,
+    ps: &PersistentAccessStore,
+    me: &DeviceKey,
+) -> Option<ring::signature::Ed25519KeyPair> {
+    if !owner_key_here_for(dir, ps, me).device_key {
+        return None;
+    }
+    let bytes = crate::recv::store::loop_facts::held_or_disk(&dir.join("access").join("owner-device.pkcs8")).ok()?;
+    ring::signature::Ed25519KeyPair::from_pkcs8(&bytes).ok()
+}
+
 /// [`load_owner_device_signer`] over a store the caller already holds open
 /// (the daemon's access tick signs inside the store's own lane).
 pub fn load_owner_device_signer_in(
@@ -453,36 +556,12 @@ pub fn load_owner_device_signer_in(
     })?;
     let kp = ring::signature::Ed25519KeyPair::from_pkcs8(&bytes)
         .map_err(|_| OwnerSignerError::Identity("owner-device.pkcs8 is corrupt".into()))?;
-    let pub_bytes: [u8; 32] = kp
+    let _: [u8; 32] = kp
         .public_key()
         .as_ref()
         .try_into()
         .map_err(|_| OwnerSignerError::Identity("bad owner-device public key".into()))?;
-    let expected = PublicKey::ed25519(pub_bytes);
-    let me_id = device_id(&me);
-    let clock = now_utc_secs();
-    let now = effective_now(clock, ps.store(), Some(&me), ps.local_state());
-    let b = bridge_store(
-        ps.store(),
-        Some(&me),
-        ps.local_state(),
-        Default::default(),
-        Default::default(),
-        Vec::new(),
-        now,
-    );
-    let engine = b.engine(now);
-    let live_here = ps.store().iter().any(|(_, s)| {
-        if let Object::Genesis { cred } | Object::CredAdd { cred } = &s.object {
-            if cred.kind != CredKind::Device || cred.key != expected {
-                return false;
-            }
-            let (live, declared) = engine.credential(&cred_id(&cred.key));
-            live && declared.and_then(|(_, h)| h).as_deref() == Some(me_id.as_str())
-        } else {
-            false
-        }
-    });
+    let live_here = owner_key_here_for(dir, ps, &me).device_key;
     if !live_here {
         return Err(OwnerSignerError::Refused(
             "owner-device.pkcs8 is not a live owner credential held on this device".into(),

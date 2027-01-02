@@ -27,13 +27,10 @@ const ADDRESS_BOUNDARY: &[(&str, &str, &str)] = &[
     ("cli/src/main.rs", "withdraw_requests_for", "peer"),
     ("cli/src/ctl.rs", "forward_probe", "peer"),
     ("cli/src/ctl.rs", "try_bootstrap", "peer"),
-    ("cli/src/ctl.rs", "try_dial", "peer"),
     ("cli/src/ctl.rs", "try_dial_reason", "peer"),
     ("cli/src/ctl.rs", "try_mount", "peer"),
-    ("cli/src/ctl.rs", "try_open", "peer"),
     ("cli/src/ctl.rs", "try_open_reason", "peer"),
     ("cli/src/ctl.rs", "try_ping", "peer"),
-    ("cli/src/ctl.rs", "try_ping_verdict", "peer"),
     ("cli/src/ctl.rs", "try_pty_reason", "peer"),
     ("cli/src/ctl.rs", "try_remote_lockdown", "peer"),
     ("cli/src/ctl.rs", "try_stream", "peer"),
@@ -278,7 +275,7 @@ const TAKES_DEVICE_ADDR: &[(&str, &str)] = &[
     ("cli/src/l2.rs", "pub async fn dial_cmd("),
     ("cli/src/l2.rs", "pub(crate) async fn bring_up_to_known("),
     ("cli/src/l2.rs", "pub async fn establish_probe_within("),
-    ("cli/src/status_cmd.rs", "pub(crate) fn clamped_line("),
+    ("cli/src/status_cmd.rs", "pub(crate) fn approve_said("),
 ];
 
 /// `DeviceAddr` carries a device's address and can reach output only through

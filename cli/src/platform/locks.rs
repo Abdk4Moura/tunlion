@@ -99,8 +99,7 @@ impl Drop for DevicesFileLock {
 /// the machine could swap the files in them. Every directory that holds tunlion
 /// state is created through here instead. The mode is set explicitly after the
 /// create because a umask can still strip bits from a DirBuilder mode. A
-/// directory that already existed is left alone: its mode is the user's choice,
-/// and `repair_sensitive_permissions` is the path that reports on legacy modes.
+/// directory that already existed is left alone: its mode is the user's choice.
 /// Windows: the profile ACL is already owner-only, so a plain create is right.
 pub fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
     secret_write::create_private_dir_all(dir)

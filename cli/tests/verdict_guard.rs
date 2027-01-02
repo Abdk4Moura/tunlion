@@ -27,7 +27,7 @@ fn nothing_outside_the_verdict_matches_on_up() {
         seen += 1;
         for (n, line) in tunlion_source_scan::production_keeping_lines(&text).lines().enumerate() {
             let code = line.split("//").next().unwrap_or("");
-            if code.contains("Liveness::Up") || code.contains("Up { .. }") {
+            if names_the_verdicts_up(code) {
                 offenders.push(format!("{file}:{}: {}", n + 1, line.trim()));
             }
         }
@@ -38,4 +38,44 @@ fn nothing_outside_the_verdict_matches_on_up() {
         "ask the verdict (usable_for_continuity to use a link, answering for 'its peer answers now'), do not match on Up:\n{}",
         offenders.join("\n")
     );
+}
+
+/// Whether `code` names the verdict's `Up`: `Liveness::Up` in any form, or an
+/// `Up { .. }` pattern that is the verdict's (written bare, as an imported
+/// variant, or through `Self`). An `Up { .. }` qualified by another type
+/// (`Cmd::Up { .. }`, the `tunlion up` command) is that type's variant, not
+/// the link verdict, and is not this guard's business.
+fn names_the_verdicts_up(code: &str) -> bool {
+    if code.contains("Liveness::Up") {
+        return true;
+    }
+    code.match_indices("Up { .. }").any(|(at, _)| {
+        let before = &code[..at];
+        if before.ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+            return false; // a longer name ending in Up (`SetUp { .. }`)
+        }
+        let Some(path) = before.strip_suffix("::") else {
+            return true; // bare: an imported verdict variant
+        };
+        let owner = path.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+        owner == "Self" || owner == "Liveness"
+    })
+}
+
+/// The guard's own rule, on the forms it must and must not flag.
+#[test]
+fn the_guard_flags_the_verdicts_up_and_no_other_types() {
+    for flagged in [
+        "if matches!(v, Liveness::Up { .. }) {",
+        "Some(Liveness::Up { rtt_ms }) => {",
+        "filament_proto::link_liveness::Liveness::Up { .. } => true,",
+        "matches!(self, Self::Up { .. })",
+        "Up { .. } => true,",
+        "(Up { .. }, _) => 1,",
+    ] {
+        assert!(names_the_verdicts_up(flagged), "must flag: {flagged}");
+    }
+    for clean in ["Cmd::Up { .. } | Cmd::Id { .. } => StateCheck::Verified,", "Some(crate::Cmd::Up { .. })", "SetUp { .. }"] {
+        assert!(!names_the_verdicts_up(clean), "another type's variant: {clean}");
+    }
 }

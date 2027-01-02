@@ -62,7 +62,7 @@ pub(crate) fn remove_pidfile_if_ours() {
     let ours = std::fs::read_to_string(pidfile())
         .ok()
         .and_then(|raw| parse_pidfile(&raw))
-        .is_some_and(|(pid, _)| pid == std::process::id());
+        .is_some_and(|pid| pid == std::process::id());
     if ours {
         remove_pidfile();
     }
@@ -73,17 +73,9 @@ pub(crate) fn mark_daemon_ready() {
     crate::platform::notify_ready_pipe();
 }
 
-/// Parse a pidfile: the pid on the first line, and (legacy format only) the
-/// executable path on the second.
-pub(crate) fn parse_pidfile(raw: &str) -> Option<(u32, Option<PathBuf>)> {
-    let mut lines = raw.lines();
-    let pid: u32 = lines.next()?.trim().parse().ok()?;
-    let legacy_exe = lines
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    Some((pid, legacy_exe))
+/// Parse a pidfile: the pid on the first line.
+pub(crate) fn parse_pidfile(raw: &str) -> Option<u32> {
+    raw.lines().next()?.trim().parse().ok()
 }
 
 pub(crate) fn write_owner_only_file(path: &Path, contents: &str) -> Result<()> {
@@ -258,19 +250,13 @@ mod invitation_prefix_tests {
 #[cfg(test)]
 mod pidfile_tests {
     use super::parse_pidfile;
-    use std::path::PathBuf;
 
     #[test]
-    fn the_pidfile_is_the_pid_alone_and_the_legacy_form_still_reads() {
-        // What write_pidfile writes now: `kill $(cat up.pid)` gets one word.
-        assert_eq!(parse_pidfile("4242\n"), Some((4242, None)));
+    fn the_pidfile_is_the_pid_alone() {
+        // What write_pidfile writes: `kill $(cat up.pid)` gets one word.
+        assert_eq!(parse_pidfile("4242\n"), Some(4242));
         let written = format!("{}\n", 4242);
         assert_eq!(written.split_whitespace().count(), 1, "one token for kill");
-        // What an older daemon wrote: the pid, then its executable.
-        assert_eq!(
-            parse_pidfile("4242\n/usr/bin/tunlion\n"),
-            Some((4242, Some(PathBuf::from("/usr/bin/tunlion"))))
-        );
         assert_eq!(parse_pidfile(""), None);
         assert_eq!(parse_pidfile("not-a-pid\n"), None);
     }

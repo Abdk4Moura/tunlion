@@ -25,8 +25,8 @@ use filament_peerloop::access_store::{
 };
 use filament_peerloop::owner_authority::{owner_authority, OwnerAuthority};
 use filament_peerloop::pair_host::{
-    default_device_ceiling, own_device_question, seal_enrol_grant, AnswerStep, EnrolOfferInputs, EnrolSigner,
-    GrantInputs, OfferStep, OwnDeviceHost, SignJob,
+    ask_channel, default_device_ceiling, own_device_question, seal_enrol_grant, AnswerStep, AskFacts, EnrolOfferInputs,
+    EnrolSigner, GrantInputs, OfferStep, OwnDeviceHost, SignJob,
 };
 use filament_peerloop::recv::store::{record_key, record_label, DeviceStore, OverlayKey};
 use serde_json::{json, Value};
@@ -742,7 +742,8 @@ async fn run_owner_join(
                             operator_said_person: false,
                             offer_opened: opened.is_some(),
                             peer_can_hold: data["hold"].as_bool() == Some(true),
-                            can_ask: true,
+                            // The phone's own screen asks (`OwnerJoinQuestion`).
+                            can_ask: ask_channel(AskFacts { app_screen: true, ..AskFacts::default() }).can_ask(),
                             already_asked: enrolled.is_some(),
                             key_expected: false,
                             already_enrolled: opened.is_some_and(|d| env.enrolled(&d)),

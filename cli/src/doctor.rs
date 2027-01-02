@@ -149,14 +149,15 @@ async fn probe_mode(
 /// link, so it is what there is to diagnose. With `--repeat`/`--watch`, one
 /// sample of the link per run; a run that finds no link fails like reach.
 async fn daemon_link_mode(device: &crate::device_names::DeviceAddr, shown: &str, first: Value, runs: u32, json_out: bool) -> Result<()> {
-    let mut samples = vec![Some(first)];
+    let mut samples = vec![crate::ctl::DaemonReply::Answered(first)];
     for _ in 1..runs {
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         samples.push(crate::ctl::try_ping(device.address_form()).await);
     }
-    let lost = samples.iter().filter(|s| s.is_none()).count();
+    // A sample the daemon answered "no link" to, or did not answer, is lost.
+    let lost = samples.iter().filter(|s| !matches!(s, crate::ctl::DaemonReply::Answered(_))).count();
     if json_out {
-        let detail: Vec<Value> = samples.iter().map(|s| daemon_link_json(shown, s.as_ref())).collect();
+        let detail: Vec<Value> = samples.iter().map(|s| daemon_link_json(shown, s.answered())).collect();
         if detail.len() == 1 {
             ui::json_out(&detail[0]);
         } else {
@@ -176,12 +177,15 @@ async fn daemon_link_mode(device: &crate::device_names::DeviceAddr, shown: &str,
         crate::outln!();
         for s in &samples {
             match s {
-                Some(v) => crate::outln!("{}", crate::ping::warm_line(v)),
-                None => crate::outln!("  {}", ui::paint(Tone::Err, &crate::ping::probe_line(&crate::ping::Probe::NoLink))),
+                crate::ctl::DaemonReply::Answered(v) => crate::outln!("{}", crate::ping::warm_line(v)),
+                crate::ctl::DaemonReply::Refused(_) => {
+                    crate::outln!("  {}", ui::paint(Tone::Err, &crate::ping::probe_line(&crate::ping::Probe::NoLink)))
+                }
+                crate::ctl::DaemonReply::NoAnswer(why) => crate::outln!("  {}", ui::paint(Tone::Err, &format!("no answer: {why}"))),
             }
         }
         crate::outln!();
-        let line = daemon_link_verdict(shown, samples.last().and_then(|s| s.as_ref()), lost, samples.len());
+        let line = daemon_link_verdict(shown, samples.last().and_then(|s| s.answered()), lost, samples.len());
         let tone = if lost == 0 { Tone::Ok } else { Tone::Err };
         crate::outln!("  {} {}", ui::paint(Tone::Bold, "verdict:"), ui::paint(tone, &line));
         crate::outln!();
@@ -251,6 +255,7 @@ pub(crate) fn state_problems(dir: &std::path::Path) -> Vec<String> {
                 .err()
                 .map(|e| e.to_string())
         })
+        .chain(crate::state_files::readable_by_this_build(dir, filament_peerloop::access_store::StateCheck::Verified).err().map(|e| e.to_string()))
         .collect()
 }
 
@@ -620,6 +625,7 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         ),
     };
     let ifaces = list_interfaces();
+    let stun_servers = filament_transport::net::stun_list(context.setting("stun", None).as_deref());
     let history = diag::summarize(HISTORY_LIMIT);
     // The RUNNING daemon, not just a fresh connection from here: a daemon stuck
     // re-dialing the server passed every check above while no peer could reach
@@ -630,6 +636,16 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
     let names = crate::names_doctor::facts().await;
     let names_row = crate::names_doctor::row(std::env::consts::OS, &names);
     let log = daemon_log_facts(&crate::platform::Paths::config_path("daemon.log"));
+    // The UDP port the running daemon's direct connections use (its
+    // `cap-status`), and the one the setting asks for.
+    // Data only: the port row is blank when the daemon gave no report.
+    let held_port = crate::ctl::try_cap_status()
+        .await
+        .answered()
+        .and_then(|r| filament_transport::direct::port::from_report(&r["direct_port"]));
+    let wanted_port = filament_transport::direct::port::wanted(
+        context.setting(filament_transport::direct::port::SETTING, None).as_deref(),
+    );
 
     if json_out {
         let mut v = preflight_json(server, &sig, &ice, &ifaces, &history);
@@ -638,6 +654,12 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         // that has since been replaced (status --json's `daemon`).
         v["daemon_version"] = json!(crate::daemon_version::current().map(|(i, _)| i));
         v["lan"] = lan;
+        v["ice"]["stun"] = json!(stun_servers);
+        v["ice"]["direct_port"] = json!({
+            "port": held_port.map(|p| p.port),
+            "wanted": wanted_port,
+            "note": held_port.and_then(|p| filament_transport::direct::port::fallback_note(&p)),
+        });
         v["daemon_log"] = log.clone();
         v["state_files"] = json!({ "ok": state.is_empty(), "problems": state });
         v["key_exchange"] = kx.iter().map(KxRow::to_json).collect::<Vec<_>>().into();
@@ -743,17 +765,12 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
             }
         ),
     ));
-    // Kernel or userspace overlay: the one mode decision says which the host
-    // gets; userspace means no other app reaches a device. The row always
-    // prints, saying why when the overlay was refused.
+    // Kernel or userspace overlay: the running daemon's mode, read where
+    // `status` reads it; userspace means no other app reaches a device. The
+    // row always prints, saying why when the overlay was refused.
     {
         let l3 = crate::l3_state::current().await;
-        let (tone, word, notes) = crate::l3_state::doctor_overlay_row(
-            crate::tun::host_platform(),
-            crate::tun::kernel_rights(),
-            crate::tun::overlay_preference(),
-            &l3,
-        );
+        let (tone, word, notes) = crate::l3_state::doctor_overlay_row(&l3);
         if notes.is_empty() {
             ui::say(&format!("  {:<13} {}", "overlay", ui::paint(tone, word)));
         } else {
@@ -802,8 +819,8 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         IceResult::NoServer => crate::outln!(
             "  {:<13} {}  {}",
             "ice/stun",
-            ui::paint(Tone::Warn, "no STUN server"),
-            ui::paint(Tone::Dim, "config advertises no stun: url; direct path limited"),
+            ui::paint(Tone::Dim, "off"),
+            ui::paint(Tone::Dim, "your STUN list is empty; devices connect through the relay when no direct path is found"),
         ),
         IceResult::Failed(e) => crate::outln!(
             "  {:<13} {}  {}",
@@ -811,6 +828,11 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
             ui::paint(Tone::Warn, "FAILED"),
             ui::paint(Tone::Dim, &format!("no srflx learned: {e}")),
         ),
+    }
+    crate::outln!("  {:<13} {}", "", ui::paint(Tone::Dim, &stun_list_line(&stun_servers)));
+    {
+        let (tone, line) = direct_port_line(held_port, wanted_port);
+        crate::outln!("  {:<13} {}", "", ui::paint(tone, &line));
     }
 
     // Local discovery.
@@ -988,28 +1010,50 @@ async fn check_key_exchange(context: &filament_transport::TransportContext, serv
     signaling.into_iter().chain(turn).collect()
 }
 
+/// The doctor's line for the STUN list: which servers are asked, from the
+/// `stun` setting. Pure.
+fn stun_list_line(servers: &[String]) -> String {
+    if servers.is_empty() {
+        "stun list: none (tunlion set stun +stun:host:port to add one)".to_string()
+    } else {
+        format!("stun list: {} (tunlion set stun)", servers.join(", "))
+    }
+}
+
 enum IceResult {
     Ok { srflx: String, class: String, ms: u64 },
     NoServer,
     Failed(String),
 }
 
+/// The line under the ice/stun row about the UDP port direct connections
+/// use: the one the running daemon holds (and why it is not the one asked
+/// for, `direct::port::fallback_note`), or the one it will ask for. Pure.
+fn direct_port_line(held: Option<filament_transport::direct::port::DirectPort>, wanted: u16) -> (Tone, String) {
+    match held {
+        Some(p) => match filament_transport::direct::port::fallback_note(&p) {
+            Some(note) => (Tone::Warn, note),
+            None => (
+                Tone::Dim,
+                format!("direct connections use UDP {}: open it on a firewalled host (setting direct-port)", p.port),
+            ),
+        },
+        None => (
+            Tone::Dim,
+            format!("direct connections will use UDP {wanted} when the daemon runs (setting direct-port)"),
+        ),
+    }
+}
+
 /// One STUN binding to learn the srflx address: fetch the config's iceServers,
 /// pick a stun: url, bind a UDP socket, send a Binding request, classify the
 /// reflexive address. Reuses holepunch::{stun_srflx, stun_server_addr}.
-async fn check_stun(context: &filament_transport::TransportContext, server: &str) -> IceResult {
-    // Pull the stun urls from the live config (the same source a connect uses).
-    let cfg = match crate::net::fetch_config(context, server).await {
-        Ok(c) => c,
-        Err(e) => return IceResult::Failed(format!("config fetch: {e}")),
-    };
-    let mut stun_urls: Vec<String> = Vec::new();
-    for s in &cfg.ice_servers {
-        for u in &s.urls {
-            if u.starts_with("stun:") || u.starts_with("stuns:") {
-                stun_urls.push(u.clone());
-            }
-        }
+async fn check_stun(context: &filament_transport::TransportContext, _server: &str) -> IceResult {
+    // The owner's STUN list (the `stun` setting), the one source a connect
+    // uses; the server's advertised STUN is never asked.
+    let stun_urls = filament_transport::net::stun_list(context.setting("stun", None).as_deref());
+    if stun_urls.is_empty() {
+        return IceResult::NoServer;
     }
     // Resolve a STUN server to an IPv4 address. The hand-rolled STUN parser
     // (holepunch::stun_srflx) reads the IPv4 XOR-MAPPED-ADDRESS family, and the
@@ -1200,7 +1244,7 @@ fn preflight_json(
     };
     let ice_json = match ice {
         IceResult::Ok { srflx, class, ms } => json!({ "works": true, "srflx": srflx, "class": class, "round_trip_ms": ms }),
-        IceResult::NoServer => json!({ "works": false, "reason": "no stun server in config" }),
+        IceResult::NoServer => json!({ "works": false, "reason": "the stun list is empty" }),
         IceResult::Failed(e) => json!({ "works": false, "error": e }),
     };
     let identity = crate::status_cmd::identity_fields(crate::auth_keys::self_membership().as_ref());
@@ -1472,6 +1516,26 @@ mod tests {
         assert_eq!(v.culprit, Some(Phase::Establishing));
         assert!(v.line.contains("FAILED"));
         assert!(v.line.contains("establishing"));
+    }
+
+    #[test]
+    fn the_direct_port_line_names_the_port_and_a_fallback() {
+        use filament_transport::direct::port::DirectPort;
+        let (tone, line) = direct_port_line(Some(DirectPort { port: 47822, wanted: 47822 }), 47822);
+        assert!(matches!(tone, Tone::Dim) && line.contains("UDP 47822") && line.contains("direct-port"), "{line}");
+        let (tone, line) = direct_port_line(Some(DirectPort { port: 39001, wanted: 47822 }), 47822);
+        assert!(matches!(tone, Tone::Warn) && line.contains("UDP 39001") && line.contains("UDP 47822"), "{line}");
+        let (_, line) = direct_port_line(None, 41641);
+        assert!(line.contains("UDP 41641"), "{line}");
+    }
+
+    #[test]
+    fn the_stun_list_line_names_the_setting() {
+        assert_eq!(
+            stun_list_line(&["stun:stun.l.google.com:19302".to_string()]),
+            "stun list: stun:stun.l.google.com:19302 (tunlion set stun)"
+        );
+        assert!(stun_list_line(&[]).starts_with("stun list: none"));
     }
 
     #[test]

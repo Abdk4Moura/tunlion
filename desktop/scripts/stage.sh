@@ -2,8 +2,9 @@
 # Stage everything `tauri build` needs:
 # - the Send page, from desktop/ui, into desktop/dist;
 # - the sidecars under src-tauri/binaries, named for the target triple: the
-#   CLI, the tray and the popover (Slint), which ships beside the tray in
-#   every package.
+#   CLI, the tray and the popover (Slint), which ships beside the app's main
+#   binary in every package;
+# - on Windows, wintun.dll (scripts/fetch-wintun.ps1) beside them.
 #
 #   desktop/scripts/stage.sh TUNLION_BIN [TRIPLE]
 #
@@ -36,13 +37,26 @@ cp "$popover_bin" "$bins/tunlion-popover-$triple$ext"
 cp "$cli" "$bins/tunlion-$triple$ext"
 chmod +x "$bins"/* 2>/dev/null || true
 
+# Windows: wintun.dll beside tunlion.exe (tauri.windows.conf.json installs it
+# as a resource in the install dir), or the kernel overlay is refused. The
+# same pinned, hash- and signature-checked DLL every Windows package ships:
+# scripts/fetch-wintun.ps1 is the one place it is fetched.
+case "$triple" in
+  *windows*)
+    ps=pwsh; command -v pwsh >/dev/null 2>&1 || ps=powershell
+    "$ps" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpath -w "$here/../scripts/fetch-wintun.ps1")" -Dest "$(cygpath -w "$bins")"
+    [ -f "$bins/wintun.dll" ] || { echo "stage.sh: no wintun.dll in $bins" >&2; exit 1; }
+    ;;
+esac
+
 # macOS: the tray is the main executable of its own helper app,
 # tunlion.app/Contents/Helpers/tunlion-tray.app (tauri.macos.conf.json puts
 # it there and leaves the tray out of Contents/MacOS). macOS 26 gives no
 # menu-bar item to a second binary in the main app's Contents/MacOS. The
-# popover lives beside the tray in the helper, so it runs under the helper's
-# LSUIElement identity. The helper is signed here, inside out (the popover,
-# then the helper), before the bundler signs the app.
+# helper holds the tray only. The popover and the app window ship in the main
+# app's Contents/MacOS (tauri.macos.conf.json), so the window carries the main
+# app's identity: one Dock tile, "tunlion" (src-tauri/Info.plist). The helper
+# is signed here, before the bundler signs the app.
 case "$triple" in
   *apple-darwin)
     helper="$bins/tunlion-tray.app"
@@ -52,7 +66,6 @@ case "$triple" in
     sed "s/@VERSION@/$version/g" "$here/packaging/macos/tray-Info.plist" > "$helper/Contents/Info.plist"
     plutil -lint "$helper/Contents/Info.plist"
     cp "$tray_bin" "$helper/Contents/MacOS/tunlion-tray"
-    cp "$popover_bin" "$helper/Contents/MacOS/tunlion-popover"
     cp "$here/src-tauri/icons/icon.icns" "$helper/Contents/Resources/icon.icns"
     # The Touch ID owner key's helper rides beside the CLI sidecar. The CLI runs
     # it from its own directory only; Homebrew installs the same file there.
@@ -65,8 +78,7 @@ case "$triple" in
       bash "$here/../cli/macos/touchid/build.sh" helper "$triple" "$bins/tunlion-touchid-$triple"
     fi
     chmod +x "$bins/tunlion-touchid-$triple"
-    chmod +x "$helper/Contents/MacOS/tunlion-tray" "$helper/Contents/MacOS/tunlion-popover"
-    codesign --force --sign - --options runtime --identifier com.autumated.tunlion.popover "$helper/Contents/MacOS/tunlion-popover"
+    chmod +x "$helper/Contents/MacOS/tunlion-tray"
     codesign --force --sign - --options runtime --identifier com.autumated.tunlion.tray "$helper"
     codesign --verify --strict --verbose=2 "$helper"
     codesign -dv "$helper" 2>&1 | grep -E '^(Identifier|Format|CodeDirectory|Info.plist)'

@@ -112,7 +112,8 @@ pub fn run(core: Core, rx: Receiver<Ev>, _tx: Sender<Ev>) {
     {
         // An accessory app: no Dock icon, no app menu.
         use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
-        event_loop.set_activation_policy(ActivationPolicy::Accessory);
+        let dock = tunlion_desktop_common::shows_in_dock(tunlion_desktop_common::Role::Tray);
+        event_loop.set_activation_policy(if dock { ActivationPolicy::Regular } else { ActivationPolicy::Accessory });
     }
     run_loop(event_loop, core, rx)
 }

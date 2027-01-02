@@ -1,5 +1,5 @@
 //! Catching SIGINT and SIGTERM for a short stretch, and whether stdin is a
-//! pipe: both arms live here, never in the caller (docs/architecture/PLATFORM.md).
+//! pipe: both arms live here, never in the caller (docs/design/platform-boundaries.md).
 
 /// The handlers a catch replaced, restored when it drops. Off Unix it holds
 /// nothing: Ctrl-C reaches a terminal wait as a key, and there is no SIGTERM.
@@ -37,10 +37,47 @@ impl Drop for InterruptCatch {
     }
 }
 
-/// Whether stdin is a pipe (or a socket) on every OS, Windows included (the
-/// older `stdin_is_pipe` says no there): a parent holds it open, and its
-/// closing is a Cancel. A terminal, a file or the null device is not.
+/// What stdin is, asked once per process before anything reads it
+/// ([`note_stdin`], first thing in `main`), and answered from that record
+/// after. A stdin does not change kind while a process runs. Asking again
+/// is not only redundant: on Windows a type or name query on a pipe handle
+/// waits behind a synchronous read pending on it, so once the stdin reader
+/// (`program_stdin`) waits for a line, `is_terminal()` on that pipe blocked
+/// the thread that asked until the parent wrote. `add --via code --json`
+/// asked "is stdin a terminal?" on its event loop after the reader started,
+/// and sent no offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StdinKind {
+    terminal: bool,
+    held_pipe: bool,
+}
+
+static STDIN_KIND: std::sync::OnceLock<StdinKind> = std::sync::OnceLock::new();
+
+/// Record what stdin is. `main` calls it before any thread exists; any
+/// later call returns the record.
+pub(crate) fn note_stdin() {
+    let _ = stdin_kind();
+}
+
+fn stdin_kind() -> StdinKind {
+    *STDIN_KIND.get_or_init(|| StdinKind { terminal: std::io::IsTerminal::is_terminal(&std::io::stdin()), held_pipe: ask_stdin_is_held_pipe() })
+}
+
+/// Whether stdin is a terminal, as recorded once ([`note_stdin`]). THE one
+/// answer in the CLI: every "is stdin a terminal?" asks here.
+pub(crate) fn stdin_is_terminal() -> bool {
+    stdin_kind().terminal
+}
+
+/// Whether stdin is a pipe (or a socket) on every OS, Windows included: a
+/// parent holds it open, and its closing is a Cancel. A terminal, a file or
+/// the null device is not. As recorded once ([`note_stdin`]).
 pub(crate) fn stdin_is_held_pipe() -> bool {
+    stdin_kind().held_pipe
+}
+
+fn ask_stdin_is_held_pipe() -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;

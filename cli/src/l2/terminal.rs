@@ -1,5 +1,6 @@
 //! Interactive and one-shot PTY terminal client, raw mode, and stdin/stdout bridging.
 
+use filament_peerloop::link_manager::liveness::writable;
 use super::pty_session::SESSION_DETACHED_IDLE;
 use super::{Mux, OpenOutcome, bring_up_to_known, pump_initiator};
 use crate::net::Transport;
@@ -786,7 +787,7 @@ async fn pty_attach_once(
                 // Pipe closed: clean exit (l2-close, link still alive), a mid-session
                 // denial (l2-close{err}, the revoke case), or a drop.
                 _ => {
-                    dropped = !mux.transport().is_alive();
+                    dropped = !writable(&mux.transport());
                     close_reason = mux.take_close_err(sid).await;
                     break;
                 }
@@ -807,7 +808,7 @@ async fn pty_attach_once(
                 None => { stdin_done = true; } // shared reader gone (only at shutdown)
             },
             _ = ticker.tick() => {
-                if !mux.transport().is_alive() { dropped = true; break; }
+                if !writable(&mux.transport()) { dropped = true; break; }
             }
         }
     }
@@ -867,13 +868,27 @@ enum WarmEnd {
     Ended,
 }
 
+/// How a live shell that its access ended under says so: the one ended
+/// sentence exec says too ([`crate::refusal::ended_text`]), never the wire
+/// reason; any other scoped end in its own words. Pure but for the clock.
+fn scoped_end_words(peer: &crate::device_names::DeviceAddr, reason: &str) -> String {
+    match filament_peerloop::refusal::grant_ended_from_reason(reason) {
+        Some((action, end)) => crate::refusal::ended_text("shell", peer, &action, end, crate::capability::now_secs()),
+        None => reason.to_string(),
+    }
+}
+
 /// Map the daemon's record of a finished warm bridge. Pure. A scoped reason
 /// is the error the user sees; nothing recorded is treated as a drop.
-fn warm_end_from(end: Option<crate::ctl::WarmPtyEnd>) -> Result<WarmEnd> {
+fn warm_end_from(peer: &crate::device_names::DeviceAddr, end: crate::ctl::DaemonReply<Option<crate::ctl::WarmPtyEnd>>) -> Result<WarmEnd> {
     match end {
-        Some(crate::ctl::WarmPtyEnd::Reason(reason)) => Err(anyhow!("{}", reason.reason)),
-        Some(crate::ctl::WarmPtyEnd::Exited) => Ok(WarmEnd::Exited),
-        None => Ok(WarmEnd::Ended),
+        crate::ctl::DaemonReply::Answered(Some(crate::ctl::WarmPtyEnd::Reason(reason))) => Err(anyhow!("{}", scoped_end_words(peer, &reason.reason))),
+        crate::ctl::DaemonReply::Answered(Some(crate::ctl::WarmPtyEnd::Exited)) => Ok(WarmEnd::Exited),
+        // Nothing recorded: a possible drop, resumed.
+        crate::ctl::DaemonReply::Answered(None) => Ok(WarmEnd::Ended),
+        // The daemon did not say how it ended: resumed too, and the reattach
+        // asks the daemon again, which then says what it knows.
+        crate::ctl::DaemonReply::Refused(_) | crate::ctl::DaemonReply::NoAnswer(_) => Ok(WarmEnd::Ended),
     }
 }
 
@@ -930,8 +945,8 @@ async fn try_warm_pty(
     // demonstrably reachable and simply said no.
     let keep = named_session();
     let sock = match crate::ctl::try_pty_reason(peer.address_form(), session, cols, rows, term, cmd, keep, resume_from).await {
-        Ok(sock) => sock,
-        Err(Some(tunlion_client::DaemonNo::Peer(said))) => {
+        crate::ctl::DaemonReply::Answered(sock) => sock,
+        crate::ctl::DaemonReply::Refused(crate::ctl::DaemonNo::Peer(said)) => {
             let refused = crate::refusal::from_client(said);
             // A reattach that finds no session is the shell having exited
             // while the link was down: a clean end, as on the cold path. Any
@@ -945,7 +960,9 @@ async fn try_warm_pty(
             }
             return Some(Err(crate::access_ask::refused_from("a shell", &peer, &refused)));
         }
-        Err(_) => return None, // no warm path; the cold path is the right answer
+        // The daemon's own no (no warm path) or no answer from it: the cold
+        // path is the other way, with its own words when it fails.
+        crate::ctl::DaemonReply::Refused(crate::ctl::DaemonNo::NoLink(_) | crate::ctl::DaemonNo::Daemon(_)) | crate::ctl::DaemonReply::NoAnswer(_) => return None,
     };
     if let Some(from) = resume_from {
         crate::ui::debug(&format!(
@@ -992,7 +1009,7 @@ async fn try_warm_pty(
             w.abort();
         }
         let r = match r {
-            Ok(()) => warm_end_from(crate::ctl::warm_pty_end_reason(session).await),
+            Ok(()) => warm_end_from(&peer, crate::ctl::warm_pty_end_reason(session).await),
             Err(error) => Err(error),
         };
         Some(r)
@@ -1009,9 +1026,18 @@ async fn try_warm_pty(
         let result = pump_warm_pty_one_shot(sock, stdin_rx.get(), pending).await;
         match result {
             Ok(()) => match crate::ctl::warm_pty_end_reason(session).await {
-                Some(crate::ctl::WarmPtyEnd::Reason(reason)) => Some(Err(anyhow::anyhow!("{}", reason.reason))),
+                crate::ctl::DaemonReply::Answered(Some(crate::ctl::WarmPtyEnd::Reason(reason))) => {
+                    Some(Err(anyhow::anyhow!("{}", scoped_end_words(&peer, &reason.reason))))
+                }
                 // A one-shot is over whichever way its stream ended.
-                _ => Some(Ok(WarmEnd::Exited)),
+                crate::ctl::DaemonReply::Answered(Some(crate::ctl::WarmPtyEnd::Exited) | None) => Some(Ok(WarmEnd::Exited)),
+                // Not a clean exit on no word: whether it was cut is unknown.
+                crate::ctl::DaemonReply::Refused(why) => {
+                    Some(Err(anyhow::anyhow!("the command's output ended, and the daemon did not say how: {why}")))
+                }
+                crate::ctl::DaemonReply::NoAnswer(why) => {
+                    Some(Err(anyhow::anyhow!("the command's output ended, and the daemon did not say how: {why}")))
+                }
             },
             Err(error) => Some(Err(error)),
         }
@@ -1030,7 +1056,7 @@ async fn try_warm_pty(
 pub async fn pty_cmd(server: &str, peer: &crate::device_names::DeviceAddr, relay: bool, cmd: Vec<String>) -> Result<()> {
     let one_shot = cmd.join(" ");
     use std::io::IsTerminal;
-    let stdin_is_tty = std::io::stdin().is_terminal();
+    let stdin_is_tty = crate::platform::stdin_is_terminal();
     let interactive = stdin_is_tty && std::io::stdout().is_terminal();
     // Random, per-invocation, in-memory only: distinct runs never collide; only
     // THIS process's reconnects reattach (see the user's "same client" concern).
@@ -1263,6 +1289,13 @@ pub async fn pty_cmd(server: &str, peer: &crate::device_names::DeviceAddr, relay
                 // a ceiling cannot be widened by one, and a missing grant is not
                 // Lockdown: the spec's two lines replace the wire's, no list
                 // of fixes (requests spec 2.6), exit 4.
+                // Access that ended (its own end, or its owner's End now):
+                // the one sentence exec and the live PTY say too, then how to
+                // ask again. Never the wire reason itself.
+                if let Some((action, end)) = filament_peerloop::refusal::grant_ended_from_reason(&reason.reason) {
+                    crate::ui::critical(&crate::refusal::ended_text("shell", &peer, &action, end, crate::capability::now_secs()));
+                    return Err(crate::exit_codes::exit_with(4));
+                }
                 if let Some([first, files]) = crate::refusal::lockdown_refusal(&peer, &reason) {
                     crate::ui::problem(&crate::refusal::refused_by("shell", &peer), &format!("{first}\n  {files}"), &[]);
                     return Err(crate::exit_codes::exit_with(4));
@@ -1271,11 +1304,7 @@ pub async fn pty_cmd(server: &str, peer: &crate::device_names::DeviceAddr, relay
                 // this device the way the peer knows it.
                 let hint = match reason.code {
                     Some(code) => {
-                        let me = reason
-                            .as_name
-                            .clone()
-                            .or_else(|| crate::refusal::name_from_reason(&reason.reason))
-                            .unwrap_or_else(crate::display_name);
+                        let me = crate::refusal::me_as_listed(reason.as_name.as_deref(), &reason.reason);
                         let (text, cmd) = crate::refusal::remedy_from_reason(code, &peer, &me, &reason.reason);
                         match cmd {
                             Some(c) => format!(
@@ -1368,7 +1397,11 @@ pub async fn pty_cmd(server: &str, peer: &crate::device_names::DeviceAddr, relay
                                 if facts.in_mesh {
                                     format!(
                                         "or its owner grants it outright: {}",
-                                        crate::refusal::paint_command(&crate::refusal::owner_grant_shell_text(&peer, &facts))
+                                        crate::refusal::paint_command(&crate::refusal::owner_grant_shell_text(
+                                            &peer,
+                                            &crate::refusal::me_as_listed(None, &reason),
+                                            &facts,
+                                        ))
                                     )
                                 } else {
                                     format!(
@@ -1512,9 +1545,11 @@ mod reconnect_window_tests {
 
     #[test]
     fn warm_end_maps_exit_reason_and_unknown() {
-        assert_eq!(warm_end_from(Some(WarmPtyEnd::Exited)).unwrap(), WarmEnd::Exited);
-        assert_eq!(warm_end_from(None).unwrap(), WarmEnd::Ended, "unknown is a drop, resumed");
-        let err = warm_end_from(Some(WarmPtyEnd::Reason(tunlion_client::PeerRefusal::plain("revoked")))).unwrap_err();
+        use crate::ctl::{DaemonReply, NoAnswer};
+        assert_eq!(warm_end_from(&crate::device_names::DeviceAddr::new("mac"), DaemonReply::Answered(Some(WarmPtyEnd::Exited))).unwrap(), WarmEnd::Exited);
+        assert_eq!(warm_end_from(&crate::device_names::DeviceAddr::new("mac"), DaemonReply::Answered(None)).unwrap(), WarmEnd::Ended, "unknown is a drop, resumed");
+        assert_eq!(warm_end_from(&crate::device_names::DeviceAddr::new("mac"), DaemonReply::NoAnswer(NoAnswer::TimedOut)).unwrap(), WarmEnd::Ended, "no answer is resumed, never an exit");
+        let err = warm_end_from(&crate::device_names::DeviceAddr::new("mac"), DaemonReply::Answered(Some(WarmPtyEnd::Reason(tunlion_client::PeerRefusal::plain("revoked"))))).unwrap_err();
         assert_eq!(err.to_string(), "revoked");
     }
 }

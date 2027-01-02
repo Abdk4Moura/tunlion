@@ -1,5 +1,5 @@
 //! `tunlion freeze`, `tunlion unfreeze` and `tunlion remove`
-//! (docs/design-access.md sections 4, 5 and 13). All three need owner proof.
+//! (docs/design/access.md sections 4, 5 and 13). All three need owner proof.
 //!
 //! - **Freeze** is instant: the frozen device's sessions close everywhere and
 //!   nothing its keys sign counts. The screen offers to revoke the join keys
@@ -187,20 +187,47 @@ pub(crate) fn not_the_owner_says(config_dir: &std::path::Path) -> Option<String>
 /// devices a new name, as a signed object every device reads. A device that is
 /// not the owner's says so: only the owner names devices.
 pub(crate) async fn rename_cmd(device: String, new_name: String, auth: OwnerAuthArgs, json_out: bool, yes: bool) -> Result<()> {
+    rename_as(Some(device), new_name, auth, json_out, yes).await
+}
+
+/// `tunlion set name <name>` on one of the owner's devices
+/// (`settings::set_own_name`): the signed rename of this device, the same
+/// run as `devices rename` of it.
+pub(crate) async fn rename_self(new_name: String, json_out: bool, yes: bool) -> Result<()> {
+    rename_as(None, new_name, OwnerAuthArgs::default(), json_out, yes).await
+}
+
+/// The one rename run: `device` named, or this device (`None`). Without a
+/// person at the prompt (the desktop app) it asks for the owner unlock, the
+/// phone then Touch ID, as `freeze` and `remove` do; where neither is here
+/// (an owner key held only in a file) it queues for `pending confirm`, which
+/// signs at the terminal ([`owner_sign::unlock_or_queue`]). `--yes` queues,
+/// as [`owner_sign::mode`] says for every owner action. The signed rename is
+/// this device's name from then on (`device_name::this_device`); no setting
+/// copies it.
+async fn rename_as(device: Option<String>, new_name: String, auth: OwnerAuthArgs, json_out: bool, yes: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     if let Some(why) = not_the_owner_says(&config_dir) {
         return Err(err(ExitKind::Denied, why));
     }
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let c = Ceremony::begin(json_out, yes, &auth)?;
-    let dev = crate::access_target::resolve_device_as(&device, ps.store(), c.attended())?;
+    let c = Ceremony::begin_owner_unlock(json_out, yes, &auth)?;
+    let dev = match &device {
+        Some(d) => crate::access_target::resolve_device_as(d, ps.store(), c.attended())?,
+        None => me,
+    };
     refuse_by_the_rule(&ps, &me, &dev, filament_peerloop::owner_actions::OwnerVerb::Rename)?;
     let taken: std::collections::BTreeMap<[u8; 32], String> = crate::device_names::taken_names_here().into_iter().collect();
-    let Some(object) = rename_object(&taken, dev, &new_name, now_utc_secs()) else {
+    let Some(object) = rename_object(ps.store(), &taken, dev, &new_name, now_utc_secs()) else {
         return Err(err(ExitKind::Usage, format!("'{new_name}' leaves no usable name (letters, digits and dashes)")));
     };
     let Object::Rename { name: to, .. } = object.clone() else { unreachable!() };
+    let c = if c.unlocks() {
+        c.queue_without_unlock(crate::owner_proof::unattended_unlock_reachable(&config_dir, &ps, &me, &object))
+    } else {
+        c
+    };
     let from = crate::access_target::label(&dev);
     c.ask(&Screen {
         entries: vec![Entry::Say(format!("Rename {from} ({}) to {to}.", crate::pending_view::fingerprint_long(&dev)))],
@@ -237,13 +264,14 @@ pub(crate) async fn unfreeze_cmd(device: String, auth: OwnerAuthArgs, json_out: 
     let config_dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let c = Ceremony::begin(json_out, yes, &auth)?;
+    let c = Ceremony::begin_owner_unlock(json_out, yes, &auth)?;
     let dev = resolve_device_as(&device, ps.store(), c.attended())?;
     other_device(&dev, &me, "unfreeze")?;
     let name = label(&dev);
     refuse_by_the_rule(&ps, &me, &dev, filament_peerloop::owner_actions::OwnerVerb::Unfreeze)?;
     let objects: Vec<Object> =
         freezes_of(ps.store(), &dev).into_iter().map(|(h, _)| Object::Unfreeze { freeze: h }).collect();
+    let c = c.reaching(&config_dir, &ps, &me, &objects);
     c.ask(&Screen {
         entries: vec![
             Entry::Say(format!("Unfreeze {name}? ({})", crate::pending_view::fingerprint(&dev))),

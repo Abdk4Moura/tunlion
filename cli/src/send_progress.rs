@@ -6,7 +6,7 @@
 //! [`MIN_GAP`] across the whole send (at most 4 a second), and each file ends
 //! with one unthrottled line where `bytes == total`. None of them has an `ok`
 //! key, so a script that takes the last line, or the last line with `ok`, reads
-//! the same result object it always did (docs/ui/OUTPUT.md).
+//! the same result object it always did (docs/contributing/output-rules.md).
 //!
 //! `bytes` counts bytes that have left this side, not bytes the receiver has
 //! verified: the result object's `delivered` is still the only proof of

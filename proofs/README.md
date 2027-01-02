@@ -28,7 +28,7 @@ GoodNet  N=2  -> PROVEN (4 states)        GoodNet  N=3  -> PROVEN (64 states)
 Degraded N=2  -> PROVEN (K=1,2,3)         Degraded N=3  -> PROVEN (K=1: 4544, K=2: 66976 states)
 ```
 0 invariant violations, 0 deadlocks, 0 unreachable-terminal states, 0 post-fault
-states that can't self-heal — in all runs.
+states that can't self-heal: in all runs.
 
 ## Companion: the transport-lifecycle proof
 
@@ -45,22 +45,22 @@ python3 transport_lifecycle_model.py
 Every bug in the multi-stream throughput push (a dead-link **corpse** that blocks
 its own re-dial; a **lost delivery-ack** from a premature QUIC close; a
 **both-answerer role** that dials nothing) lived in the gap *between* the
-establishment model and the liveness classifier — each assumed the other owned a
+establishment model and the liveness classifier, each assumed the other owned a
 transport-less-but-established link. This model closes that gap. It encodes the
 three fixes as independent booleans and checks all 2³ combinations, proving:
 
-- **GoodNet** (perfect DO↔DO link): correct **⟺ `role ∧ (teardown ∨ guard)`** —
+- **GoodNet** (perfect DO↔DO link): correct **⟺ `role ∧ (teardown ∨ guard)`**,
   verified on all 8 combos. Each conjunct is necessary; together sufficient.
 - **Degraded** (real mid-transfer drops): the liveness-aware re-dial (`guard`)
   becomes *independently* necessary; all fixes on → self-heals in bounded steps.
 
-The design write-up is [`docs/transport-lifecycle-state-machine.md`](../docs/transport-lifecycle-state-machine.md).
+The design write-up is [`docs/design/transport-lifecycle.md`](../docs/design/transport-lifecycle.md).
 
 ## Companion: the transport-upgrade proof
 
 `transport_upgrade_model.py` covers the layer the other two structurally cannot
-see. Both of them model a **single** transport slot, so the upgrade — two paths,
-one destroyed in order to try the other — is not representable in either. They
+see. Both of them model a **single** transport slot, so the upgrade, two paths,
+one destroyed in order to try the other: is not representable in either. They
 stayed green through every defect below, and a clean run from an instrument that
 cannot represent the fault is not evidence.
 
@@ -75,7 +75,7 @@ of making the resulting gap smaller: reordering `establish()`, carrying
 roster reconciliation, and the macOS regression. They are one defect. This model
 makes it a state predicate:
 
-> **I-GAP** — no live path, and no armed successor.
+> **I-GAP**: no live path, and no armed successor.
 
 It checks three designs (`EAGER` = main, `LATE` = the promote-intent branches,
 `PATHSET` = build-alongside-then-promote) across 2⁴ environments, and refuses to
@@ -96,7 +96,7 @@ on 2026-08-03. Results:
   and I-GAP, so it is *more* load-bearing than the first version of this model
   said, not less.
 
-Two corrections from `claude-advisor` are folded in, and both made `main` look
+Two corrections from review are folded in, and both made `main` look
 worse rather than better. `D_FAILED` buys exactly **one fallible, unretried**
 recovery attempt (`main.rs:7608` logs the `establish()` failure and moves on),
 not an armed successor, so a `D_BURNT` state was added; and a pending can be
@@ -104,8 +104,8 @@ not an armed successor, so a `D_BURNT` state was added; and a pending can be
 same gap by a second route. Together they cost `EAGER` an environment (5/8 → 4/8)
 and `LATE` one (2/8 → 1/8).
 
-`ctrl_carries` — *can a transfer **complete** over the post-PAKE link without that
-link first being destroyed and rebuilt?* — is a free parameter rather than an
+`ctrl_carries`: *can a transfer **complete** over the post-PAKE link without that
+link first being destroyed and rebuilt?*, is a free parameter rather than an
 assumption. Gate 0 derives it: `False` is the only value reproducing all four
 observed outcomes (2/4 with it `True`). Four points against one free bit is a fit
 as much as a derivation, so the falsification test carried the weight, and it has
@@ -203,17 +203,17 @@ python3 stall_ladder_model.py
 
 - **I1 glare-freedom** (safety, structural): of any pair the lexically-lesser
   uid is the sole OFFERER. `polite_role` is a strict total order, so exactly one
-  side offers — glare can't deadlock. (net.rs:1002; webrtc.js:314; CONTRACT.md:66)
+  side offers: glare can't deadlock. (net.rs:1002; webrtc.js:314; CONTRACT.md:66)
 - **I2 no half-open** (safety): never one endpoint READY while the other has
   given up (FAIL) or never started (IDLE).
-- **No deadlock** (safety): every non-terminal state has an enabled transition —
+- **No deadlock** (safety): every non-terminal state has an enabled transition,
   a watchdog/grace/stall timer always exists to break a wait. This is *the*
   "never stuck at any point in time" guarantee.
 - **Liveness AG-EF**: from every reachable state a terminal is reachable (no
   stuck SCC). GoodNet's terminal is always CONNECTED; Degraded's is CONNECTED or
   an honest clean FAIL, and post-fault states can always still reach CONNECTED.
 - **Bounded recovery**: the BFS depth (`depth<=`) is a finite upper bound on
-  steps-to-settle — recovery per fault is bounded, never open-ended.
+  steps-to-settle: recovery per fault is bounded, never open-ended.
 
 ## State <-> code mapping (faithfulness)
 
@@ -239,7 +239,7 @@ proof, so it is spelled out. Both clients implement the same protocol
 ## Honest boundary
 
 This proves the **signaling + establishment logic** as abstracted here. It does
-**not** prove WebRTC's own ICE/DTLS stack or the OS network — those are
+**not** prove WebRTC's own ICE/DTLS stack or the OS network, those are
 assumption A4 ("a path exists" = what "good internet" means). It checks bounded
 N and a bounded fault budget. The model is hand-extracted, not mechanically
 generated from the code, so the mapping table above is the thing to keep honest
@@ -247,14 +247,14 @@ as the code changes.
 
 The payoff is the clean separation the whack-a-mole was missing: **every failure
 mode we have chased (zombie links, ghost presence, the 15s stall) is a violation
-of a Tier-1 assumption — a real network fault — and Tier-1 proves each one
+of a Tier-1 assumption, a real network fault, and Tier-1 proves each one
 recovers in bounded time. There is no GoodNet failure.** New protocol changes
 should update the model + mapping first, re-run this, and stay green.
 
 ## Companion: the fleet auto-mesh proof
 
 `fleet_automesh_model.py` model-checks auto-mesh on the access objects
-(`docs/design-access.md` sections 2, 5, 6 and 14): every device enrolled with
+(`docs/design/access.md` sections 2, 5, 6 and 14): every device enrolled with
 owner proof links with every other one. Membership is `Enrol`, `Remove` and
 `Freeze` objects signed by owner credentials (a rank-2 passkey and a rank-1
 key held on the mac), spread by gossip between linked devices, with removal
@@ -412,7 +412,7 @@ a tenth of a second.
 
 ## Companion: the access objects reference codec
 
-`object_vectors.py` does for the signed access objects (design-access.md
+`object_vectors.py` does for the signed access objects (access.md
 sections 6, 14 and 18) what `card_vectors.py` does for the card: a second,
 pure-Python encoder for the object envelope and every body, the store's verify
 path, the history hash chain and the gossip set fingerprint. It writes
@@ -432,7 +432,7 @@ python3 object_vectors.py --check   # self-check and fail on drift (the CI gate)
 ## Companion: the access model (design, not yet implemented)
 
 `access_model.py` is the reference for the access rules in
-`docs/design-access.md` (CONTRACT.md "Access model"). `Engine.decide` is the
+`docs/design/access.md` (CONTRACT.md "Access model"). `Engine.decide` is the
 reference decision (with a reason); the checks are invariants stated from the
 rules and ground truth: per-decision invariants over seeded random scenarios,
 an adversarial enumeration of everything a thief on a stolen primary device can
@@ -442,12 +442,16 @@ redemptions, batches, requests,
 history chains and the stateful per-peer inbound filter. Every mutant must fail.
 `Engine.grant_until` (when an allow by grant or exception ends, for a
 time-bound credential such as an ssh certificate) and
-`Engine.route_prefix_allowed` (may a device install a route another
-advertised) are checked against `decide`: GRANTUNTIL (an end is named exactly
-when decide allows by grant or exception, the allow holds up to it and not at
-it) and ROUTEPREFIX (a prefix is allowed only when every routable address in it
-is). `access_vectors.json` samples every decision reason, with its end, and
-route-prefix answers for the Rust replay.
+`Engine.route_prefix_rank` (the owner rank behind a route another device
+advertised, 0 for none) are checked against `decide`: GRANTUNTIL (an end is
+named exactly when decide allows by grant or exception, the allow holds up to
+it and not at it) and ROUTEPREFIX (a prefix has a rank only when every routable
+address in it is allowed). `Engine.route_prefixes_on` (what a router serves)
+counts grants by the same rule, `live_route_rank`: SERVE (a router serves a
+prefix only while its owner grant, the introduction it was made under and the
+mesh are all live, and serves every prefix a subject may install through it).
+`access_vectors.json` samples every decision reason, with its end, and
+route-prefix ranks and served prefixes for the Rust replay.
 
 ```
 python3 access_model.py                      # all checks, vector drift check
@@ -459,7 +463,7 @@ python3 access_model.py --request-route-vectors > request_route_vectors.json
 
 `request_route_vectors.json` is the one request model's routing table (the
 REQ-* section), generated by the model; it is never edited by hand. It is in the
-tree (8,064 rows): regenerate it with the flag above and commit it whenever the
+tree (13,440 rows: the device verbs, and the route and exit asks): regenerate it with the flag above and commit it whenever the
 model changes, because both tiers stop at its drift check ("stale or missing").
 The engine's replay is `crates/tunlion-access/tests/request_route.rs`: every row,
 in the pull-request tier.

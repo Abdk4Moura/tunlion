@@ -86,48 +86,33 @@ fn link_dead_and_live_predicates_encode_246_without_suppressing_disconnected_rec
     use crate::net::is_live_state;
     use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
     // The livelock shape: a WebRTC link right after `establish`. NO
-    // transport, NO workers, but its ICE agent is alive and gathering. The
-    // old code read "no transport AND all (zero) workers dead" as DEAD and
-    // the next 5s direct retry dropped the in-flight establish. It must be
-    // alive.
-    //         (peer_live, no_transport, no_workers)
-    let establishing = (true, true, true);
-    assert!(!link_dead_for(
-        establishing.0,
-        establishing.1,
-        establishing.2
-    ));
-    assert!(link_has_live_for(establishing.0, false, false));
+    // transport, but its ICE agent is alive and gathering. The old code read
+    // "no transport" as DEAD and the next 5s direct retry dropped the
+    // in-flight establish. It must be alive.
+    //         (peer_live, no_transport)
+    let establishing = (true, true);
+    assert!(!link_dead_for(establishing.0, establishing.1));
+    assert!(link_has_live_for(establishing.0, false));
     // Disconnected is deliberately not peer-live. A polite peer does not
     // restart ICE, so treating it as live would suppress its sole recovery:
     // a re-dial. This intentionally lets a re-dial displace an impolite
     // peer's restart too, restoring the bounded pre-#246 behavior.
     assert!(!is_live_state(RTCPeerConnectionState::Disconnected));
-    let disconnected = (false, true, true);
-    assert!(link_dead_for(
-        disconnected.0,
-        disconnected.1,
-        disconnected.2
-    ));
-    assert!(!link_has_live_for(disconnected.0, false, false));
+    let disconnected = (false, true);
+    assert!(link_dead_for(disconnected.0, disconnected.1));
+    assert!(!link_has_live_for(disconnected.0, false));
     // A link whose peer reached a terminal state with nothing serving IS
     // dead: droppable before a fresh attempt (nothing is lost).
-    assert!(link_dead_for(false, true, true));
-    assert!(!link_has_live_for(false, false, false));
+    assert!(link_dead_for(false, true));
+    assert!(!link_has_live_for(false, false));
     // A serving direct link (transport alive) is live regardless of peer.
-    assert!(!link_dead_for(false, false, true));
-    assert!(link_has_live_for(false, true, false));
-    // Any live worker keeps the link alive.
-    assert!(!link_dead_for(false, true, false));
-    assert!(link_has_live_for(false, false, true));
+    assert!(!link_dead_for(false, false));
+    assert!(link_has_live_for(false, true));
     // Peer live always wins both predicates: even with everything else
     // dead the peer's connection is still working or recovering.
-    for (td, wd) in [(true, true), (true, false), (false, true), (false, false)] {
-        assert!(
-            !link_dead_for(true, td, wd),
-            "peer live must never read dead ({td},{wd})"
-        );
-        assert!(link_has_live_for(true, !td, !wd));
+    for td in [true, false] {
+        assert!(!link_dead_for(true, td), "peer live must never read dead ({td})");
+        assert!(link_has_live_for(true, !td));
     }
 }
 
@@ -855,6 +840,37 @@ fn require_known_device_names_the_known_devices() {
 /// accept it, by key name here and by the name its link says once the daemon
 /// has one. The fresh-mesh run found `reach`/`exec` answering "no device named
 /// ..., you have not paired any devices yet" for a device `devices` listed.
+/// A join-key member listed by the name its link says (`dev-c`): `grant
+/// dev-c ...` takes it by that name, as `exec dev-c` does. The owner commands
+/// ask the daemon's links before resolving, and resolve over the same
+/// labelled list; a local record's name resolves too.
+#[test]
+fn a_listed_join_key_member_is_granted_by_its_listed_name() {
+    use crate::cli_def::{Cmd, GrantsAction};
+    let key = [0x6c; 32];
+    let labels: std::collections::HashMap<[u8; 32], String> = [(key, "dev-c".to_string())].into();
+    let known = crate::device_names::with_member_labels(crate::device_names::known_from(&[], &[], &[key]), &labels);
+    assert_eq!(crate::device_names::key_named(&known, &Default::default(), "dev-c"), Some(key), "the listed name names the member");
+    let grant = Cmd::Grant { from: Some("dev-c".into()), verb: Some("shell".into()), more: vec![], on: None, until: None, preview: false, auth: Default::default() };
+    assert!(crate::device_names::takes_device(&grant), "grant resolves its device over the daemon's links, as exec");
+    assert!(crate::device_names::takes_device(&Cmd::Grants { action: Some(GrantsAction::End { device: "dev-c".into() }) }));
+
+    let _guard = lock_test_config();
+    let dir = std::env::temp_dir().join(format!("fil-listed-member-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
+    filament_peerloop::recv::store::write_devices_json(
+        dir.join(filament_peerloop::recv::store::DEVICES_FILE).parent().unwrap(),
+        serde_json::to_string(&json!([{"label": "dev-d", "deviceKey": hex::encode([0x6d; 32]), "secret": "d".repeat(64)}])).unwrap(),
+    )
+    .unwrap();
+    let store = filament_peerloop::access_store::PersistentAccessStore::open(&dir).unwrap();
+    assert_eq!(crate::access_target::resolve_device("dev-d", store.store()).unwrap(), [0x6d; 32], "a local record's name");
+    unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn an_owner_enrolled_device_is_known_to_every_verb_that_takes_a_device() {
     use filament_peerloop::access_store::PersistentAccessStore;
@@ -939,6 +955,45 @@ fn an_owner_enrolled_device_is_known_to_every_verb_that_takes_a_device() {
 /// they still read FLEET in the text. Each row's `membership.by` is the text
 /// row's tier through `device_view::membership_by`, whichever record it came
 /// from.
+/// An access store on disk that does not open gives no verdict: `devices`
+/// lists none of its records as if they were outside (a removed device came
+/// back as "other people" or "paired" when the store could not be read).
+#[test]
+fn an_unread_access_store_lists_no_record_as_if_outside() {
+    use filament_peerloop::access_store::PersistentAccessStore;
+    use filament_peerloop::recv::store::LABEL_FIELD;
+    use ring::signature::KeyPair;
+    use tunlion_objects::{CredKind, Credential, Object, Signed};
+    use tunlion_owner_proof::phrase::RecoveryPhrase;
+    let _cfg = scratch_config_dir("devices-unread-store");
+    let dir = crate::settings::config_dir();
+    let me_kp = filament_peerloop::recv::store::OverlayKey::new(crate::overlay::key_path()).keypair().unwrap();
+    let me: [u8; 32] = me_kp.public_key().as_ref().try_into().unwrap();
+    let phrase = RecoveryPhrase::generate().unwrap();
+    let sk = phrase.signing_key();
+    let pk = sk.public_key();
+    let sign = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+    {
+        let mut ps = PersistentAccessStore::open(&dir).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+        for o in [
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "p".into(), held_on: None } },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: me, until: None, name: None },
+        ] {
+            ps.insert_signed(&sign(o)).unwrap();
+        }
+        ps.record_heard(crate::identity::now_secs()).unwrap();
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+    }
+    let records = json!([{ LABEL_FIELD: "win-test", "deviceKey": hex::encode([0x61; 32]), "secret": "a".repeat(64) }]);
+    filament_peerloop::recv::store::write_devices_json(&dir, serde_json::to_string(&records).unwrap()).unwrap();
+    assert_eq!(crate::device_view::device_entries(None).len(), 1, "read, the record is listed");
+    std::fs::write(dir.join("access").join("objects.log"), b"not an object log").unwrap();
+    let rows = crate::device_view::device_entries(None);
+    assert!(rows.is_empty(), "listed as if outside on a store nobody could read: {:?}", rows.iter().map(|r| (&r.name, r.tier)).collect::<Vec<_>>());
+}
+
 #[test]
 fn devices_json_membership_is_the_text_tier_for_an_enrolled_device_with_a_pairing_record() {
     use filament_peerloop::access_store::PersistentAccessStore;
@@ -1013,6 +1068,31 @@ fn devices_json_membership_is_the_text_tier_for_an_enrolled_device_with_a_pairin
     let r = by_key(pixel);
     assert_ne!(r["tier"], json!("FLEET"), "{r}");
     assert_eq!(r["membership"]["by"], json!("pair"), "a device only paired is not the owner's: {r}");
+
+    // Frozen, one of the owner's devices stays among them, marked frozen, with
+    // or without a certificate in its record; never EXTERNAL or PAIRED.
+    {
+        let mut ps = PersistentAccessStore::open(&dir).unwrap();
+        for d in [mac, popos] {
+            ps.insert_signed(&sign(Object::Freeze { device: d })).unwrap();
+        }
+    }
+    let rows = crate::dispatch::devices_json_rows_from(None);
+    for (what, k) in [("re-keyed pairing record", mac), ("certificate record", popos)] {
+        let r = rows.iter().find(|r| r["key"] == json!(hex::encode(k))).unwrap_or_else(|| panic!("no row for {what}: {rows:#?}"));
+        assert_eq!(r["tier"], json!("FLEET"), "a frozen device with {what} left the owner's devices: {r}");
+        assert_eq!(r["state"], json!("frozen"), "a frozen device with {what} is not marked frozen: {r}");
+        assert_eq!(r["caps"], json!([]), "a frozen device may do nothing: {r}");
+    }
+    let text = crate::ui::strip_ansi(&crate::fleet_ui::devices::render_devices_for(
+        &crate::device_view::device_entries(None),
+        0,
+        true,
+        16,
+    ));
+    assert!(!text.contains("EXTERNAL") && !text.contains("other people"), "{text}");
+    let mac_line = text.lines().find(|l| l.trim_start().starts_with("mac ")).unwrap_or_else(|| panic!("{text}"));
+    assert!(mac_line.contains("frozen"), "{text}");
     for r in &rows {
         for f in crate::dispatch::devices_view::ROW_FIELDS {
             assert!(r.get(f).is_some_and(|v| !v.is_null() && v != ""), "row lacks {f}: {r}");
@@ -1620,7 +1700,7 @@ fn the_countdown_does_not_promise_a_renewal() {
     // There is no renewal. `DeviceCert::certify` is reached only from init,
     // recover, enrollment/join and pairing cert storage: no timer, no
     // opportunistic-on-connect path, no verb. The copy was written to
-    // docs/design-pairing-ux.md rule 2, which was never built, so the string
+    // an earlier pairing design (its rule 2), which was never built, so the string
     // was the last surviving trace of a security model the product does not
     // have, reassuring users about the mechanism that model promised would
     // protect them.
@@ -2556,7 +2636,8 @@ fn printed_hints_parse_as_typed() {
         ),
         crate::access_ask::ask_cmd(&crate::device_names::DeviceAddr::new("mac")),
         crate::exec_send::ends_soon_line(&crate::device_names::DeviceAddr::new("mac"), 1_800_000_600, 1_800_000_000),
-        crate::refusal::ended_text("exec", &crate::device_names::DeviceAddr::new("mac"), "shell", 1_800_000_000, 1_800_000_060),
+        crate::refusal::ended_text("exec", &crate::device_names::DeviceAddr::new("mac"), "shell", filament_peerloop::access_gate::GrantEnded::At(1_800_000_000), 1_800_000_060),
+        crate::refusal::ended_text("shell", &crate::device_names::DeviceAddr::new("mac"), "shell", filament_peerloop::access_gate::GrantEnded::ByOwner, 1_800_000_060),
         crate::fleet_ui::devices::review_hint(true).to_string(),
         crate::fleet_ui::devices::review_hint(false).to_string(),
         crate::fleet_ui::requests::render_approve_guard(3, "shell"),
@@ -2583,7 +2664,7 @@ fn printed_hints_parse_as_typed() {
         }
     }
     for f in &shapes {
-        rendered.push(crate::refusal::owner_grant_shell_text(&crate::device_names::DeviceAddr::new("ci-runner"), f));
+        rendered.push(crate::refusal::owner_grant_shell_text(&crate::device_names::DeviceAddr::new("ci-runner"), "laptop", f));
     }
     // `grant`'s own refusals for a device outside the mesh, both of them.
     {
@@ -2616,6 +2697,36 @@ fn printed_hints_parse_as_typed() {
     assert!(
         bad.is_empty(),
         "printed hints that do not run as typed (clap rejects them, or they need a key or a placeholder typed in):\n{}",
+        bad.join("\n")
+    );
+}
+
+/// Kernel or userspace is decided once, by the daemon for itself
+/// (`host_overlay_mode` in the engine), and every CLI surface reads it back
+/// from the daemon's L3 state (`l3_state::current`). The doctor once decided
+/// it again from its own process's rights and called a capable system
+/// service's kernel overlay USERSPACE. Only `up` may look at this process's
+/// rights, before it starts a daemon (`tun::prepare_overlay`).
+#[test]
+fn the_cli_never_decides_the_overlay_mode_from_its_own_rights() {
+    const RIGHTS_BEFORE_A_DAEMON: &str = "src/tun/mod.rs";
+    let mut bad = Vec::new();
+    let mut scanned = 0usize;
+    for (rel, text) in product_sources() {
+        scanned += 1;
+        for (i, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            let decides = code.contains("overlay_mode(");
+            let reads_rights = code.contains("kernel_rights(") && rel != RIGHTS_BEFORE_A_DAEMON;
+            if decides || reads_rights {
+                bad.push(format!("{rel}:{}: {}", i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(scanned >= 50, "the walk found only {scanned} files");
+    assert!(
+        bad.is_empty(),
+        "the overlay mode comes from the daemon's L3 state (l3_state::current), not this process:\n{}",
         bad.join("\n")
     );
 }
@@ -3073,6 +3184,9 @@ fn printed_hints_name_verbs_that_exist() {
     // `utun-helper` is the macOS network helper's entry, routed in `main`
     // before clap so the root process parses nothing else (platform/utun_helper.rs).
     valid.insert("utun-helper".into());
+    // `overlay-service` is the Windows overlay service's entry, routed the
+    // same way (platform/overlay_service.rs).
+    valid.insert("overlay-service".into());
     // "tunlion" is also an ordinary noun in our own prose: "the tunlion
     // daemon", "local tunlion state", "no active tunlion mounts". These
     // are the words that legitimately follow it there. A NEW one trips this
@@ -3128,7 +3242,7 @@ fn printed_hints_name_verbs_that_exist() {
     }
     assert!(
         bad.is_empty(),
-        "printed hints name verbs that do not exist (see docs/ui/OUTPUT.md):\n{}",
+        "printed hints name verbs that do not exist (see docs/contributing/output-rules.md):\n{}",
         bad.join("\n")
     );
 }
@@ -3931,13 +4045,9 @@ fn invitation_v2_roundtrips_without_argv_parsing() {
     assert_eq!(parsed.enroll_pub, inv.enroll_pub, "derived pub round-trips");
     assert!(parse_invitation("secret-as-a-positional-argument").is_err());
 
-    // CROSS-RELEASE COMPATIBILITY, pinned. 0.8.4/0.8.5 mint the `v2:` form
-    // above; unreleased builds between #291 and its fix minted the same bytes
-    // with no `v2:`; 0.8.0-0.8.3 minted `v1:`. A mixed fleet mid-upgrade hands
-    // the next release all three.
-    let unprefixed = parse_invitation(&format!("filament-invite:{b64}"))
-        .expect("the unprefixed form carries the same v2 payload and must parse");
-    assert_eq!(unprefixed.enroll_pub, inv.enroll_pub);
+    // Only the `v2:` form parses: the same payload without its version is
+    // refused, and the pre-0.8.4 `v1:` form is refused by name.
+    assert!(parse_invitation(&format!("filament-invite:{b64}")).is_err(), "no version, no parse");
     let v1 = parse_invitation("filament-invite:v1:AAAA")
         .err()
         .expect("v1 is refused");
@@ -4460,7 +4570,7 @@ fn the_default_device_name_comes_from_the_os_not_a_constant() {
 
 // --- C1: the writer refuses to re-key an existing record ----------------------
 //
-// pair-intro / pair-keep used to call devices_store(name, secret), which updated
+// pair-keep used to call devices_store(name, secret), which updated
 // an existing record's secret IN PLACE and kept its caps, deviceCert and userKey:
 // any peer that could send a secret under an existing name inherited that
 // device's grants. The refusal lives in the writer, in the same lock cycle.
@@ -4557,16 +4667,14 @@ fn c1_network_secret_lands_in_a_new_record() {
         &mut arr,
         "laptop",
         &"b".repeat(64),
-        Some("hub"),
     )
     .unwrap();
     assert_eq!(stored, "laptop-2", "case-insensitive clash is suffixed");
     assert_eq!(arr[0]["secret"].as_str(), Some("a".repeat(64).as_str()));
-    assert_eq!(arr[1]["introducedBy"].as_str(), Some("hub"));
     assert!(arr[1].get("caps").is_none(), "no grants carried over");
     // A secret any record already holds is refused.
     assert!(
-        crate::devices_store::insert_new_peer_record(&mut arr, "x", &"a".repeat(64), None).is_err()
+        crate::devices_store::insert_new_peer_record(&mut arr, "x", &"a".repeat(64)).is_err()
     );
 }
 
@@ -5361,7 +5469,7 @@ fn every_fleet_proof_verify_site_is_listed_and_refuses_the_own_key() {
         ("crates/filament-fleet/src/lib.rs", announce, 3, None),
         // Test-only occurrences.
         ("crates/filament-peerloop/src/recv/fleet_rv.rs", announce, 1, None),
-        ("crates/filament-overlay/src/lib.rs", announce, 3, None),
+        ("crates/filament-overlay/src/lib.rs", announce, 5, None),
         // The sim fleet's tests check its hello with the production verifier.
         ("crates/filament-peerloop/src/sim/fleet.rs", hello, 2, None),
     ];
@@ -6066,4 +6174,111 @@ fn a_request_is_judged_on_the_record_of_its_key_when_two_share_a_label() {
     let now = crate::identity::now_secs();
     assert_eq!(crate::request_bar_in(&arr, "box", Some(&new), now), None, "the replacement is not the revoked record");
     assert!(crate::request_bar_in(&arr, "box", Some(&old), now).is_some(), "the old device is still revoked");
+}
+
+/// This device's name is the owner-signed one, asked each time of its one
+/// owner (`device_name::this_device`), whatever the `name` setting or
+/// TUNLION_NAME propose; nothing copies it into the setting. With the store
+/// silent, `set name NEW` changes nothing rather than guess which write it is.
+#[test]
+fn this_devices_name_is_the_signed_one_asked_not_cached() {
+    use filament_peerloop::access_store::PersistentAccessStore;
+    use filament_peerloop::device_name::SignedName;
+    use ring::signature::KeyPair;
+    use tunlion_objects::{CredKind, Credential, Object, Signed};
+    use tunlion_owner_proof::phrase::RecoveryPhrase;
+    let scratch = scratch_config_dir("own-name");
+    let dir = scratch.dir.clone();
+    let me_kp = filament_peerloop::recv::store::OverlayKey::new(crate::overlay::key_path()).keypair().unwrap();
+    let me: [u8; 32] = me_kp.public_key().as_ref().try_into().unwrap();
+    let phrase = RecoveryPhrase::generate().unwrap();
+    let sk = phrase.signing_key();
+    let pk = sk.public_key();
+    let sign = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+    {
+        let mut ps = PersistentAccessStore::open(&dir).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+        for o in [
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "p".into(), held_on: None } },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: me, until: None, name: Some("macs-macbook-pro".into()) },
+        ] {
+            ps.insert_signed(&sign(o)).unwrap();
+        }
+        ps.record_heard(crate::identity::now_secs()).unwrap();
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+    }
+    // The 2027-01-01 state: the setting says one name, the owner signed another.
+    crate::config_set("name", "mac").unwrap();
+    let name = crate::settings::find("name").unwrap();
+    assert_eq!(crate::own_signed_name(), SignedName::Named("macs-macbook-pro".into()));
+    assert_eq!(crate::display_name(), "macs-macbook-pro");
+    let (shown, origin) = crate::settings::resolve(name, None);
+    assert_eq!((shown.as_str(), origin.label().as_str()), ("macs-macbook-pro", "owner-signed"));
+    assert_eq!(crate::config_get("name").as_deref(), Some("mac"), "the signed name is asked, never copied into the setting");
+    let shown_with_env = with_tunlion_name("from-env", crate::display_name);
+    assert_eq!(shown_with_env, "macs-macbook-pro", "TUNLION_NAME proposes; it never renames a device the owner named");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let unset = format!("{:#}", rt.block_on(crate::settings::run_unset("name", &[])).unwrap_err());
+    assert!(unset.contains("nothing to reset"), "{unset}");
+
+    // The store stops answering (here: its log cannot be read).
+    let log = dir.join("access").join("objects.log");
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    assert_eq!(crate::own_signed_name(), SignedName::NoAnswer);
+    let said = rt.block_on(crate::settings::set_own_name("other", true, false));
+    let said = format!("{:#}", said.expect("a silent store is not an unnamed device").unwrap_err());
+    assert!(said.contains(crate::settings::NAME_UNKNOWN_NOW), "{said}");
+    assert_eq!(crate::config_get("name").as_deref(), Some("mac"), "nothing was written");
+}
+
+/// A device in a mesh that the owner has not named (its Enrol carries no
+/// name, as a key-joined device's has none): its name is its proposal, and
+/// TUNLION_NAME stands in for the setting, as the `name` help says.
+#[test]
+fn an_unnamed_mesh_device_takes_tunlion_name_over_its_setting() {
+    use filament_peerloop::access_store::PersistentAccessStore;
+    use filament_peerloop::device_name::SignedName;
+    use ring::signature::KeyPair;
+    use tunlion_objects::{CredKind, Credential, Object, Signed};
+    use tunlion_owner_proof::phrase::RecoveryPhrase;
+    let scratch = scratch_config_dir("unnamed-name");
+    let dir = scratch.dir.clone();
+    let me_kp = filament_peerloop::recv::store::OverlayKey::new(crate::overlay::key_path()).keypair().unwrap();
+    let me: [u8; 32] = me_kp.public_key().as_ref().try_into().unwrap();
+    let phrase = RecoveryPhrase::generate().unwrap();
+    let sk = phrase.signing_key();
+    let pk = sk.public_key();
+    let sign = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+    {
+        let mut ps = PersistentAccessStore::open(&dir).unwrap();
+        ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+        for o in [
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: pk.clone(), label: "p".into(), held_on: None } },
+            Object::Mesh { window: 86_400, until: None },
+            Object::Enrol { device: me, until: None, name: None },
+        ] {
+            ps.insert_signed(&sign(o)).unwrap();
+        }
+        ps.record_heard(crate::identity::now_secs()).unwrap();
+        ps.mark_setup_complete_and_activate(&me).unwrap();
+    }
+    assert!(PersistentAccessStore::exists(&dir), "an active store, as a joined device has");
+    crate::config_set("name", "box").unwrap();
+    assert_eq!(crate::own_signed_name(), SignedName::Unnamed);
+    assert_eq!(with_tunlion_name("from-env", crate::display_name), "from-env", "TUNLION_NAME stands in for an unnamed device's setting");
+    assert_eq!(crate::display_name(), "box");
+}
+
+/// Run `f` with TUNLION_NAME set to `value`, then put it back.
+fn with_tunlion_name<R>(value: &str, f: impl FnOnce() -> R) -> R {
+    let previous = std::env::var_os("TUNLION_NAME");
+    unsafe { std::env::set_var("TUNLION_NAME", value) };
+    let out = f();
+    match previous {
+        Some(v) => unsafe { std::env::set_var("TUNLION_NAME", v) },
+        None => unsafe { std::env::remove_var("TUNLION_NAME") },
+    }
+    out
 }

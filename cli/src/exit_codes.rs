@@ -3,7 +3,7 @@
 //! Before this every failure was exit 1, so a script could not tell "no such
 //! device" from "the peer is offline" from "no internet" without parsing prose.
 //! The codes below are documented in `tunlion --help` (EXIT CODES) and in
-//! docs/ui/OUTPUT.md. They were chosen around the codes that already existed
+//! docs/contributing/output-rules.md. They were chosen around the codes that already existed
 //! and that gates assert, so none of those changed meaning:
 //!
 //!   3  unknown device      `sync` (sync-gates.sh gate F)

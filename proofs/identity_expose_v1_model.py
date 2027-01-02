@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Kept from c54334b07 (unchanged below this note) as a CI gate on code that still ships:
 the identity-expose / expose_ack exchange, including the non-acknowledging path the browser takes. It is deleted in the step 4 PR that deletes that code
-(docs/design-access.md section 17). The model of the replacement is
+(docs/design/access.md section 17). The model of the replacement is
 proofs/identity_expose_model.py.
 
 Exhaustive model of a code pairing's identity-expose delivery.

@@ -29,9 +29,37 @@ fn run(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
         .expect("run tunlion")
 }
 
+/// Make `dir` a device with an access store (`tunlion setup`), its phrase
+/// written outside it.
+fn set_up(dir: &std::path::Path) {
+    let phrase = temp_config("phrase");
+    let out = run(
+        dir,
+        &["setup", "--posture", "files", "--primary-device", "--name", "t", "--phrase-out", phrase.join("p.txt").to_str().unwrap(), "--yes"],
+    );
+    assert!(out.status.success(), "setup: {}", String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_dir_all(&phrase);
+}
+
+/// A share lives in the access store: with none, `expose` refuses, says to
+/// run setup, and saves nothing for anything to read later.
+#[test]
+fn expose_without_an_access_store_is_refused_and_saves_nothing() {
+    let dir = temp_config("expose-nostore");
+    let out = run(&dir, &["expose", "9110", "--peer", &"07".repeat(32)]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(stderr.contains("tunlion setup"), "{stderr}");
+    assert!(!stdout.contains("Publishing"), "nothing is said to be published: {stdout}");
+    assert!(!dir.join("expose.json").exists(), "nothing may be saved");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn expose_without_an_endpoint_fails_nonzero_and_says_it_is_not_bound() {
     let dir = temp_config("expose");
+    set_up(&dir);
     let out = run(&dir, &["expose", "9110", "--peer", &"07".repeat(32)]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);

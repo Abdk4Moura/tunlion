@@ -20,26 +20,24 @@ use crate::host::{HostServices, LiveCut};
 
 /// #246: a link is dead only when nothing is serving AND its WebRTC peer is
 /// not still making progress. `peer_live` is `Peer::is_live` (anything but
-/// Failed/Closed); `transport_dead` and `workers_all_dead` describe the direct
-/// transports. A WebRTC link that just finished `establish` is
-/// (peer_live=true, transport dead, workers empty) and therefore alive: it has
-/// no transport or workers YET, but its ICE agent is working. Named as a
+/// Failed/Closed); `transport_dead` describes the direct transport. A WebRTC
+/// link that just finished `establish` is (peer_live=true, no transport) and
+/// therefore alive: it has no transport YET, but its ICE agent is working. Named as a
 /// function so the decision is one expression, unit-testable, and stable
 /// across call sites.
-pub fn link_dead_for(peer_live: bool, transport_dead: bool, workers_all_dead: bool) -> bool {
-    !peer_live && transport_dead && workers_all_dead
+pub fn link_dead_for(peer_live: bool, transport_dead: bool) -> bool {
+    !peer_live && transport_dead
 }
 
-/// #246: a link counts as live when any transport serves, any worker serves,
-/// or the WebRTC peer is still making progress. The peer clause is what lets a
+/// #246: a link counts as live when its transport serves or the WebRTC peer is still making progress. The peer clause is what lets a
 /// Normal re-dial yield to an establish that is still underway instead of
 /// arming a fresh direct attempt (whose fallback timer would then tear the
 /// establish down).
-pub fn link_has_live_for(peer_live: bool, primary_ok: bool, workers_ok: bool) -> bool {
-    peer_live || primary_ok || workers_ok
+pub fn link_has_live_for(peer_live: bool, primary_ok: bool) -> bool {
+    peer_live || primary_ok
 }
 
-/// Whether a link CARRIES anything: a transport or worker serves, or the
+/// Whether a link CARRIES anything: its transport serves, or the
 /// WebRTC peer reached Connected. Narrower than [`link_has_live_for`] on
 /// purpose: an attempt still gathering or checking ICE is progress for a
 /// re-dial decision, but it is no evidence the far end still exists. The
@@ -48,8 +46,8 @@ pub fn link_has_live_for(peer_live: bool, primary_ok: bool, workers_ok: bool) ->
 /// toward it used to count as live, so a departed visitor whose retry ladder
 /// was mid-attempt at every digest was never forgotten, and warm-hold dialled
 /// it from that stale entry without bound.
-pub fn link_carries_for(peer_connected: bool, primary_ok: bool, workers_ok: bool) -> bool {
-    peer_connected || primary_ok || workers_ok
+pub fn link_carries_for(peer_connected: bool, primary_ok: bool) -> bool {
+    peer_connected || primary_ok
 }
 
 /// Whether an establish may proceed on STUN alone when the config API is slow.
@@ -154,6 +152,29 @@ pub fn session_end(host: &dyn HostServices, idev: Option<&[u8; 32]>, withdrawn: 
     Some(SessionEnd { reason, code, ended_at, cut })
 }
 
+/// What a live session's peer standing in the access store ends it as
+/// ([`crate::access_store::PeerStanding`]), the refusal handed to
+/// [`session_end`] as its withdrawn half. A cut device's session ends as
+/// revoked. A store this device did not read just now ends it too (fail
+/// closed, as every other consumer refuses on `Unknown`), but as busy, in
+/// the words that say so, never as revoked. An admitted peer keeps it.
+/// The one decision every live session asks of the cut snapshot. Pure.
+pub fn standing_end(standing: crate::access_store::PeerStanding) -> Option<crate::refusal::Refusal> {
+    use crate::access_store::PeerStanding;
+    use crate::refusal::{Code, Refusal};
+    match standing {
+        PeerStanding::Admitted => None,
+        PeerStanding::Cut => Some(Refusal {
+            reason: filament_cap::capability::REVOKED_REASON.to_string(),
+            ..Refusal::new(Code::Revoked, None)
+        }),
+        PeerStanding::Unknown => Some(Refusal {
+            reason: crate::access_store::STANDING_UNKNOWN.to_string(),
+            ..Refusal::new(Code::Busy, None)
+        }),
+    }
+}
+
 /// The rate-limited live-session re-check a request-shaped serving loop uses.
 ///
 /// A mount server answers one request at a time and has no ticker; asking the
@@ -210,6 +231,25 @@ impl RevokeRecheck {
 
 #[cfg(test)]
 mod tests {
+    /// A live session's standing ends it: a cut as revoked, a store not read
+    /// just now as busy with its own words (never "revoked"), an admitted
+    /// peer not at all.
+    #[test]
+    fn a_live_session_ends_on_every_refusing_standing_and_only_a_cut_is_revoked() {
+        use crate::access_store::PeerStanding;
+        use crate::refusal::Code;
+        assert!(super::standing_end(PeerStanding::Admitted).is_none());
+        let cut = super::standing_end(PeerStanding::Cut).expect("a cut ends the session");
+        assert_eq!((cut.code, cut.reason.as_str()), (Code::Revoked, filament_cap::capability::REVOKED_REASON));
+        let unknown = super::standing_end(PeerStanding::Unknown).expect("an unread store ends it (fail closed)");
+        assert_eq!(unknown.code, Code::Busy);
+        assert_eq!(unknown.reason, crate::access_store::STANDING_UNKNOWN);
+        assert!(!unknown.reason.contains("revoked"));
+        for s in [PeerStanding::Admitted, PeerStanding::Cut, PeerStanding::Unknown] {
+            assert_eq!(super::standing_end(s).is_some(), s.refuses(), "{s:?}: ends exactly when the standing refuses");
+        }
+    }
+
     use super::*;
 
     /// The gate scripts (l2-revoke, mount-revoke, invite-expiry) grep these.

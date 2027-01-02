@@ -104,4 +104,11 @@ fn a_loopback_forward_whose_shell_grant_ended_is_refused_as_that_end() {
     let rev = Engine::new(&revoked, &local, &world, until + 1);
     assert_eq!(rev.decide("dvps", "pop", &lo), (false, Reason::Expose), "a revoked grant is not an end");
     assert_eq!(rev.ended_at("dvps", "pop", &lo), None);
+    assert!(!rev.ended_by_revoke("dvps", "pop", &lo), "its own end had passed: the revoke ended nothing live");
+    // "End now" on a live grant: the refusal says the owner ended it (agent
+    // demo 2027-01-01: it said "shell not granted", as if there never was one).
+    let live = Engine::new(&revoked, &local, &world, until - 1);
+    assert!(!live.decide("dvps", "pop", &Ask::Use(Verb::Shell)).0);
+    assert!(live.ended_by_revoke("dvps", "pop", &Ask::Use(Verb::Shell)), "a live grant its owner ended");
+    assert!(!before.ended_by_revoke("dvps", "pop", &Ask::Use(Verb::Shell)), "an allow ended nothing");
 }

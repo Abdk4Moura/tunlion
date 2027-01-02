@@ -135,6 +135,32 @@ jobs:
           KD_DEBUG: "1"
         run: bash cli/tests/known-device-gates.sh
 
+      # The browser app end to end against this commit's CLI: a temporary
+      # access shell (echo ok, uname -a), the code single use, files both
+      # ways checked by sha256, diagnostics sent by default and silent once
+      # the Devices toggle turns them off, the browser's own STUN next to a TURN-only server
+      # config, and a reload mid-shell that settles while the host lets go.
+      # A loopback TURN relay is the only ICE server the relay advertises.
+      - name: Install coturn for the browser end-to-end gate
+        if: ${{ !cancelled() }}
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" coturn
+          sudo systemctl stop coturn >/dev/null 2>&1 || true
+      - name: Browser end to end (shell, transfer, telemetry, ICE, reload)
+        if: ${{ !cancelled() }}
+        env:
+          TUNLION_TEST_VENV: python3
+          BE_OUT: ${{ runner.temp }}/browser-e2e
+        run: node frontend/tests/browser-e2e.spec.cjs
+
+      - name: Browser end-to-end evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-e2e
+          path: ${{ runner.temp }}/browser-e2e
+          if-no-files-found: ignore
+
       - name: Temporary access E1 evidence
         if: always()
         uses: actions/upload-artifact@v4

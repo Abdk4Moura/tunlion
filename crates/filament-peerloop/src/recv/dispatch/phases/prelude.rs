@@ -202,6 +202,9 @@ impl RecvLoop<'_> {
             if cleanup.watchdog.take_wake() {
                 if let Some(m) = l3.as_ref() {
                     m.check_overlay();
+                    // Sleep and wake: the exit routes and the physical
+                    // interface tunlion's own sockets are bound to, now.
+                    m.reconcile_routes().await;
                 }
             }
             #[cfg(feature = "sim")]

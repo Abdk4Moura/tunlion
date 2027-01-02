@@ -1,0 +1,61 @@
+{
+ "count": 6,
+ "items": [
+  {
+   "kind": "groupmake",
+   "name": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+   "note": "queued 2 min ago",
+   "queued_by": "051bb814db53f599010a216f51a43b4a67db7c7d4b772574b67170156377a598",
+   "queued_by_name": "mac",
+   "sentence": "Make the group media",
+   "summary": "make group 5e1f0c2a9b7d4e8f6a3c1b0d2e4f6a8c named media"
+  },
+  {
+   "kind": "tag",
+   "name": "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b",
+   "note": "queued 2 min ago",
+   "queued_by": "051bb814db53f599010a216f51a43b4a67db7c7d4b772574b67170156377a598",
+   "queued_by_name": "mac",
+   "sentence": "Put pixel in group 5e1f0c2a",
+   "summary": "tag 756a8ed0 in group 5e1f0c2a9b7d4e8f6a3c1b0d2e4f6a8c"
+  },
+  {
+   "kind": "tag",
+   "name": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+   "note": "queued 2 min ago",
+   "queued_by": "051bb814db53f599010a216f51a43b4a67db7c7d4b772574b67170156377a598",
+   "queued_by_name": "mac",
+   "sentence": "Put pixel in group 3a9578e1",
+   "summary": "tag 756a8ed0 in group 3a9578e11039b04977cad9ce46bc7aa8"
+  },
+  {
+   "kind": "untag",
+   "name": "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d",
+   "note": "queued 2 min ago",
+   "queued_by": "051bb814db53f599010a216f51a43b4a67db7c7d4b772574b67170156377a598",
+   "queued_by_name": "mac",
+   "sentence": "Take build-1 out of group 28ee98a5",
+   "summary": "untag e467ca70 from group 28ee98a5d8e08cb4de2ff6f409440c5f"
+  },
+  {
+   "kind": "grouprename",
+   "name": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+   "note": "queued 2 min ago",
+   "queued_by": "051bb814db53f599010a216f51a43b4a67db7c7d4b772574b67170156377a598",
+   "queued_by_name": "mac",
+   "sentence": "Rename group 28ee98a5 to hosts",
+   "summary": "rename group 28ee98a5d8e08cb4de2ff6f409440c5f to hosts"
+  },
+  {
+   "kind": "grant",
+   "name": "6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f",
+   "note": "queued 2 min ago",
+   "queued_by": "051bb814db53f599010a216f51a43b4a67db7c7d4b772574b67170156377a598",
+   "queued_by_name": "mac",
+   "sentence": "Let sam open a shell on build-1, until you remove it",
+   "summary": "grant sam shell on build-1 (until revoked)"
+  }
+ ],
+ "needs_review": false,
+ "ok": true
+}

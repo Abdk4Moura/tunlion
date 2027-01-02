@@ -17,7 +17,7 @@ networking layer, the CLI, and any UI all depend on this and nothing else.
 | Method | Path                | Returns |
 |--------|---------------------|---------|
 | GET    | `/api/config`       | `{ signaling: "socketio"\|"firebase", iceServers: RTCIceServer[], firebase: object\|null, chunkSize: number }` |
-| GET    | `/api/room`         | `{ room: string }` — stable default room derived from caller IP |
+| GET    | `/api/room`         | `{ room: string }`: stable default room derived from caller IP |
 | GET    | `/api/health`       | `{ ok: true }`, process liveness only (never consults Redis) |
 | GET    | `/health`           | readiness for monitors: 200 `{ ok: true, redis: "up"\|"not-configured" }`, 503 `{ ok: false, redis: "down" }` when the configured Redis does not answer a PING. An explicit route, never the SPA fallback |
 | GET    | `/` and `/rooms/:id`| the SPA (`index.html`) |
@@ -29,30 +29,30 @@ Firebase mode mirrors these exact events client-side via Firestore.
 
 Two servers implement this section: the Flask relay (`backend/signaling.py`)
 and its Cloudflare Durable Object port (`edge/signal`, the failover duplicate,
-see `docs/cf-signaling.md`). `backend/conformance` runs one wire-level suite
+see `docs/operations/cf-signaling.md`). `backend/conformance` runs one wire-level suite
 against both; a change here lands in both, with a conformance test.
 
 **client → server**
 - `join`   `{ room, name }`
-- `signal` `{ to, data }`  — relay `data` to peer whose id == `to`
+- `signal` `{ to, data }`: relay `data` to peer whose id == `to`
 - `leave`  `{}`
-- `subscribe` `{ channels: [sha256hex] }` — C12: raise known-device presence
-  channels. A channel id is `sha256("filament-pair:" + secret)` — the server
+- `subscribe` `{ channels: [sha256hex] }`: C12: raise known-device presence
+  channels. A channel id is `sha256("filament-pair:" + secret)`: the server
   never sees a secret, only meeting points. Re-send on every reconnect (a
   fresh sid loses its subscriptions). Implemented by the CLI AND the browser
-  (`lib/devices.js`): acknowledgement is mutual by construction — presence
+  (`lib/devices.js`): acknowledgement is mutual by construction, presence
   only lights up when both holders raise the same channel.
-- `sync` `{ v:1, room, name, uid, channels: [sha256hex] }` — C30: the
+- `sync` `{ v:1, room, name, uid, channels: [sha256hex] }`: C30: the
   convergent session's ONE idempotent emit, carrying the client's full
   desired session state. The server ensures membership (join flow only if
   the room changed), unions subscriptions, refreshes the lease, and replies
   with its digest `{ v:1, ok, room, channels, lease }` BOTH as the socket.io
   ack and as a `synced` event (the Rust client consumes events only). The
   old events above remain the fast path; clients re-sync whenever desired ≠
-  confirmed or confirmed is stale (30 s) — no single emit is load-bearing.
+  confirmed or confirmed is stale (30 s): no single emit is load-bearing.
   Phase 2: the digest also carries `peers` (welcome-shaped roster of the
-  caller's room, excluding self, sorted by sid, capped 32; only on ok:true)
-  — clients reconcile it so missed peer-joined/left self-correct.
+  caller's room, excluding self, sorted by sid, capped 32; only on ok:true):
+  clients reconcile it so missed peer-joined/left self-correct.
 
   **This reconciliation carries a TRANSPORT-RECOVERY obligation it was not
   designed for. Read this before changing its cadence or its adopt path.**
@@ -62,7 +62,7 @@ against both; a change here lands in both, with a conformance test.
   `fetch_config` network round trip, and on failure `main.rs` logs it and the
   loop moves on. `expired_direct` has already reaped the pending, so the
   trigger is consumed and no successor exists. What actually recovers the
-  transfer at that point is roster re-adoption — a mechanism added to fix a
+  transfer at that point is roster re-adoption, a mechanism added to fix a
   *signaling* defect (a client discarding this digest roster), never tuned,
   measured or documented as transport recovery.
 
@@ -83,13 +83,13 @@ against both; a change here lands in both, with a conformance test.
   peer known only via `channel` unless the digest's `channel_peers` reaches
   the adopt path. Both gaps are load-bearing, not incidental.
 - DataChannel control `{ type:"state", v:1, transfers:{id:bytes}, trusted,
-  away }` — C30 phase 3, sent every ~10 s per open link by both ends.
+  away }`: C30 phase 3, sent every ~10 s per open link by both ends.
   Receivers correct divergence: re-offer (resume) a "complete" transfer the
   peer holds short; re-prove once on trusted:false; clear away-marks on any
-  state ping (frozen peers can't ping). Additive — unknown types ignored.
+  state ping (frozen peers can't ping). Additive, unknown types ignored.
 
 **server → client**
-- `welcome`     `{ id, peers: [{ id, name }] }` — your id + who's already here.
+- `welcome`     `{ id, peers: [{ id, name }] }`: your id + who's already here.
   `id` is mandatory. The Flask relay always emits the Socket.IO sid at
   `backend/signaling.py:391`, and the Firebase adapter always emits its local
   id at `frontend/src/lib/signaling.js:161`; there is no supported welcome
@@ -101,21 +101,21 @@ against both; a change here lands in both, with a conformance test.
 - `peer-joined` `{ id, name }`
 - `peer-left`   `{ id }`
 - `signal`      `{ from, data }`
-- `known-peer`  `{ id, name, uid, channel }` — C12: a fellow subscriber of
+- `known-peer`  `{ id, name, uid, channel }`: C12: a fellow subscriber of
   `channel` is online (sent to BOTH sides, regardless of rooms). Signals to
-  that sid relay normally — links form room-lessly.
+  that sid relay normally: links form room-lessly.
 - `known-peer-left` `{ id, channel }`
 
 Convention: the **newer** peer always initiates the WebRTC offer.
 
 ### Rooms / discovery (REST)
-- `GET /api/room` → `{ room, network: "ipv4"|"ipv6"|"raw", scope: "auto" }` —
+- `GET /api/room` → `{ room, network: "ipv4"|"ipv6"|"raw", scope: "auto" }`,
   the **auto** room: everyone on the same network lands here automatically
   ("people near you"). IPv6 is grouped by /64 prefix, IPv4 by public address.
-- `GET /api/room/code` → `{ code, room, scope: "code" }` — a short human code to
+- `GET /api/room/code` → `{ code, room, scope: "code" }`: a short human code to
   pair **across** networks (different WiFi / mobile data).
 
-## UI contract — `useTunlion()`
+## UI contract: `useTunlion()`
 
 The UI imports `useTunlion()` and renders from its return value. It must not
 touch the socket, Firestore, or RTCPeerConnection directly.
@@ -181,7 +181,7 @@ touch the socket, Firestore, or RTCPeerConnection directly.
 - A `send` transfer is `offered` until the peer accepts, then `transferring` → `complete`, or `declined`.
 - `paused` = the link dropped mid-transfer but it CAN resume (the sender still
   holds the file / the receiver still holds the partial bytes). It resumes
-  automatically on re-pair — show a frozen progress bar + "resumes on
+  automatically on re-pair: show a frozen progress bar + "resumes on
   reconnect"; allow **clear** to abandon it.
 
 ### Signaling additions for resume
@@ -231,60 +231,60 @@ touch the socket, Firestore, or RTCPeerConnection directly.
 - Names are human labels, not identities: duplicates are allowed; ownership
   and pairing are keyed by the token/uid (and pairing secrets), not the name.
 
-### Part A — `peer.route` (the privacy/trust signal)
+### Part A: `peer.route` (the privacy/trust signal)
 Once a peer connects, `route` tells you the **physical path** ICE chose:
-- `"local"` — host↔host, straight across the LAN; **bytes never hit the internet**.
-- `"direct"` — peer-to-peer over the internet (NAT-traversed, no relay).
-- `"relayed"` — falling back through a TURN relay.
+- `"local"`: host↔host, straight across the LAN; **bytes never hit the internet**.
+- `"direct"`: peer-to-peer over the internet (NAT-traversed, no relay).
+- `"relayed"`: falling back through a TURN relay.
 Surface it on the peer tile (e.g. a small badge: `⟶ local` / `⟶ direct` / `⟶ relayed`).
 
-### Declared absences — `brb` / `back` (C21)
+### Declared absences: `brb` / `back` (C21)
 Control messages over the DataChannel (additive; unknown types are ignored):
-- `{ type: "brb", ttl: 120 }` — "I'm stepping away; hold the line for ttl
+- `{ type: "brb", ttl: 120 }`: "I'm stepping away; hold the line for ttl
   seconds." The browser broadcasts it on `visibilitychange → hidden` (a
   mobile file picker hides the whole tab). Receivers extend their disconnect
   grace / rejoin window to the declared ttl (capped 300 s) and suppress
   failure-path messaging.
-- `{ type: "back" }` — absence over; any other traffic implies it too.
+- `{ type: "back" }`: absence over; any other traffic implies it too.
 Waits become *informed*: longer when promised, shorter (45 s default) when a
 peer vanishes without a word.
 
-### Known devices — `pair-keep` / `pair-proof` (C12/C20)
+### Known devices: `pair-keep` / `pair-proof` (C12/C20)
 Control messages over the DataChannel; the browser implements both sides
 (`lib/devices.js`), mirroring the CLI byte-for-byte:
-- `{ type: "pair-keep", secret }` — "remember me." Sent by a `--remember`
+- `{ type: "pair-keep", secret }`: "remember me." Sent by a `--remember`
   sender after connect. The receiver persists `{name, secret}` (browser:
   localStorage `filament-known-devices`) and immediately `subscribe`s the
-  derived channel — from then on either side coming online finds the other
+  derived channel: from then on either side coming online finds the other
   through `known-peer`, no rooms, no codes. Acknowledgement is MUTUAL:
   a stored-but-unreciprocated secret does nothing (one-sided waving was the
   iPad↔CLI reconnect failure observed live 2026-06-07).
-- `{ type: "pair-proof", mac }` — trust, asserted per link.
+- `{ type: "pair-proof", mac }`: trust, asserted per link.
   `mac = HMAC-SHA256(secret, "filament-proof2:{proverUid}|{loUid}|{hiUid}|{loFp}|{hiFp}")`
   where uids and the two DTLS `a=fingerprint:` values (trimmed, uppercased)
   are sorted lexicographically. Binding to fingerprints means a channel
-  MITM'd by anyone — including the signaling server — fails verification.
+  MITM'd by anyone, including the signaling server, fails verification.
   Both sides prove; each verifies against every stored secret. Cross-impl
   parity is pinned by test vectors (cli `proof_matches_browser`, gate 16).
-- `{ type: "pair-keep-ack", ok }` — C27: the HUMAN's answer to pair-keep.
+- `{ type: "pair-keep-ack", ok }`: C27: the HUMAN's answer to pair-keep.
   Remembering is a trust grant, so the browser asks (consent banner) instead
   of auto-storing; the CLI answers from its `--remember` flag. On `ok:false`
-  the offering sender DISCARDS its stored half ("declined to be remembered")
-  — a kept-but-unreciprocated secret is exactly the one-sided dead weight
+  the offering sender DISCARDS its stored half ("declined to be remembered"):
+  a kept-but-unreciprocated secret is exactly the one-sided dead weight
   C12 cured. Silence (old clients) keeps legacy sender-stores behavior.
-- `{ type: "pair-proof-ack", ok }` — C27: the verifier's verdict on a proof.
-  `ok:false` means "never met you" — the prover drops its expectation for
+- `{ type: "pair-proof-ack", ok }`: C27: the verifier's verdict on a proof.
+  `ok:false` means "never met you": the prover drops its expectation for
   that link and tells the user to re-pair, instead of forever claiming an
   acquaintance the other side has no memory of.
 
 #### The `tunlion pair` ceremony
 A dedicated pairing-only flow (`tunlion pair [code] [--name X]`) that runs the
-`pair-keep`/`pair-keep-ack` exchange and exits — no file moves. One side mints a
+`pair-keep`/`pair-keep-ack` exchange and exits: no file moves. One side mints a
 one-time code (the **creator**); the other **claims** it. On connect exactly one
 fresh 64-hex secret crosses the link, by a single rule layered on the line-50
 WebRTC convention:
 - the **creator** sends `{type:"pair-keep", secret}` the moment the peer is
-  ready — it is always the one that hands the secret over;
+  ready: it is always the one that hands the secret over;
 - the **claimer** waits **3 s** and only then hands over ITS secret as a
   fallback, because browsers (and legacy peers) never initiate the keep. So a
   CLI↔CLI pair settles on the creator's secret; a browser-creator pair settles
@@ -292,12 +292,12 @@ WebRTC convention:
 Consent is mutual per C27: the browser asks (banner); a running `tunlion pair`
 IS consent and acks `{type:"pair-keep-ack", ok:true}` automatically. On `ok`
 both sides store `{name, secret}` (CLI: `devices.json`; browser: localStorage
-`filament-known-devices`) and subscribe the derived channel — "mutually
+`filament-known-devices`) and subscribe the derived channel: "mutually
 remembered". `--name` sets the local petname (a local alias; the secret is the
 identity).
 
 #### Storing a received secret never re-keys an existing device
-A secret that arrives over the wire (`pair-keep`, `pair-intro`) is stored as
+A secret that arrives over the wire (`pair-keep`) is stored as
 a NEW record. If its proposed name is taken, the name is suffixed (`laptop-2`);
 a secret that some record already holds is refused. The device store refuses
 any write that would replace an existing record's secret (or pin a different
@@ -310,10 +310,8 @@ the secret.
 - `pair-keep` is honoured only from the peer whose code ceremony (SPAKE2)
   confirmed in this receive, on the link that ceremony covers (see
   "One code, one link" below), and only with `--remember`.
-- `pair-intro` is honoured only from a link that resolved to one of our
-  records by pair-proof (`verified_name`), and only if that record was paired
-  directly: a record created by `pair-intro` carries `introducedBy` and may not
-  vouch in turn.
+- `pair-intro` (a secret introduced by a third device) is not accepted: a
+  device's own devices meet through the mesh, and anyone else pairs by code.
 - The interactive `tunlion up` console no longer pairs in-session (it ran a v1
   code and handed a secret over a DataChannel the signaling server could MITM);
   it points at `tunlion add <device>` / `tunlion join <code>`.
@@ -411,7 +409,7 @@ fleet verification until both ends upgrade; direct-QUIC links are unaffected.
 ### Link protocol version
 
 Two builds link only when they run the same link protocol, on every path:
-direct QUIC (ALPN `filament-direct/2`, one value offered and accepted) and
+direct QUIC (ALPN `filament-direct/<N>` for the one protocol number `LINK_PROTOCOL`, now 5, one value offered and accepted; a transport-offer states the same number as `"v"`) and
 WebRTC (the channel key exchange, `filament_pair::channel::VERSION` 2, one
 value accepted). There is no compatibility mode (owner decision 2026-12-24:
 the fleet is migrated, not mixed). A peer of another version is refused at the
@@ -432,6 +430,22 @@ pairing key exchange; update both devices, then pair again".
 Direct QUIC is an authenticated transport, not discovery or trust bootstrap.
 Its key is derived from the mutually remembered pair secret. The signaling relay
 may carry direct candidates, but it never supplies that secret.
+
+A signaled race's tags (`filament-direct/5`) are bound to the two devices:
+the dialer writes `HMAC(tkey, km || "|dialer|" || len16(d) || d || len16(a)
+|| a)` and the acceptor answers with the same over `"|acceptor|"`, where `d`
+is the dialer's install uid and `a` the acceptor's, each end naming itself
+and the peer as the role election does. When both ends' transport-offers
+carried a `"nonce"` (a fresh random value per attempt, hex), both tags then
+add `"|n|" || len16(dn) || dn || len16(an) || an`, the dialer's and the
+acceptor's attempt nonces, so a connection from an earlier attempt of either
+end never authenticates for a later one; when either offer carried none (a
+one-shot command), neither end adds it. A daemon receives every direct dial
+on one UDP port (`direct-port`, 47822 by default) and hands a connection to
+the attempt whose key and pair of uids produced the tag, so a sibling's dial
+under the shared fleet secret never lands on another sibling's attempt. The
+transport-offer may carry `"port_fixed": true` when its candidates' port is
+that fixed port (not a fallback); receivers ignore it otherwise.
 
 - An unknown peer, including a one-time code pairing, has no shared secret before
   the connection. WebRTC therefore carries the PAKE ceremony and its DTLS-bound
@@ -622,7 +636,7 @@ same lost-message class as the ceremony frames above, fixed the same way:
   the browser's non-acknowledging path, bounded loss, with mutants including
   send-once, ack-to-old and no-promise), until step 4 deletes this exchange.
   `proofs/identity_expose_model.py` checks the delivery that replaces it (the
-  signed `Enrol` and `Pair` objects of docs/design-access.md).
+  signed `Enrol` and `Pair` objects of docs/design/access.md).
 
 ### Post-PAKE promotion is make-before-break (`path-promote`)
 
@@ -684,20 +698,20 @@ the opaque relay like `direct`; stripping it only selects the old behaviour.
 
 ### One-time pairing (#11)
 `generateCode()` mints a **speakable, single-use** code (`clever-lynx-63`; or
-pass a custom keyword — collisions are rejected). Say it aloud; the other side
+pass a custom keyword: collisions are rejected). Say it aloud; the other side
 claims it via `pairWithCode()`. The claim is **atomic and additive**: the code
 burns on first use, the claimer joins the *creator's current room*
-(`roomScope === "pair"` on the claimer), and the creator never moves — nearby
+(`roomScope === "pair"` on the claimer), and the creator never moves, nearby
 detection stays intact. To add another person, mint another code. A second
 claim, or an eavesdropper after the fact, gets `invalid`. Unclaimed codes
 evaporate after 10 minutes.
 
-### Part B — discovery modes
+### Part B: discovery modes
 - `roomScope === "auto"` → "people near you"; show the `network` and that it's automatic.
 - `roomScope === "code"` → show the big `roomCode` to read aloud; offer "back to nearby" (`useAutoRoom`).
 - Provide a "pair with code" entry (calls `pairWithCode`) and a "create code" button (`generateCode`).
 
-### Part C — `localHelper`
+### Part C: `localHelper`
 When `localHelper.available`, optionally show its `peers` as "found on your LAN
 (offline)". It's a presence hint from the native helper; absent by default.
 
@@ -720,7 +734,7 @@ them). What a client must honour on the link and on the network:
   the `b=` TXT string of `_tunlion._udp.local`. They carry no name, key or
   stable id. A recognized beacon is an address hint only.
 - **The lan listener** (UDP 47821 by default) is the direct-QUIC endpoint of
-  `direct.rs` (ALPN `filament-direct/2` only; exporter MAC over the pair
+  `direct.rs` (ALPN `filament-direct/5` only; exporter MAC over the pair
   secret). On a primary link, data frames and the control frame that ends a
   stream ride a second, lower-priority unidirectional stream. There is no
   one-stream mode: a build of `filament-direct/1` offers no ALPN in common and
@@ -744,10 +758,9 @@ them). What a client must honour on the link and on the network:
 
 ## Relationship frames
 
-Wire-visible pieces of the relationship model designed in
-`docs/design-relationship-ux.md`. Only what crosses a link or a signaling
-socket is here; the state model, the verbs and their prompts are not wire and
-live in that document.
+Wire-visible pieces of the relationship model. Only what crosses a link or a
+signaling socket is here; the state model, the verbs and their prompts are not
+wire.
 
 ### One-shot verb codes (`serve <verb>` / `<verb> <code>`)
 
@@ -812,11 +825,11 @@ Promoting a session to a remembered relationship. This extends the existing
 `pair-keep` / `pair-keep-ack` control messages (see *Known devices*); v:1
 messages keep their present behaviour exactly.
 
-- `{ type:"pair-keep", v:2, offer_id, secret, name }` — the offer. `offer_id` is
+- `{ type:"pair-keep", v:2, offer_id, secret, name }`: the offer. `offer_id` is
   a fresh 16-hex nonce. `name` is the OFFERER's proposed display name for
   itself; it is a suggestion, never authoritative, and the receiver's petname
   stays local (C12: names are local aliases for secrets).
-- `{ type:"pair-keep-ack", v:2, offer_id, ok }` — the answer. It MUST echo the
+- `{ type:"pair-keep-ack", v:2, offer_id, ok }`: the answer. It MUST echo the
   `offer_id` it answers. An ack whose `offer_id` matches no outstanding offer is
   ignored. A v:1 ack (no `offer_id`) answers the single most recent outstanding
   offer, which is the legacy behaviour.
@@ -837,7 +850,7 @@ Invariants:
   findable and mutually authenticated. It authorizes nothing. A receiver that
   infers any capability from having been remembered is non-conformant.
 
-### `pass` — a Grant to a person key with a device budget
+### `pass`: a Grant to a person key with a device budget
 
 A pass is a widening op in the capability ledger, governed by exactly the L5
 rules that govern `Grant`, plus two restrictions of its own.
@@ -862,7 +875,7 @@ Pass { id, author: key, subject: person_key,
   leaf.
 - **The device budget.** Each distinct `device_pub` appearing in a live `Accept`
   that names this pass consumes one slot. An `Accept` that would take the count
-  past `devices` is refused at ingest, with reason `budget` — distinct from
+  past `devices` is refused at ingest, with reason `budget`: distinct from
   `denied` and from `paused`, because the remedy is "the grantor raises the
   count", not "ask again".
 - **The card is a carrier, not an authority.** The card handed to a person
@@ -1063,7 +1076,7 @@ stream kinds are refused, never misinterpreted.
 Every daemon access decision (shell, exec, ssh-sign, folders and mount, files
 and sync, forwards, installing an advertised route) is one question to the
 access engine (`tunlion-access`) over the verified objects this device holds
-(docs/design-access.md sections 3, 17 and 18). The daemon's adapter is
+(docs/design/access.md sections 3, 17 and 18). The daemon's adapter is
 `filament_peerloop::access_gate`. The peer is named only by the device key its
 link authenticated; a user id is never a device key. No capability file, grant
 set, pair secret, launch flag or setting allows anything. A device with no
@@ -1362,10 +1375,10 @@ the peer's verified device identity, and checks the requested action
 against it (`ceiling_covers_action`). Anything outside the ceiling needs
 an explicit grant exactly as before.
 
-## Access model (design for, not yet implemented)
+## Access model
 
-**Status: DESIGN FOR. Nothing below is implemented.** It is normative for the
-implementation PRs in `docs/design-access.md` (section 19), which also has the
+**Status: implemented** (`crates/tunlion-access`). It was written as the design for the
+implementation PRs in `docs/design/access.md` (section 19), which also has the
 user flows and formats. The Python reference model `proofs/access_model.py`
 (a required Proof step) states the same rules; the Rust engine must reproduce
 `proofs/access_vectors.json`. When it lands it **retires**, with no
@@ -1390,7 +1403,7 @@ device's local settings or switches.
   creates that key with `owner add --passkey` (no key argument) in the Secure
   Enclave behind Touch ID, and the assertion it produces verifies like any
   passkey's: the hosted origin and the presence flags are a convention the CLI
-  writes, not an attestation (docs/design-access.md section 4). A key held on a
+  writes, not an attestation (docs/design/access.md section 4). A key held on a
   device counts for nothing while that device is cut, at any rank: a rank-1
   freeze of the primary suspends its key until its rank-2 counter-freeze of
   the freezing key's device ends that freeze. The genesis is always the
@@ -1539,7 +1552,7 @@ device's local settings or switches.
   already allowed. Expiry 24 h (1 h for shell) from when that request was
   made; a re-ask replaces it and restarts the clock; rate-limited. Routing,
   the one-touch card, the owner override, lockdown, withdraw and the temporary
-  guest's end are in "Requests: one model" below.
+  guest's end are in "Requests: two kinds today, one model to come" below.
 - A13 **Gossip and history.** Every device passes on every object it accepts.
   Each device's history is a hash chain whose head is gossiped; a rewrite below
   a held head is reported to every device that can confirm owner actions. Only
@@ -1566,12 +1579,36 @@ device's local settings or switches.
   `proofs/fleet_automesh_model.py` (mutants `one-sided`, `sweep-named-only`,
   `self-lapsed-refuses`).
 
-## Requests: one model, routing and the request's life
+## Requests: two kinds today, one model to come
 
-One request model serves the CLI, the window, the popover, the browser and the
-phone; a client differs only in how it waits, and a refusal creates the same
-signed request everywhere: who asks, for what (shell, files, folders), which
-device, how long, and a note.
+Two kinds of request exist in this release. Both are listed by `tunlion
+requests` (and shown in the window and the tray) and answered with `requests
+approve|deny <id>`; the id picks the kind.
+
+- **Signed requests** (`Request` objects, the model this section describes):
+  filed today for the use of another device's network or exit node (route
+  asks, `signed_requests::file_route_ask`). Who asks, for what, which device,
+  how long and a note are signed by the asker and gossiped like every object.
+  The id is the request's hash, a hex prefix of at least 8 digits. Approving
+  grants exactly what was asked; `--for` picks a length the card offers.
+  `--allow` picks nothing here, so `requests approve <id> --allow <cap>` on a
+  signed request is refused with a usage error rather than ignored.
+- **Consent asks** (the target daemon's consent store, `requests.json`,
+  `list-pending`; filed by `cli/src/access_ask.rs` when a refused `shell` or
+  `exec` asks from the menu or with `--request`). They are not signed objects
+  and live only on the target daemon. The id is 1 to 20 decimal digits.
+  `--allow` names the capability granted (it must match the ask; the daemon
+  checks) and `--for` the window. The routing, the one touch and the owner
+  override below do not apply to them.
+
+`requests approve|deny <id>` takes the signed request when the id has a signed
+id's shape and a held signed request matches it, else the consent ask
+(`signed_requests::answers_signed`, the one function that decides it). After
+this release the consent asks move to signed requests and the consent store
+is deleted: then one model serves the CLI, the window, the popover, the browser
+and the phone, a client differs only in how it waits, and a refusal creates
+the same signed request everywhere. Until then the rules below are the signed
+requests'.
 
 - **Routing picks the shortest path to yes; tunlion chooses, never the asker.**
   (a) When the asker can authorize right there, the target owner's primary key
@@ -1595,6 +1632,22 @@ device, how long, and a note.
 - **Owner override.** The owner approves from anywhere for the owner's own
   devices and so overrides the local person; other people's devices decide for
   themselves. A local decline closes that request, and a re-ask is a new card.
+- **The use of a device's network is asked like any access.** A device that
+  wants another device's network (a subnet the router reaches) or wants it as
+  its exit node asks with the same signed request: its grant is the route grant
+  from the asker on the router, with exactly the asked prefix, and the card
+  says "phone asks to use studio's network 192.168.1.0/24" or "phone asks to
+  use studio as exit node". Only the owner approves it, from any device with
+  owner proof; the router's own device key never does, since what a router says
+  it reaches proves nothing (it may decline). An exit ask (`0.0.0.0/0` or
+  `::/0`) is approved only at rank 2 or more (a passkey, Touch ID or the
+  recovery phrase): an answer signed with the owner key held in a file counts
+  for nothing, that key is never an exit's one touch, and the approve question
+  defaults to no. A route ask lives 24 hours, and lockdown refuses it with no
+  card. Its answer becomes the router's route grant only while the request is
+  accepted by it, decided from the set of signed objects in any order. Model:
+  REQ-ROUTER and REQ-EXIT (mutants `router-key-grants`, `exit-rank1-grants`,
+  `exit-one-touch-primary`).
 - **Lockdown** is the target's own state and is checked before any route. For a
   request it refuses the request verbs that are not files: shell and folders get
   no card, while files are allowed, and an answer made meanwhile is recorded and
@@ -1790,7 +1843,7 @@ command that mentions one now carries the LIVE endpoint state:
 - The daemon reconciles `expose.json` on a short tick even where there is no
   unix control socket (Windows), so `expose` is verified on every platform.
 
-## `filament-peerloop::l3` — the overlay library (embedding)
+## `filament-peerloop::l3`: the overlay library (embedding)
 
 The CLI daemon is now a caller of this library, not the owner of a second copy.
 Enable Cargo feature `l3` (it implies `mesh`). The public API is:

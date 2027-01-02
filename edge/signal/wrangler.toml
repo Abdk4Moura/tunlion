@@ -1,4 +1,4 @@
-# Cloudflare duplicate of the tunlion signaling backend (see docs/cf-signaling.md).
+# Cloudflare duplicate of the tunlion signaling backend (see docs/operations/cf-signaling.md).
 #
 # One script, two roles chosen by ORIGIN_URL:
 #   unset -> a complete signaling backend (REST in the Worker, sockets in SignalHub)
@@ -15,7 +15,7 @@ compatibility_date = "2025-09-01"
 workers_dev = false
 
 # Production is NOT deployed from this file by default: routes are added by
-# the owner at cutover (docs/cf-signaling.md, "Putting it in front").
+# the owner at cutover (docs/operations/cf-signaling.md, "Putting it in front").
 [vars]
 ROUTER_MODE = "auto"
 FIL_PING_INTERVAL = "25"
@@ -70,7 +70,7 @@ durable_objects.bindings = [
 ]
 
 # Router in front of a throwaway origin, for the failover drill (see
-# docs/cf-signaling.md). The route, ORIGIN_URL and KV id below were throwaway
+# docs/operations/cf-signaling.md). The route, ORIGIN_URL and KV id below were throwaway
 # resources, deleted after the 2026-10-28 drill; recreate before reuse. Same zone as
 # production (autumated.com) on purpose: a same-zone subrequest keeps the
 # client's CF-Connecting-IP, which the origin's rate limits and /api/room need.

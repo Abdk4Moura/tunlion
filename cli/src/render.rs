@@ -292,6 +292,30 @@ mod wording {
         "⚠ on relay, no direct path · still end-to-end encrypted"
     }
 
+    pub(super) fn ping_relay_warn_caused() -> &'static str {
+        "⚠ on relay · still end-to-end encrypted"
+    }
+
+    pub(super) fn relay_cause_line(shown: &str, cause: &filament_peerloop::relay_cause::RelayCause) -> String {
+        let peer = shown;
+        let (ip, port) = (cause.addr.ip(), cause.addr.port());
+        let heard = if cause.on_interface {
+            format!("{peer} has a public address ({ip}) but did not answer direct connections on UDP {port}, so the link uses the relay.")
+        } else {
+            format!("{peer} did not answer direct connections at its public address {ip} on UDP {port}, so the link uses the relay.")
+        };
+        let advice = match (cause.port_fixed, cause.on_interface) {
+            (true, true) => format!("{peer} may be blocking incoming UDP: open UDP port {port} in its firewall."),
+            (true, false) => format!(
+                "A NAT or firewall in front of {peer} may be dropping incoming UDP; if you manage it, let UDP port {port} through to {peer}."
+            ),
+            (false, _) => format!(
+                "That port is not {peer}'s fixed direct port (it may be in use there by another program), so no firewall rule covers it; `tunlion doctor` on {peer} says which port it uses."
+            ),
+        };
+        format!("{heard} {advice}")
+    }
+
     pub(super) fn roaming_pin_rejected(retries: Option<u64>) -> String {
         let left = retries
             .map(|n| format!(" {n} tries left before the key locks."))
@@ -340,6 +364,36 @@ mod wording {
 
     pub(super) fn utun_helper_installed(binary: &str, owner: u32, socket: &str) -> String {
         format!("network helper installed: {binary}, serving uid {owner} on {socket}")
+    }
+
+    pub(super) fn overlay_service_installed(binary: &str, owner: &str, pipe: &str) -> String {
+        format!("overlay service installed: {binary} runs as SYSTEM, serving {owner} on {pipe}")
+    }
+
+    pub(super) fn overlay_service_not_installed(interactive: bool, install_cmd: &str) -> String {
+        format!(
+            "  {} overlay service not installed{}: the overlay stays userspace-only. To add it later: {install_cmd}",
+            crate::ui::paint(crate::ui::Tone::Dim, "·"),
+            if interactive { "" } else { " (non-interactive; pass --yes to ask for the administrator approval)" }
+        )
+    }
+
+    pub(super) fn overlay_service_offer_installed() -> String {
+        format!(
+            "  {} overlay service installed: the daemon gets a kernel overlay",
+            crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok())
+        )
+    }
+
+    pub(super) fn overlay_service_offer_failed(err: &anyhow::Error, install_cmd: &str) -> String {
+        format!(
+            "  {} overlay service not installed: {err:#}. The overlay stays userspace-only. To retry: {install_cmd}",
+            crate::ui::paint(crate::ui::Tone::Warn, "!")
+        )
+    }
+
+    pub(super) fn overlay_service_removing(service: &str, dir: &str) -> String {
+        format!("  Removing the overlay service asks for an administrator's approval, then stops and deletes the {service} service and {dir}.")
     }
 
     pub(super) fn utun_helper_dns_cleanup_failed(err: &anyhow::Error) -> String {
@@ -422,28 +476,8 @@ mod wording {
         }
     }
 
-    pub(super) fn membership_waiting_pair(a_name: &str, b_name: &str) -> String {
-        format!(
-            "  waiting for {} and {} to be online...",
-            crate::ui::paint(crate::ui::Tone::Bold, a_name),
-            crate::ui::paint(crate::ui::Tone::Bold, b_name)
-        )
-    }
 
-    pub(super) fn membership_vouched_to(dev_name: &str) -> String {
-        format!(
-            "  {} vouched to {}",
-            crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok()),
-            crate::ui::paint(crate::ui::Tone::Bold, dev_name)
-        )
-    }
 
-    pub(super) fn membership_vouch_done(a_name: &str, b_name: &str) -> String {
-        format!(
-            "  {} {a_name} and {b_name} now know each other (no codes needed)",
-            crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok())
-        )
-    }
 
     pub(super) fn service_installing(unit_path: &str) -> String {
         format!("tunlion: installing system service at {unit_path}")
@@ -463,9 +497,17 @@ mod wording {
         )
     }
 
-    pub(super) fn service_macos_ok() -> String {
+    #[allow(dead_code)] // macOS only
+    pub(super) fn stale_system_service_removing(target: &str, plist: &str) -> String {
         format!(
-            "  {} installed as a system service (autostart at boot)",
+            "  A root system service from an earlier `tunlion up --install --system` is installed ({plist}). Removing it runs, as root: launchctl bootout {target}, then deletes {plist}."
+        )
+    }
+
+    #[allow(dead_code)] // macOS only
+    pub(super) fn stale_system_service_removed() -> String {
+        format!(
+            "  {} removed the root system service",
             crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok())
         )
     }
@@ -825,6 +867,32 @@ pub(crate) fn wording_own_device_done(name: &str) -> String {
     format!("  done: {name} is one of your devices")
 }
 
+/// What `tunlion add` says before the code when the new device becomes one of
+/// the owner's own: one line, naming it when the owner did. `caps` is what the
+/// invitation allows (the default is files only).
+pub(crate) fn wording_own_device_intro(name: Option<&str>, caps: &[String]) -> String {
+    let who = match name {
+        Some(n) => format!("Adding {n} as one of your own devices."),
+        None => "Adding one of your own devices.".to_string(),
+    };
+    format!("  {who} It may {}.", crate::pair_cmd::plain_caps(caps))
+}
+
+/// Where the code goes, under it on the code screen.
+pub(crate) fn wording_code_where() -> &'static str {
+    "  On the other device: tunlion join, then enter this code. Keep this window open."
+}
+
+/// The code screen's last line: how long the code lasts, and the other way in
+/// (`not_both_here`: the file path, for a device that is not beside this one).
+pub(crate) fn wording_code_lifetime(not_both_here: bool) -> &'static str {
+    if not_both_here {
+        "  It works once, for 10 minutes. Not both here? tunlion add --via file"
+    } else {
+        "  It works once, for 10 minutes. The Tunlion app can scan it."
+    }
+}
+
 /// The owner said yes and the device has not yet stored its certificate.
 pub(crate) fn own_device_waiting(name: &str) {
     ui::say(&wording_own_device_waiting(name));
@@ -844,11 +912,21 @@ pub(crate) fn ping_header(peer: &crate::device_names::DeviceAddr, suffix: Option
     ui::say(&wording::ping_header(peer, suffix));
 }
 
-pub(crate) fn ping_relay_warn() {
-    ui::say(&format!(
-        "  {}",
-        ui::paint(ui::Tone::Warn, wording::ping_relay_warn())
-    ));
+pub(crate) fn ping_relay_warn(peer: &crate::device_names::DeviceAddr, cause: Option<&filament_peerloop::relay_cause::RelayCause>) {
+    match cause {
+        None => ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, wording::ping_relay_warn()))),
+        Some(c) => {
+            ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, wording::ping_relay_warn_caused())));
+            ui::say(&format!("  {}", ui::paint(ui::Tone::Dim, &wording::relay_cause_line(&peer.shown(), c))));
+        }
+    }
+}
+
+/// The one sentence that says why a link rides the relay although the other
+/// device has a public address (`filament_peerloop::relay_cause` decides
+/// when): the daemon's log line and `reach` both say it. Pure.
+pub(crate) fn relay_cause_line(peer: &crate::device_names::DeviceAddr, cause: &filament_peerloop::relay_cause::RelayCause) -> String {
+    wording::relay_cause_line(&peer.shown(), cause)
 }
 
 pub(crate) fn raw_out(s: &str) {
@@ -899,11 +977,31 @@ pub(crate) fn utun_helper_installed(binary: &str, owner: u32, socket: &str) {
     ui::say(&wording::utun_helper_installed(binary, owner, socket));
 }
 
+pub(crate) fn overlay_service_installed(binary: &str, owner: &str, pipe: &str) {
+    ui::say(&wording::overlay_service_installed(binary, owner, pipe));
+}
+
+pub(crate) fn overlay_service_not_installed(interactive: bool, install_cmd: &str) {
+    ui::say(&wording::overlay_service_not_installed(interactive, install_cmd));
+}
+
+pub(crate) fn overlay_service_offer_installed() {
+    ui::say(&wording::overlay_service_offer_installed());
+}
+
+pub(crate) fn overlay_service_offer_failed(err: &anyhow::Error, install_cmd: &str) {
+    ui::say(&wording::overlay_service_offer_failed(err, install_cmd));
+}
+
+pub(crate) fn overlay_service_removing(service: &str, dir: &str) {
+    ui::say(&wording::overlay_service_removing(service, dir));
+}
+
 pub(crate) fn utun_helper_dns_cleanup_failed(err: &anyhow::Error) {
     ui::say(&wording::utun_helper_dns_cleanup_failed(err));
 }
 
-pub(crate) fn utun_helper_warn_note(note: &str) {
+pub(crate) fn helper_warn_note(note: &str) {
     ui::say(&format!("  {} {note}", ui::paint(ui::Tone::Warn, "!")));
 }
 
@@ -958,17 +1056,8 @@ pub(crate) fn membership_depart_ack(owner_name: &str, acked: bool) {
     ui::say(&wording::membership_depart_ack(owner_name, acked));
 }
 
-pub(crate) fn membership_waiting_pair(a_name: &str, b_name: &str) {
-    ui::say(&wording::membership_waiting_pair(a_name, b_name));
-}
 
-pub(crate) fn membership_vouched_to(dev_name: &str) {
-    ui::say(&wording::membership_vouched_to(dev_name));
-}
 
-pub(crate) fn membership_vouch_done(a_name: &str, b_name: &str) {
-    ui::say(&wording::membership_vouch_done(a_name, b_name));
-}
 
 pub(crate) fn service_installing(unit_path: &str, am_root: bool) {
     ui::say(&wording::service_installing(unit_path));
@@ -1001,8 +1090,30 @@ pub(crate) fn service_sudoers_skipped() {
     ui::say("  (skipped the restart sudoers rule: visudo validation failed)");
 }
 
-pub(crate) fn service_macos_ok() {
-    ui::say(&wording::service_macos_ok());
+/// The refusal of `up --install --system` where the system tier is not
+/// needed (macOS). Returned as the error text, so it is not printed here.
+pub(crate) fn system_tier_not_needed() -> String {
+    "On macOS a system service is not needed: `tunlion up --install` installs the user service and offers the network helper, which gives it the kernel overlay.".to_string()
+}
+
+#[allow(dead_code)] // macOS only
+pub(crate) fn stale_system_service_removing(target: &str, plist: &str) {
+    ui::say(&wording::stale_system_service_removing(target, plist));
+}
+
+#[allow(dead_code)] // macOS only
+pub(crate) fn stale_system_service_removed() {
+    ui::say(&wording::stale_system_service_removed());
+}
+
+/// A stale root system service that was not removed: said, with what to
+/// run by hand, and the command goes on.
+#[allow(dead_code)] // macOS only
+pub(crate) fn stale_system_service_left(target: &str, plist: &str) {
+    ui::say(&format!(
+        "  {} a root system service from an earlier `tunlion up --install --system` is still installed. Remove it: sudo launchctl bootout {target}; sudo rm -f {plist}",
+        ui::paint(ui::Tone::Warn, "!")
+    ));
 }
 
 pub(crate) fn enrollment_loaded(caps: &str) {
@@ -1075,4 +1186,31 @@ pub(crate) fn folder_downloaded(path_label: &str, bytes: u64, sha_hex: &str) {
 
 pub(crate) fn folder_unmounted_note() {
     ui::say("  OS mount and device-name DNS integration are unavailable; this is not a mounted folder.");
+}
+
+#[cfg(test)]
+mod relay_cause_tests {
+    use filament_peerloop::relay_cause::RelayCause;
+
+    /// The sentence names the device, its public address and the one UDP
+    /// port to open there, with no one OS's firewall tool; behind a NAT it
+    /// does not tell anyone to open a port on the device itself; a port that
+    /// is not the peer's fixed one is never offered as a rule to add. No em
+    /// dash in user text.
+    #[test]
+    fn the_relay_cause_names_the_port_to_open() {
+        let fw = RelayCause { addr: "46.62.187.220:47822".parse().unwrap(), on_interface: true, port_fixed: true };
+        let line = super::relay_cause_line(&crate::device_names::DeviceAddr::new("build-1"), &fw);
+        assert!(line.contains("build-1 has a public address (46.62.187.220)"), "{line}");
+        assert!(line.contains("open UDP port 47822 in its firewall") && !line.contains("ufw"), "{line}");
+        let nat = RelayCause { addr: "102.89.84.102:47822".parse().unwrap(), on_interface: false, port_fixed: true };
+        let line2 = super::relay_cause_line(&crate::device_names::DeviceAddr::new("mac"), &nat);
+        assert!(line2.contains("NAT or firewall in front of mac") && !line2.contains("ufw"), "{line2}");
+        let random = RelayCause { addr: "46.62.187.220:39001".parse().unwrap(), on_interface: true, port_fixed: false };
+        let line3 = super::relay_cause_line(&crate::device_names::DeviceAddr::new("build-1"), &random);
+        assert!(!line3.contains("open UDP port") && line3.contains("not build-1's fixed direct port"), "{line3}");
+        for l in [line, line2, line3] {
+            assert!(!l.contains('\u{2014}') && !l.contains('\u{2013}'), "{l}");
+        }
+    }
 }

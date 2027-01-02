@@ -1,3 +1,4 @@
+use crate::link_manager::liveness::writable;
 use crate::adoption::AdoptSource;
 use crate::conn::{
     CodeAuthorityCache, CodeContinuation, Conn, DigestSurface, Presence, Promotion, Rung,
@@ -11,8 +12,8 @@ use crate::l2::{self, Mux};
 use crate::limits::MAX_ATTEMPTS;
 #[cfg(feature = "mesh")]
 use crate::mesh::{
-    accept_advertised, advertised_prefixes, host_overlay_mode, l3_mode_word, sanitize_host,
-    L3Mode, L3Status, OverlayPreference, RouteAcceptance, RoutePolicy, IFNAME,
+    accept_advertised, host_overlay_mode, l3_mode_word, sanitize_host,
+    L3Mode, L3Status, OverlayPreference, RouteAcceptance, IFNAME,
 };
 use crate::present::{Ask, Presentation};
 use crate::recv::ceremony::{Ceremony, Inbound as PakeInbound};
@@ -312,6 +313,27 @@ async fn recv_run(
     cleanup.watchdog = crate::recv::lifecycle::LoopWatchdog::with_stall(ports.env.loop_stall_secs)
         .with_exit(ports.env.stall_exit.clone());
     validate_expect_sha256(expect_sha256.as_deref())?;
+    // A daemon never serves state this build cannot read: it would run on a
+    // half-read identity and take every device it cannot place for a cut one.
+    if let Some(line) =
+        crate::access_store::state_refusal(&host.config_dir(), crate::access_store::StateCheck::Verified)
+    {
+        bail!("{line}");
+    }
+    // Removal forgets: records of devices the owner removed before this
+    // build forgot them on arrival are dropped once, at start.
+    if daemon {
+        let dir = host.config_dir();
+        if crate::access_store::PersistentAccessStore::exists(&dir) {
+            let forgot = crate::access_store::PersistentAccessStore::open_shared(&dir)
+                .and_then(|ps| crate::recv::store::DeviceStore::open(&dir).forget_all_removed(&ps, crate::access_store::now_utc_secs()));
+            match forgot {
+                Ok(0) => {}
+                Ok(n) => log.note(&format!("forgot {n} record(s) of removed devices")),
+                Err(e) => log.note(&format!("could not forget the records of removed devices: {e:#}")),
+            }
+        }
+    }
     let opened_flow = !daemon
         && ports.env.interactive_allowed
         && (code.is_none() || ports.env.interactive_requested);
@@ -522,7 +544,7 @@ async fn recv_run(
         // Fleet auto-mesh: one more meeting point, where devices certified by the
         // SAME owner key find each other with no pairwise pairing. Presence there
         // authorizes NOTHING; admission runs on the certificate. See cli/src/fleet.rs
-        // and docs/design-fleet-automesh.md. `subscription_order` keeps it inside
+        // and docs/design/fleet-automesh.md. `subscription_order` keeps it inside
         // the server's channel cap at any device count, after the device channels
         // that fit, so a paired device is announced on its own channel first.
         let fleet = if cfg!(feature = "fleet") {
@@ -562,7 +584,7 @@ async fn recv_run(
     let identity_nonces: HashMap<String, ([u8; 32], Instant, [u8; 32])> = HashMap::new();
     let recv_pending_direct: HashMap<
         String,
-        (Vec<String>, Option<String>, Option<String>, u8),
+        (Vec<String>, Option<String>, Option<String>),
     > = HashMap::new();
     // #161: first-offer hold start times per peer. On the typed-code path the
     // buffered offer is replayed at PAKE confirm, BEFORE DirectReady issues the
@@ -836,10 +858,31 @@ async fn recv_run(
         let (keys_host, keys_identity) = (host.clone(), ports.identity.clone());
         let keys: std::sync::Arc<dyn Fn() -> Vec<filament_transport::lan::LanKey> + Send + Sync> =
             std::sync::Arc::new(move || crate::lan_glue::keys(keys_host.as_ref(), keys_identity.fleet_rv()));
-        let opts = filament_transport::lan::Options { serve: true, skip: filament_transport::lan::skip(&transport_context), ..Default::default() };
+        let opts = filament_transport::lan::Options {
+            serve: true,
+            skip: filament_transport::lan::skip(&transport_context),
+            membership: filament_transport::lan::membership(&transport_context),
+            ..Default::default()
+        };
         match filament_transport::lan::LanService::start(&host.config_dir(), opts, keys, None, None, tx.clone()).await {
             Ok(svc) => conn.lan = Some(svc),
             Err(e) => log.say(&log.paint(Tone::Warn, &format!("  local discovery off: {e:#}"))),
+        }
+    }
+    // The daemon's one direct-QUIC socket, on the fixed port (`direct-port`),
+    // before any direct attempt so every attempt dials from it and advertises
+    // it. A one-shot command binds none and leaves the daemon's port alone.
+    if daemon && ports.env.direct_ok {
+        match filament_transport::direct::listener::start(&transport_context) {
+            Ok(None) => {}
+            Ok(Some(p)) => match filament_transport::direct::port::fallback_note(&p) {
+                Some(note) => log.say(&log.paint(Tone::Warn, &format!("  {note}"))),
+                None => log.note(&format!("tunlion: direct connections use UDP {}", p.port)),
+            },
+            Err(e) => log.say(&log.paint(
+                Tone::Warn,
+                &format!("  no fixed direct port ({e:#}); each direct connection uses its own UDP port"),
+            )),
         }
     }
     let lan_started = Instant::now();
@@ -847,6 +890,9 @@ async fn recv_run(
     // WARM-HOLD: load configured warm-peers at daemon startup
     if daemon {
         conn.load_warm_peers_config();
+        // Until the server's first digest says who is online, a request for
+        // a device waits for it instead of hearing "no link".
+        conn.await_first_presence(Instant::now());
     }
     // Signal listeners belong to the outer CLI adapter, active during startup
     // too. Cancellation is out of band from this invocation's event queue.
@@ -932,48 +978,14 @@ async fn recv_run(
                             }
                             let addr = m.my_addr().map(|a| a.to_string()).unwrap_or(cidr);
 
-                            // Subnet router: if this machine offers prefixes, make
-                            // the kernel actually carry them. Only in kernel-TUN
-                            // mode, because userspace has no kernel route to
-                            // forward FROM, and saying "routing" while forwarding
-                            // nothing is the failure this whole module is written
-                            // against.
-                            // Same reader the announce paths use, so what the
-                            // kernel is told to forward and what the wire
-                            // advertises cannot diverge.
-                            let advertised: Vec<String> = advertised_prefixes(
-                                host.settings_get_str("advertise-routes").as_deref(),
-                            );
-                            if !advertised.is_empty() {
-                                if m.is_userspace() {
-                                    log.say(&log.paint(
-                                        Tone::Warn,
-                                        &format!(
-                                            "  advertise-routes is set ({}) but L3 is in userspace mode; a subnet router needs the kernel TUN, so nothing is being carried",
-                                            advertised.join(", ")
-                                        ),
-                                    ));
-                                } else {
-                                    let snat = host.settings_get_bool("route-snat");
-                                    match ports.daemon.subnet_enable(IFNAME, &advertised, snat) {
-                                        Ok(_applied) => log.say(&format!(
-                                            "  {} carrying {} for peers{}",
-                                            log.paint(Tone::Ok, log.glyph_ok()),
-                                            advertised.join(", "),
-                                            if snat { " (masqueraded)" } else { "" }
-                                        )),
-                                        // LOUD, not swallowed: a router that cannot
-                                        // forward must not look like one that can.
-                                        Err(e) => log.say(&log.paint(
-                                            Tone::Err,
-                                            &format!(
-                                                "  cannot carry {}: {e}",
-                                                advertised.join(", ")
-                                            ),
-                                        )),
-                                    }
-                                }
-                            }
+                            // Subnet routes and exit nodes: what this device
+                            // serves follows the owner's grants and its own
+                            // networks, decided each tick (`l3_serve_rejudge`);
+                            // which exit node it uses is the `exit-node` setting.
+                            m.set_exit_pref(crate::mesh::route::ExitPref::parse(
+                                host.settings_get_str("exit-node").as_deref(),
+                            ))
+                            .await;
                             if m.is_userspace() {
                                 log.say(&format!(
                                     "  {} L3 overlay {} (userspace, zero privilege)",
@@ -1034,22 +1046,19 @@ async fn recv_run(
                                 ));
                             }
                             // This machine answers to its own name too, from
-                            // the one maker (device_name::my_name): the name
-                            // the owner signed for it, else its own name. Read
-                            // once here, at start, before the loop runs.
+                            // its one owner (device_name::this_device): the
+                            // name the owner signed for it, else its own
+                            // name. Read once here, at start, before the loop
+                            // runs.
                             if let Some((v6, v4_addr)) = m.identity_addrs() {
                                 let key = host.device_pubkey_bytes();
-                                let signed = key.and_then(|k| {
-                                    let ps = crate::access_store::PersistentAccessStore::open_shared(&host.config_dir()).ok()?;
-                                    crate::access_store::owner_given_names(ps.store(), Some(&k), ps.local_state(), host.now_secs())
-                                        .remove(&k)
-                                });
-                                let my_name = sanitize_host(&crate::device_name::my_name(
-                                    signed.as_deref(),
-                                    ports.env.config_name.as_deref(),
-                                    &host.hostname(),
-                                    key.as_ref(),
-                                ));
+                                let me = crate::device_name::this_device_at(
+                                    &host.config_dir(),
+                                    ports.env.config_name.clone(),
+                                    key,
+                                    host.now_secs(),
+                                );
+                                let my_name = sanitize_host(&me.name(&host.hostname()));
                                 // A name the mesh cannot serve takes the key suffix.
                                 let my_name = match key {
                                     Some(k) => crate::access_store::servable_name(&my_name, &k),
@@ -1522,7 +1531,7 @@ async fn recv_run(
     let mesh_backoff: HashMap<String, (Instant, u32)> = HashMap::new();
     let gossip_rate: HashMap<String, (Instant, u32)> = HashMap::new();
     let gossip_owed: HashMap<String, u32> = HashMap::new();
-    let gossip_sent_fp: HashMap<String, tunlion_objects::Hash> = HashMap::new();
+    let gossip_sent_fp: HashMap<String, (u64, tunlion_objects::Hash)> = HashMap::new();
     let gossip_last_fp: HashMap<String, tunlion_objects::Hash> = HashMap::new();
     let safety_probe_rate: HashMap<String, (Instant, u32)> = HashMap::new();
     let denied_history_rate: HashMap<[u8; 32], Instant> = HashMap::new();
@@ -1754,6 +1763,10 @@ async fn recv_run(
             #[cfg(feature = "mesh")]
             l3_rejudged: HashMap::new(),
             #[cfg(feature = "mesh")]
+            l3_claims: Default::default(),
+            #[cfg(feature = "mesh")]
+            l3_serve: Default::default(),
+            #[cfg(feature = "mesh")]
             l3_status,
             #[cfg(feature = "mesh")]
             l3_last_ready,
@@ -1923,7 +1936,7 @@ async fn broker_fleet_rendezvous(
                     && l.verified_name.as_deref() == Some(name.as_str()))
                 .then(|| l.transport.clone().map(|t| (pid.clone(), t)))
                 .flatten()
-                .filter(|(_, t)| t.is_alive())
+                .filter(|(_, t)| writable(t))
             })
         });
     match broker_link {

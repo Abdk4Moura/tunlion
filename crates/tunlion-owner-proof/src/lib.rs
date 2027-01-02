@@ -1,6 +1,6 @@
 //! Owner proof for tunlion, as pure functions over bytes.
 //!
-//! The design is `docs/design-access.md` section 4 and `CONTRACT.md` A2, A3
+//! The design is `docs/design/access.md` section 4 and `CONTRACT.md` A2, A3
 //! and A11. Owner proof signs an object's signed bytes
 //! (`tunlion_objects::Signed::signing_bytes`), one object or a batch:
 //!
@@ -127,11 +127,5 @@ impl Verifier for OwnerVerifier {
             Alg::Ed25519 => tunlion_objects::Ed25519.verify(key, message, signature),
             Alg::P256 => webauthn::verify_passkey(&self.rp, message, signature, &key.key, self.check).is_ok(),
         }
-    }
-
-    /// A touch without verification is a policy refusal, not a broken
-    /// signature: the same relying party, presence only.
-    fn integrity_only(&self) -> Option<Box<dyn Verifier + Send + Sync>> {
-        Some(Box::new(OwnerVerifier { rp: self.rp.clone(), check: webauthn::UserCheck::Presence }))
     }
 }

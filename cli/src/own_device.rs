@@ -1,4 +1,4 @@
-//! Your own devices (docs/design-access.md, section 1: "Adding one of your
+//! Your own devices (docs/design/access.md, section 1: "Adding one of your
 //! own devices asks for that proof once").
 //!
 //! Whose device it is, is the access store's answer: the owner-signed `Enrol`.

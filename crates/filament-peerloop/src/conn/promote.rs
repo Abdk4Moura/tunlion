@@ -1,3 +1,4 @@
+use crate::link_manager::liveness::carries;
 use super::direct::DirectReadyCheck;
 use super::{
     Conn, DROP_CLOSE_GRACE, DirectAdoption, DirectAuth, DirectIntent, DropReason,
@@ -23,10 +24,7 @@ use tokio::sync::oneshot;
 /// Promotion is now make-before-break (see `handoff`): the WebRTC link keeps
 /// serving, the transfer starts on it, and a direct link that wins its race
 /// takes over at a frame boundary through an explicit round trip. So the link
-/// is retained and must be announced, which is what this token is for. The one
-/// exception is a peer that does not advertise `handoff` (an older CLI, which
-/// tears its own side down at confirm): against it the promotion still
-/// replaces the link, exactly as before, and reports `Replaced`.
+/// is retained and must be announced, which is what this token is for.
 ///
 /// The `#[must_use]` is the point, and so is taking this by value in
 /// `rearm_channel_ready`: it keeps re-announcement unreachable from a `Normal`
@@ -40,10 +38,6 @@ use tokio::sync::oneshot;
               `rearm_channel_ready`, or explain in a comment why this command \
               does not need the retained link announced."]
 pub enum Promotion {
-    /// Only against a peer that does not run make-before-break (an older
-    /// CLI): the link was torn down at confirm, as that peer does on its own
-    /// side, and the direct link will announce itself.
-    Replaced,
     Retained,
 }
 
@@ -153,25 +147,13 @@ impl Conn {
         name: &str,
         secret: &str,
         role: PromoteRole,
-        peer_handoff: bool,
     ) -> Promotion {
-        self.start_direct_inner(pid, name, secret, DirectIntent::Promote)
+        self.start_direct_inner(pid, name, secret, DirectIntent::Promote, super::BuildRole::Start)
             .await;
         // An armed promotion is exactly an ephemeral pending: every early return
         // in start_direct_inner (direct off, browser peer, bind failure) leaves
         // none, and then there is nothing to hand off and nothing to track.
         let armed = self.direct_pending.get(pid).is_some_and(|p| p.ephemeral);
-        if armed && !peer_handoff {
-            // The peer is an older CLI (no `handoff` in its ceremony): it tears
-            // its own WebRTC link down at confirm and adopts direct QUIC the
-            // moment its race wins, and it would never answer `path-promote`.
-            // Keeping our side of a link it is closing, or gating frames on an
-            // answer it cannot give, only adds a stall. So do exactly what it
-            // does: replace the link now (the pending is registered, so the
-            // fallback reaper still has an attempt to expire).
-            self.retire_link(pid, DropReason::PeerGone);
-            return Promotion::Replaced;
-        }
         if armed {
             self.abandon_promotion(pid);
             let pending = self.direct_pending.get(pid);
@@ -246,7 +228,7 @@ impl Conn {
             .links
             .get(pid)
             .and_then(|l| l.transport.as_ref())
-            .is_some_and(|tr| !tr.is_dead());
+            .is_some_and(|tr| carries(tr));
         if !serving || !self.promote.entries.contains_key(pid) {
             self.promote_adopt_now(pid, t, route);
             return;
@@ -509,12 +491,8 @@ impl Conn {
         }
         st.handed = true;
         let verdict = self.adopt_direct(pid, t.clone(), route);
-        let tkey = match verdict {
-            DirectAdoption::Adopted { tkey, .. } => tkey,
-            _ => return,
-        };
-        if let Some(k) = tkey {
-            self.spawn_direct_workers(pid, &t, k);
+        if !matches!(verdict, DirectAdoption::Adopted { .. }) {
+            return;
         }
         self.log.debug(&format!(
             "tunlion: PROMOTED peer={pid} route={route}: the transfer moved to the direct link at a frame boundary"
@@ -640,7 +618,7 @@ impl Conn {
                 .links
                 .get(&pid)
                 .and_then(|l| l.transport.as_ref())
-                .is_some_and(|t| !t.is_dead());
+                .is_some_and(|t| carries(t));
             let Some(st) = self.promote.entries.get(&pid) else {
                 continue;
             };

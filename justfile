@@ -1,5 +1,5 @@
 # Local developer shortcuts (https://just.systems). Optional: every recipe is
-# a thin wrapper, so the scripts work without `just`. See docs/dev-fast-loop.md.
+# a thin wrapper, so the scripts work without `just`. See docs/contributing/dev-loop.md.
 
 default:
     @just --list

@@ -126,7 +126,12 @@ rtt=$(ping -c 5 -i 0.2 -q 127.0.0.1 | awk -F/ '/rtt|round-trip/ {print $5}')
 echo "## emulated path: ping RTT ${rtt} ms (asked ${RTT_MS})"
 # Counts, per config dir, the reads (a read-only open closed) and the
 # changes (a write closed, a file renamed into place) of each file while the
-# window runs (inotify: the daemons are not traced or slowed).
+# window runs (inotify: the daemons are not traced or slowed). Inotify names
+# no process, and every CLI command reads the store it runs on (the state
+# check, the device-name lookup), so the reads are also counted by who made
+# them (fanotify, which names the process): `:daemon-read` is the daemons'
+# (OPENS_DAEMONS, their pids), `:other-read` any other process's. A daemon
+# thread reports its process id.
 cat >"$WORK/opens.py" <<'PY'
 import ctypes, os, struct, sys, select, time, json
 libc = ctypes.CDLL(None, use_errno=True)
@@ -144,12 +149,61 @@ for d in dirs:
         if w >= 0: wd[w] = (d, sub)
 counts = {}
 dirty = set()
+daemons = {int(p) for p in os.environ.get("OPENS_DAEMONS", "").split()}
+fan = -1
+if daemons:
+    FAN_CLOSE_WRITE, FAN_CLOSE_NOWRITE, FAN_MODIFY, FAN_EVENT_ON_CHILD = 0x8, 0x10, 0x2, 0x08000000
+    FAN_CLOEXEC, FAN_NONBLOCK, FAN_CLASS_NOTIF, FAN_MARK_ADD, AT_FDCWD = 0x1, 0x2, 0x0, 0x1, -100
+    libc.fanotify_mark.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_uint64, ctypes.c_int, ctypes.c_char_p]
+    fan = libc.fanotify_init(FAN_CLOEXEC | FAN_NONBLOCK | FAN_CLASS_NOTIF, os.O_RDONLY | os.O_LARGEFILE)
+    if fan < 0:
+        sys.exit(f"opens.py: fanotify_init: {os.strerror(ctypes.get_errno())}")
+    fan_dirs = {}
+    for d in dirs:
+        for sub in ("access", ""):
+            p = os.path.realpath(os.path.join(d, sub) if sub else d)
+            if libc.fanotify_mark(fan, FAN_MARK_ADD, FAN_CLOSE_WRITE | FAN_CLOSE_NOWRITE | FAN_MODIFY | FAN_EVENT_ON_CHILD, AT_FDCWD, p.encode()) != 0:
+                sys.exit(f"opens.py: fanotify_mark {p}: {os.strerror(ctypes.get_errno())}")
+            fan_dirs[p] = os.path.basename(d) + ":" + (sub + "/" if sub else "")
+    fan_dirty = set()
+def fan_drain():
+    try:
+        data = os.read(fan, 65536)
+    except BlockingIOError:
+        return
+    i = 0
+    while i + 24 <= len(data):
+        ln, _, _, _, mask, efd, pid = struct.unpack_from("IBBHQii", data, i)
+        i += ln
+        if efd < 0: continue
+        try:
+            path = os.readlink(f"/proc/self/fd/{efd}")
+        finally:
+            os.close(efd)
+        parent, name = os.path.split(path)
+        if parent not in fan_dirs: continue
+        base = fan_dirs[parent] + name
+        who = (pid, base)
+        if mask & FAN_MODIFY:
+            fan_dirty.add(who)
+        # fanotify merges a process's queued events on one file: a write and
+        # its close can arrive as one event, with a read's close too. A close
+        # that wrote is a change (inotify counts those); a read-only close, or
+        # one opened for writing that wrote nothing, is that process's read.
+        wrote = bool(mask & FAN_CLOSE_WRITE) and who in fan_dirty
+        if wrote:
+            fan_dirty.discard(who)
+        if mask & FAN_CLOSE_NOWRITE or (mask & FAN_CLOSE_WRITE and not wrote):
+            key = base + (":daemon-read" if pid in daemons else ":other-read")
+            counts[key] = counts.get(key, 0) + 1
 end = time.monotonic() + secs
 while True:
     left = end - time.monotonic()
     if left <= 0 or stop: break
-    r, _, _ = select.select([fd], [], [], min(left, 0.2))
+    r, _, _ = select.select([fd] + ([fan] if fan >= 0 else []), [], [], min(left, 0.2))
     if not r: continue
+    if fan in r: fan_drain()
+    if fd not in r: continue
     try:
         data = os.read(fd, 65536)
     except BlockingIOError:
@@ -189,7 +243,7 @@ sync
 echo "## disk backlog after sync: $(dirty_kb) kB"
 # The reads are counted from before the last exec of the setup, so a change
 # it causes and the reads that follow it fall in the same count.
-python3 "$WORK/opens.py" "$((WINDOW_SECS + 3))" "$DA" "$WORK/m1" "$WORK/m2" >"$WORK/opens.json" &
+OPENS_DAEMONS="$O_PID $M1_PID $M2_PID" python3 "$WORK/opens.py" "$((WINDOW_SECS + 3))" "$DA" "$WORK/m1" "$WORK/m2" >"$WORK/opens.json" &
 opens_pid=$!
 # The links carry on over the slower path; one exec proves it before measuring.
 "${M1_ENV[@]}" "$BIN" --server "$SERVER" exec m2 -- true </dev/null >/dev/null 2>"$WORK/warm.err" \
@@ -220,16 +274,23 @@ fi
 echo "## opens at rest: $(cat "$WORK/opens.json")"
 # A read follows a change, never a poll: each file is read at most once per
 # change per holder of it in the window, so at rest it is not read at all.
+# The reads are the daemons' own (fanotify names the reader): the setup's
+# last exec runs in the window, and the command's own reads of the store it
+# runs on are not a daemon's.
 reads=$(python3 -c "
 import json,sys
 c=json.load(open(sys.argv[1]))
 out=[]
 for dev in sys.argv[2:]:
     for f in ('access/objects.log', 'devices.json'):
-        r=c.get(f'{dev}:{f}:read',0); w=c.get(f'{dev}:{f}:change',0)
+        r=c.get(f'{dev}:{f}:daemon-read',0); w=c.get(f'{dev}:{f}:change',0)
         # A change is read once by each holder of the store (the store lane's
         # writer and the shared reader), never more, and nothing unchanged is.
         if r > 2 * w: out.append(f'{dev}:{f} read {r}x for {w} change(s)')
+        # The attribution must see the daemons' reads at all: a changed access
+        # log that no daemon read means the count missed them, not a pass.
+        if f == 'access/objects.log' and w > 0 and r == 0:
+            out.append(f'{dev}:{f} changed {w}x but no daemon read was seen (NOT MEASURED: fanotify or OPENS_DAEMONS)')
 print('; '.join(out))" "$WORK/opens.json" owner m1 m2)
 if [ -z "$reads" ]; then
   ok "L2 reads: no daemon read its access log or devices.json more often than they changed in ${WINDOW_SECS}s at rest"
@@ -276,8 +337,16 @@ last = None
 while True:
     pids = set(daemons)
     for d in os.listdir("/proc"):
-        if d.isdigit() and b"tunlion" in (read(f"/proc/{d}/comm").encode()):
+        if not d.isdigit():
+            continue
+        # A tunlion command, or a daemon's child (a served command, before
+        # and after its exec).
+        if b"tunlion" in (read(f"/proc/{d}/comm").encode()):
             pids.add(d)
+        else:
+            st = read(f"/proc/{d}/stat").rsplit(")", 1)[-1].split()
+            if len(st) > 1 and st[1] in daemons:
+                pids.add(d)
     blocked = []
     for pid in pids:
         try: tids = os.listdir(f"/proc/{pid}/task")

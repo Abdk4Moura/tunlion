@@ -140,20 +140,6 @@ fn create_new_private_is_owner_only() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-#[test]
-fn restrict_open_file_tightens_a_loose_file() {
-    let d = mode_tmp("restrict");
-    let p = d.join("old.part");
-    let f = std::fs::File::create(&p).unwrap();
-    fs_at::set_mode_via_handle(&f, 0o666).unwrap();
-    restrict_open_file(&f).unwrap();
-    drop(f);
-    if let Some(m) = file_mode(&p) {
-        assert_eq!(m & 0o777, 0o600, "a resumed partial must end up 0600, got {m:o}");
-    }
-    let _ = std::fs::remove_dir_all(&d);
-}
-
 /// A finished receive gets the ordinary create mode back: 0644 under the
 /// process umask, never more than that and never executable.
 #[test]
@@ -669,26 +655,6 @@ fn shell_host_preserves_shell_argv_prefix() {
     assert_eq!(args[0], "bash");
     assert_eq!(args[1], "-c");
     assert_eq!(args[2], "echo x");
-}
-
-#[cfg(unix)]
-#[test]
-fn repairs_preexisting_world_readable_caps_store() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = std::env::temp_dir().join(format!("filament-perm-repair-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let caps = dir.join(crate::state_files::CAPS_FILE);
-    std::fs::write(&caps, "[]").unwrap();
-    std::fs::set_permissions(&caps, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(std::fs::metadata(&caps).unwrap().permissions().mode() & 0o777, 0o644);
-
-    let repaired = repair_sensitive_permissions_in(&dir).unwrap();
-
-    assert_eq!(repaired, 1);
-    assert_eq!(std::fs::metadata(&caps).unwrap().permissions().mode() & 0o777, 0o600);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// tunlion and filament can be installed side by side, so tunlion must

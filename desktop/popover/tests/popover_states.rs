@@ -7,7 +7,8 @@
 //! - a kind 2 card (the owner's) names the proof; a proof under way waits
 //!   with Cancel, a cancelled one says so, and an unavailable one is
 //!   disabled with the reason;
-//! - Ending soon offers Let it end and Extend 1 hour;
+//! - Ending soon offers Let it end, and Extend 1 hour only where the CLI
+//!   can move the end (not a code pairing's);
 //! - the empty and error states are the spec's sentences.
 //!
 //! One test in its own process: the testing platform is installed once.
@@ -145,6 +146,24 @@ fn the_popover_draws_the_specs_states() {
     assert_eq!(x.accessible_enabled(), Some(true));
     x.invoke_accessible_default_action();
     assert_eq!(*ext.borrow(), [0]);
+    assert!(by(&ui, &format!("Let it end: no more reminders for {title}"), AccessibleRole::Button).is_some());
+
+    // A code pairing's end: the CLI cannot move it (`extends_to` absent), so
+    // the row offers Let it end and no Extend, never a button the tray refuses.
+    let v: serde_json::Value = serde_json::from_str(pop::window::FIXTURE).unwrap();
+    let mut req = v["requests"].clone();
+    req["asks"] = serde_json::json!([]);
+    req["access_requests"] = serde_json::json!([]);
+    req["ending_soon"][0].as_object_mut().unwrap().remove("extends_to");
+    let rep: tunlion_desktop_common::api_types::RequestsReport = serde_json::from_value(req).unwrap();
+    let ui = pop::Popover::new().unwrap();
+    pop::fixture_state(v["me"].as_str().unwrap(), rep, None, None, v["now"].as_u64(), &ui);
+    ui.window().set_size(slint::LogicalSize::new(340.0, 1600.0));
+    ui.show().unwrap();
+    assert_eq!(ui.get_ending().row_count(), 1);
+    let title = ui.get_ending().row_data(0).unwrap().title.to_string();
+    assert!(!ui.get_ending().row_data(0).unwrap().extend);
+    assert!(by(&ui, &format!("Extend 1 hour: {title}"), AccessibleRole::Button).is_none(), "Extend drawn for an end the CLI cannot move");
     assert!(by(&ui, &format!("Let it end: no more reminders for {title}"), AccessibleRole::Button).is_some());
 
     // A kind 2 card: the owner's, its proof ready, then under way.

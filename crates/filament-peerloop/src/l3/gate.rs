@@ -109,6 +109,9 @@ struct State {
     relayed_gen: Option<u64>,
     /// The `access_gate::lockdown_generation` the view was built at.
     lockdown_gen: Option<u64>,
+    /// Who holds each v4 overlay address (`v4_owner`): a peer's v4 source
+    /// counts as its own only while its key holds it.
+    v4: super::v4_owner::Held,
     /// Flows a peer opened to us (admitted by a decision, not as the return of
     /// a flow we opened), with when they were last seen. Our replies put them
     /// in `ct` too, so under lockdown they are refused here first: lockdown
@@ -123,6 +126,21 @@ struct State {
 struct Admit {
     seen: u64,
     ask: Option<Key>,
+}
+
+/// The source addresses a peer's packets may carry: its addresses, less a
+/// v4 overlay address that another key holds or shares
+/// ([`super::v4_owner::Held::may_send_from`]). A key that derives another
+/// device's v4 address cannot send as that device. Pure.
+fn sources(peer: &Peer, held: &super::v4_owner::Held) -> Vec<IpAddr> {
+    peer.addrs
+        .iter()
+        .copied()
+        .filter(|a| match a {
+            IpAddr::V4(v4) if filament_overlay::prefix_contains_v4(v4) => held.may_send_from(*v4, peer.device_key.as_ref()),
+            _ => true,
+        })
+        .collect()
 }
 
 /// Whose flow a packet on link `pid` is: the peer device's (its proven key)
@@ -317,6 +335,7 @@ impl Gate {
                 no_route: 0,
                 relayed_gen: None,
                 lockdown_gen: None,
+                v4: Default::default(),
                 admitted: HashMap::new(),
             }),
         }
@@ -353,6 +372,17 @@ impl Gate {
             }
         }
         Self::invalidate(&mut st);
+    }
+
+    /// Who holds each v4 overlay address now. Returns what it replaced.
+    pub fn set_v4(&self, held: super::v4_owner::Held) -> super::v4_owner::Held {
+        let mut st = self.lock();
+        if st.v4 == held {
+            return held;
+        }
+        let before = std::mem::replace(&mut st.v4, held);
+        Self::invalidate(&mut st);
+        before
     }
 
     pub fn rename(&self, pid: &str, name: &str) {
@@ -446,7 +476,7 @@ impl Gate {
                     Err(Drop::Port)
                 }
                 Some(peer) => {
-                    let peer_addrs = peer.addrs.clone();
+                    let peer_addrs = sources(peer, &st.v4);
                     let peer_key = peer.device_key;
                     let owner = flow_owner(&st.peers, pid);
                     if st.view.is_none() {
@@ -539,7 +569,23 @@ impl Gate {
             };
             rx.insert(key, serde_json::json!({ "received": got, "delivered": wrote, "name": name }));
         }
-        serde_json::json!({ "drops": drops, "flows": st.ct.len(), "rx": rx, "no_route": st.no_route })
+        // Each key whose v4 overlay address another key holds, by key.
+        let name_of = |k: &[u8; 32]| st.peers.values().find(|p| p.device_key == Some(*k)).map(|p| p.name.clone());
+        let withheld: Vec<serde_json::Value> = st
+            .v4
+            .withheld()
+            .iter()
+            .map(|(addr, k, by)| {
+                serde_json::json!({
+                    "addr": addr.to_string(),
+                    "key": hex::encode(k),
+                    "device": name_of(k),
+                    "held_by": by.map(hex::encode),
+                    "held_by_device": by.as_ref().and_then(name_of),
+                })
+            })
+            .collect();
+        serde_json::json!({ "drops": drops, "flows": st.ct.len(), "rx": rx, "no_route": st.no_route, "v4_withheld": withheld })
     }
 }
 
@@ -963,6 +1009,73 @@ mod tests {
         let r = g.report();
         assert_eq!(r["drops"]["laptop"]["source"], 1);
         assert_eq!(r["drops"]["laptop"]["malformed"], 1);
+    }
+
+    /// A device admitted here only for a while (a pair with an end) claims
+    /// its v4 address only while that lasts. When the pair ends, a shared
+    /// address is the owner device's alone again (it answers `A`), the
+    /// status line goes, and the ledger forgets the key: a key that is no
+    /// longer admitted neither keeps a claim nor holds a ledger slot.
+    #[test]
+    fn an_ended_admission_stops_claiming_a_v4_address_and_leaves_the_ledger() {
+        use super::super::v4_owner::Ledger;
+        let mut m = Mesh::new();
+        let mut seen = std::collections::HashMap::new();
+        let (dev, guest) = (0u64..)
+            .find_map(|i| {
+                let mut k = [0u8; 32];
+                k[..8].copy_from_slice(&i.to_le_bytes());
+                k[31] = 0x77;
+                seen.insert(filament_overlay::addr_v4_from_pubkey(&k), k).map(|j| (j, k))
+            })
+            .unwrap();
+        m.owner(OObject::Enrol { device: dev, until: None, name: None });
+        m.here(OObject::Pair { subject: guest, until: Some(3000), introduced_by: None });
+        let host = |now_utc| HostAccess {
+            self_key: Some(m.me),
+            store: Some(Arc::new(m.store.clone())),
+            local: LocalState { last_heard: 2000, ..Default::default() },
+            now_utc,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = std::sync::Mutex::new(Ledger::load_blocking(Some(dir.path().join("v4-held.json"))));
+        ledger.lock().unwrap().saw_blocking(&guest);
+        ledger.lock().unwrap().saw_blocking(&dev);
+        let v4 = filament_overlay::addr_v4_from_pubkey(&dev);
+        let v6 = filament_overlay::addr_from_pubkey(&dev);
+        let held = super::super::held_now_blocking(&ledger, Some(m.me), &host(2900));
+        assert!(held.holds(v4, &dev), "the owner device outranks the guest");
+        assert!(!held.answers_a(v4, v6), "shared while the guest is admitted");
+        assert_eq!(held.withheld().len(), 1);
+        assert!(ledger.lock().unwrap().first(&guest).is_some());
+        let held = super::super::held_now_blocking(&ledger, Some(m.me), &host(3100));
+        assert!(held.answers_a(v4, v6), "the ended guest claims nothing: the owner device answers A");
+        assert!(held.withheld().is_empty(), "no status line for an ended guest");
+        assert_eq!(ledger.lock().unwrap().first(&guest), None, "the ended guest left the ledger");
+        let reread = Ledger::load_blocking(Some(dir.path().join("v4-held.json")));
+        assert_eq!(reread.first(&guest), None, "and the file says so");
+        assert!(reread.first(&dev).is_some());
+    }
+
+    /// A link whose key derives a v4 address another key holds cannot send
+    /// from it: a flow it opens from that address is refused at the source
+    /// source once the holder is known, and counted so.
+    #[test]
+    fn a_key_sharing_another_devices_v4_cannot_send_as_it() {
+        use super::super::v4_owner::{decide, Claim, Rank};
+        let mut m = Mesh::new();
+        let (_, mem) = gen_kp();
+        m.owner(OObject::Enrol { device: mem, until: None, name: None });
+        let g = m.gate(Some(false), mem);
+        assert!(g.inbound("pid1", &syn(22)), "nobody else claims it yet");
+        let IpAddr::V4(p4) = a(PEER4) else { unreachable!() };
+        g.set_v4(decide(&[
+            (p4, Claim { key: [9; 32], rank: Rank::Enrolled, first: Some(0) }),
+            (p4, Claim { key: mem, rank: Rank::Outside, first: Some(1) }),
+        ]));
+        assert!(!g.inbound("pid1", &build::tcp(a(PEER4), 40001, a(ME4), 22)), "another key holds it");
+        assert_eq!(g.report()["drops"]["laptop"]["source"], 1);
+        assert_eq!(g.report()["v4_withheld"][0]["device"], "laptop");
     }
 
     /// Two live links to one device (after a restart: the local-network link

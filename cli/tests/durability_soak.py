@@ -42,7 +42,7 @@ WHAT IT DOES NOT COVER
   - No NAT, TURN, or asymmetric routing. Everything is loopback on one Linux box.
   - No Windows<->Linux run. The PTY portability layer has its own tests, but a
     real Windows peer over a real network is still a manual matrix (documented in
-    docs/testing/durability-soak.md).
+    docs/contributing/testing/durability-soak.md).
   - It is not a 24h soak. It is bounded and repeatable; `--runs N` repeats it.
 
 Stdlib only. Linux only (pty, process groups, signal semantics). Usage:
@@ -50,7 +50,7 @@ Stdlib only. Linux only (pty, process groups, signal semantics). Usage:
   TUNLION_BIN=/path/to/tunlion python3 cli/tests/durability_soak.py \
       --stable-secs 150 --runs 2
 
-See docs/testing/durability-soak.md for artifacts and the manual matrix.
+See docs/contributing/testing/durability-soak.md for artifacts and the manual matrix.
 """
 
 from __future__ import annotations
@@ -792,15 +792,18 @@ class Run:
         self.cfg_b = self.dir / "cfg-b"
         self.cfg_a.mkdir()
         self.cfg_b.mkdir()
-        secret = secrets.token_hex(32)
-        (self.cfg_a / "devices.json").write_text(
-            json.dumps([{"name": "soak-b", "secret": secret}]) + "\n"
+        # One mesh, as a person makes it: soak-b is the owner's first device
+        # (setup), soak-a becomes one of its devices by the code ceremony, and
+        # the owner grants soak-a a shell on soak-b (cli/tests/lib/access.sh,
+        # the fixture every gate uses). A devices.json written by hand in the
+        # shape older releases read is refused since f29a2c868.
+        self.access_fixture(
+            f'env TUNLION_CONFIG_DIR="$B" "$BIN" setup --posture files --primary-device --name soak-b '
+            f'--phrase-out "$(access_phrase "$B")" --yes >"$WORK/setup-b.log" 2>&1 '
+            f'|| {{ cat "$WORK/setup-b.log"; exit 1; }}; '
+            f'env TUNLION_CONFIG_DIR="$A" "$BIN" set name soak-a >/dev/null 2>&1 || exit 1; '
+            f'access_allow "$B" "$A" shell'
         )
-        (self.cfg_b / "devices.json").write_text(
-            json.dumps([{"name": "soak-a", "secret": secret}]) + "\n"
-        )
-        # Same-owner fleet pair: a reciprocal pair secret, no invitation/cert
-        # ceremony. This is the existing shell-gates/exec-gates topology.
 
         self.daemon_a = Daemon(self, "a", self.cfg_a, self.dir / "drop-a")
         self.daemon_b = Daemon(self, "b", self.cfg_b, self.dir / "drop-b")
@@ -808,16 +811,46 @@ class Run:
         self.daemon_a.start()
         self.daemon_b.start()
 
-        # Grant both directions explicitly. This is offline local state; it does
-        # not require an owner identity and is exactly what shell-gates does.
-        self.run_cli(self.cfg_b, "b", ["grant", "soak-a", "shell"], timeout=30)
-        self.run_cli(self.cfg_a, "a", ["grant", "soak-b", "shell"], timeout=30)
-        for label, cfg, peer in (("a", self.cfg_a, "soak-b"), ("b", self.cfg_b, "soak-a")):
-            raw = (cfg / "devices.json").read_text()
-            if '"shell"' not in raw:
-                raise Failure(f"grant did not persist shell for {peer}: {raw}")
+        # The other direction: the owner grants itself a shell on soak-a. It is
+        # signed at soak-b and reaches soak-a over the link the daemons hold.
+        self.access_fixture(
+            'access_grant "$B" "$B" "$A" shell && '
+            f'access_store_reached "$B" "$A" 60 "{self.daemon_a.log_path}"'
+        )
         self.note("both directions granted shell")
         self.wait_warm_links()
+
+    def access_fixture(self, script: str, timeout: float = 240.0) -> None:
+        """Run `script` with cli/tests/lib/access.sh sourced, A and B the two
+        config dirs. Its output lands in the run dir; a nonzero exit fails."""
+        lib = ROOT / "cli" / "tests" / "lib" / "access.sh"
+        env = os.environ.copy()
+        env.update(
+            {
+                "BIN": str(self.bin),
+                "SERVER": self.server,
+                "WORK": str(self.dir),
+                "A": str(self.cfg_a),
+                "B": str(self.cfg_b),
+                "NO_COLOR": "1",
+                "TUNLION_DIRECT_LOOPBACK_ONLY": "1",
+            }
+        )
+        for key in ("TUNLION_CONFIG_DIR", "TUNLION_NAME"):
+            env.pop(key, None)
+        out = self.dir / "fixture.log"
+        self.note(f"fixture: {script}")
+        with out.open("ab") as fh:
+            cp = subprocess.run(
+                ["bash", "-c", f'source "{lib}"; {script}'],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=fh,
+                stderr=subprocess.STDOUT,
+                timeout=timeout,
+            )
+        if cp.returncode != 0:
+            raise Failure(f"fixture failed rc={cp.returncode}: {script}\n--- fixture.log ---\n{tail(out)}")
 
     def wait_warm_links(self, start_from: dict[str, int] | None = None) -> None:
         """Wait until each daemon holds a link, BEFORE any shell starts.
@@ -835,7 +868,12 @@ class Run:
         pairs = (("a", "soak-b", self.daemon_a), ("b", "soak-a", self.daemon_b))
 
         def wait_one(label: str, peer: str, d: Daemon) -> None:
-            pat = rf"warm-hold: (?:established connection to|skip) '{re.escape(peer)}'"
+            # A paired peer: the warm-hold line. A member of the same mesh is
+            # held by the fleet dial instead, and its link going Up says so.
+            pat = (
+                rf"warm-hold: (?:established connection to|skip) '{re.escape(peer)}'"
+                rf'|link verdict \S+ -> Up \(heartbeat\): pid=\S+ name="{re.escape(peer)}"'
+            )
             start = 0 if start_from is None else start_from.get(label, 0)
             m = wait_regex(d.log_path, pat, start=start, timeout=75, proc=d.proc)
             if not m:
@@ -888,8 +926,12 @@ class Run:
             )
         if not proc_alive(pid):
             raise Failure(f"{s.label}: remote shell pid {pid} is not alive on this host")
+        # The link is named by the peer's name, or, for a member of the same
+        # mesh, by its device key name (the first 20 hex of its key).
+        peer_cfg = {"soak-a": self.cfg_a, "soak-b": self.cfg_b}[s.peer]
+        key_name = (peer_cfg / "overlay.ed25519").read_bytes()[-32:].hex()[:20]
         warm = re.search(
-            rf"reusing warm link to '{re.escape(s.peer)}'",
+            rf"reusing warm link to '(?:{re.escape(s.peer)}|{key_name})'",
             s.text_from(0),
         )
         if not warm:
@@ -1204,8 +1246,10 @@ class Run:
         self.note("drop: restarting initiator daemon A cleanly to clear one-shot links")
         self.daemon_a.stop(grace=10, kill_group=True)
         self.daemon_a.force_restart_setup()
-        self.daemon_a.start()
+        # Mark the logs before A starts: the fresh link can come Up before
+        # start() returns, and a mark taken after it would skip that line.
         d_before = self.daemon_snapshot()
+        self.daemon_a.start()
         self.wait_warm_links(start_from=d_before)
         state_drop = f"sd{secrets.token_hex(4)}"
         s_drop = self.new_shell("drop-a-to-b", self.cfg_a, "soak-a", "soak-b")

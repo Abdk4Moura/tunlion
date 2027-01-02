@@ -15,7 +15,7 @@
 #   L1  `tunlion logs -f | head -2` exits within 5 s of head exiting
 #   P1  SOCKS CONNECT to a port on bravo's localhost that bravo did not share
 #       gets REP 0x02 (not allowed by ruleset) within 5 s. It used to hang.
-#       docs/design-access.md section 3 rule 6: LAN-like reach covers the
+#       docs/design/access.md section 3 rule 6: LAN-like reach covers the
 #       overlay address and all interfaces, never localhost; a service bound
 #       only to 127.0.0.1 or ::1 is reached only when explicitly shared.
 #   P1b SOCKS CONNECT from a device bravo knows (paired by code) but that is

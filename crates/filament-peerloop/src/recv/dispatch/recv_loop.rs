@@ -77,7 +77,7 @@ pub(super) struct CodeClaim {
     pub(super) recv_code_path: bool,
     pub(super) recv_pake_template: Option<(String, String)>,
     pub(super) identity_nonces: HashMap<String, ([u8; 32], Instant, [u8; 32])>,
-    pub(super) recv_pending_direct: HashMap<String, (Vec<String>, Option<String>, Option<String>, u8)>,
+    pub(super) recv_pending_direct: HashMap<String, (Vec<String>, Option<String>, Option<String>)>,
     pub(super) recv_identity_hold: HashMap<String, Instant>,
     pub(super) recv_identity_resent: HashMap<String, Instant>,
     pub(super) recv_pake_done: bool,
@@ -192,15 +192,14 @@ impl AccessSyncWaiter {
         }
     }
 
-    /// A link that cannot carry the change now ends its wait: Down or gone (no
-    /// link is Down), or Dialing (no transport: a member whose daemon stopped
-    /// is redialled, never answered). That member learns the change when it
-    /// reconnects (gossip), and is reported so. Proving, Up and Suspect links
-    /// hold a transport and are still waited on. No timer: the verdict decides.
+    /// A link that cannot carry the change now ends its wait
+    /// ([`crate::conn::access_sync_carries`], the same answer that chose the
+    /// links told): Down or gone (no link is Down), or Dialing. That member
+    /// learns the change when it reconnects (gossip), and is reported so. No
+    /// timer: the verdict decides.
     pub(super) fn note_verdicts(&mut self, verdict: impl Fn(&str) -> filament_proto::link_liveness::Liveness) {
         use filament_proto::link_liveness::Liveness;
-        let ended = |v: Liveness| !v.usable_for_continuity() || matches!(v, Liveness::Dialing);
-        let gone: Vec<String> = self.pending.keys().filter(|p| ended(verdict(p))).cloned().collect();
+        let gone: Vec<String> = self.pending.keys().filter(|p| !crate::conn::access_sync_carries(verdict(p))).cloned().collect();
         for pid in gone {
             if let Some(key) = self.pending.remove(&pid) {
                 self.lost.push(key);
@@ -222,6 +221,48 @@ impl AccessSyncWaiter {
 mod access_sync_proving_tests {
     use super::*;
     use filament_proto::link_liveness::Liveness;
+
+    /// Every keyed link an access-sync is asked with is accounted for: told
+    /// and waited on, waited on for its proof, or ended (its member is told
+    /// on reconnect, and only then named so). A long-held link that went
+    /// Suspect (a few beats unanswered) or back to Proving still holds its
+    /// transport, and the waiter waits on such links, but the sync did not
+    /// tell them: the owner's `remove` named dovm among the devices that
+    /// "will get the change when they reconnect", and dovm held it seconds
+    /// later over the same link.
+    #[tokio::test]
+    async fn every_keyed_link_is_told_proving_or_ended() {
+        let (sock, _peer) = crate::control::ControlStream::pair().await.unwrap();
+        let mut w = AccessSyncWaiter {
+            req: Req { kind: crate::control::ReqKind::AccessSync, sock },
+            pending: Default::default(),
+            confirmed: Vec::new(),
+            lost: Vec::new(),
+            closed: 0,
+            proving: Default::default(),
+            covered_early: Default::default(),
+        };
+        let states = [Liveness::Dialing, Liveness::Proving, Liveness::Up { rtt_ms: 3 }, Liveness::Suspect, Liveness::Down];
+        for (i, v) in states.into_iter().enumerate() {
+            let told = crate::conn::access_sync_carries(v);
+            let expected = matches!(v, Liveness::Up { .. } | Liveness::Suspect | Liveness::Proving);
+            assert_eq!(told, expected, "{v:?}: a link holding its transport is told; one without is not");
+            if told {
+                w.pending.insert(format!("p{i}"), [i as u8; 32]);
+            }
+        }
+        // The waiter, asked about the same verdicts, waits on every link told.
+        w.note_verdicts(|p| states[p[1..].parse::<usize>().unwrap()]);
+        assert!(w.lost.is_empty(), "a told link's wait ended on the verdict that told it: {:?}", w.lost);
+        assert_eq!(w.pending.len(), 3);
+        // Past the proof window a Suspect or Proving link is no longer
+        // waited for as proving: only telling it accounts for it.
+        let at = Instant::now();
+        let now = at + crate::conn::PROOF_IN_FLIGHT + Duration::from_secs(60);
+        for v in [Liveness::Suspect, Liveness::Proving] {
+            assert!(crate::conn::proving_until(true, v, true, true, Some(at), now).is_none(), "{v:?}");
+        }
+    }
 
     /// The CI case (2ca529010): the owner's link to bravo was open, Dialing,
     /// keyless, 106 ms before its proof. access-sync waits for it, and for a
@@ -329,8 +370,9 @@ pub(super) struct StoreReads {
     pub(super) gossip_rate: HashMap<String, (Instant, u32)>,
     /// Replies each link is owed: one per gossip message sent to it.
     pub(super) gossip_owed: HashMap<String, u32>,
-    /// The unasked fingerprint last sent to each link since it last spoke.
-    pub(super) gossip_sent_fp: HashMap<String, tunlion_objects::Hash>,
+    /// The unasked fingerprint last sent to each link since it last spoke,
+    /// with the transport it went on.
+    pub(super) gossip_sent_fp: HashMap<String, (u64, tunlion_objects::Hash)>,
     /// The last gossip fingerprint each link sent: a changed one is new state.
     pub(super) gossip_last_fp: HashMap<String, tunlion_objects::Hash>,
     pub(super) safety_probe_rate: HashMap<String, (Instant, u32)>,
@@ -389,6 +431,16 @@ pub(super) struct MeshState {
     /// when it announced (`l3_rejudge`).
     #[cfg(feature = "mesh")]
     pub(super) l3_rejudged: HashMap<String, u64>,
+    /// Each verified peer's advertised prefixes and the last decision about
+    /// them, judged again whenever the grants or this device's own networks
+    /// change, and once for any claim no decision has seen
+    /// (`l3_route_rejudge`).
+    #[cfg(feature = "mesh")]
+    pub(super) l3_claims: crate::mesh::route::RouteBook<dyn filament_transport::net::Transport>,
+    /// What this device serves as a router and when that was last decided
+    /// (`l3_serve_rejudge`).
+    #[cfg(feature = "mesh")]
+    pub(super) l3_serve: ServeState,
     #[cfg(feature = "mesh")]
     pub(super) l3_status: L3Status,
     /// The last ready status, so a repaired endpoint restores its mode and
@@ -403,6 +455,17 @@ pub(super) struct MeshState {
     pub(super) last_expose_tick: Instant,
     /// The WireGuard key exchange, both roles (`wg_exchange`).
     pub(super) wg: crate::wg_exchange::Exchange<quinn::Connection>,
+}
+
+/// The router side of subnet routes: the prefixes this device forwards now,
+/// and when the decision last ran.
+#[cfg(feature = "mesh")]
+#[derive(Default)]
+pub(super) struct ServeState {
+    pub(super) routes: Vec<String>,
+    pub(super) judged: Option<Instant>,
+    /// A grant names this device the router but it cannot forward; said once.
+    pub(super) said_cannot: bool,
 }
 
 /// The periodic phases' clocks and the jobs they started off the loop.

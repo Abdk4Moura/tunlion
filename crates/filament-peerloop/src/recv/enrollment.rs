@@ -27,7 +27,7 @@ use crate::recv::store::{
 use anyhow::{bail, Result};
 use base64::Engine;
 use filament_cap::ephemeral::{
-    EnrollmentPayload, EnrollmentPrincipal, EnrollmentState, Invitation,
+    EnrollmentPayload, EnrollmentState, Invitation,
 };
 use filament_id::{now_secs, DeviceCert, IntroScope};
 use serde_json::{json, Value};
@@ -91,7 +91,7 @@ impl EnrollmentService {
         }
 
         // ONE READER: the compact invitation payload only.
-        let ak = {
+        let inv = {
             let Some(v2_b64) = v.get("auth_key_v2").and_then(|x| x.as_str()) else {
                 self.deny(&t, "enrollment denied").await;
                 return;
@@ -101,7 +101,7 @@ impl EnrollmentService {
                 return;
             };
             match Invitation::from_payload(&bytes) {
-                Some(inv) => EnrollmentPrincipal::Compact(inv),
+                Some(inv) => inv,
                 None => {
                     self.deny(&t, "enrollment denied").await;
                     return;
@@ -130,43 +130,30 @@ impl EnrollmentService {
                 return;
             }
         };
-        let _ak = match &ak {
-            EnrollmentPrincipal::Compact(inv) => {
-                if !inv.verify_against_owner(&owner_pub) {
-                    self.log
-                        .debug("enroll request join-key rejected (fingerprint or signature)");
-                    self.deny(&t, "enrollment denied").await;
-                    return;
-                }
-                if now_secs() >= inv.expires {
-                    self.log.debug("enroll request join-key expired");
-                    self.deny(&t, "enrollment denied").await;
-                    return;
-                }
-                // Refuse a withdrawn invitation at the first message, so the
-                // joiner hears why without a challenge round. This is the
-                // early answer only; the response handler re-checks under the
-                // use-file lock, which is the decision.
-                if self
-                    .store
-                    .invitation_withdrawn(&hex::encode(inv.enroll_pub), now_secs())
-                    == Ok(true)
-                {
-                    self.log.debug("enroll request refused: invitation withdrawn");
-                    self.deny(&t, InvitationRefusal::Withdrawn.wire_reason()).await;
-                    return;
-                }
-                inv.to_auth_key(&owner_pub)
-            }
-            EnrollmentPrincipal::Legacy(ak) => {
-                if ak.verify_against_owner(&owner_pub, &verifier_pub).is_err() {
-                    self.log.debug("enroll request legacy join-key rejected");
-                    self.deny(&t, "enrollment denied").await;
-                    return;
-                }
-                ak.clone()
-            }
-        };
+        if !inv.verify_against_owner(&owner_pub) {
+            self.log
+                .debug("enroll request join-key rejected (fingerprint or signature)");
+            self.deny(&t, "enrollment denied").await;
+            return;
+        }
+        if now_secs() >= inv.expires {
+            self.log.debug("enroll request join-key expired");
+            self.deny(&t, "enrollment denied").await;
+            return;
+        }
+        // Refuse a withdrawn invitation at the first message, so the
+        // joiner hears why without a challenge round. This is the
+        // early answer only; the response handler re-checks under the
+        // use-file lock, which is the decision.
+        if self
+            .store
+            .invitation_withdrawn(&hex::encode(inv.enroll_pub), now_secs())
+            == Ok(true)
+        {
+            self.log.debug("enroll request refused: invitation withdrawn");
+            self.deny(&t, InvitationRefusal::Withdrawn.wire_reason()).await;
+            return;
+        }
 
         let nonce = match self
             .runtime
@@ -240,13 +227,11 @@ impl EnrollmentService {
 
         match payload.verify(&owner_pub, &nonce, &verifier_pub) {
             Ok((enroll_pub, device_pub, ak)) => {
-                if conn.is_peer_cut(&device_pub) {
-                    self.log.debug(&format!(
-                        "enroll response refused: device {pid} is cut in access store"
-                    ));
-                    self.deny(&t, "this device is frozen or removed; enrollment denied")
-                        .await;
-                    conn.cut_link(&pid, None);
+                let standing = conn.peer_standing(&device_pub);
+                if standing.refuses() {
+                    self.log.debug(&format!("enroll response refused: device {pid}: {standing}"));
+                    self.deny(&t, &enroll_refusal(standing)).await;
+                    conn.cut_link(&pid, Some((&device_pub, "")));
                     return;
                 }
                 // Burn ON SUCCESS only (never-reset live counter).
@@ -1043,7 +1028,7 @@ mod tests {
         let joiner = [4u8; 32];
         let end = now_utc_secs() + 3600;
         let caps: Vec<String> = ["transfer", "shell", "route:10.0.0.0/8", "port:22"].iter().map(|s| s.to_string()).collect();
-        store.devices_store_new("beta", &"cd".repeat(32), None).unwrap();
+        store.devices_store_new("beta", &"cd".repeat(32)).unwrap();
         let done = introduce_joiner(&store, &overlay, "beta", joiner, end, &caps).unwrap();
         assert!(matches!(done, Introduced::New(_)));
         let ps = PersistentAccessStore::open(&root).unwrap();
@@ -1070,7 +1055,7 @@ mod tests {
         // No device key to sign with: refused, and the record goes.
         let root = temp_root("inviter-fail");
         let store = DeviceStore::open(&root);
-        store.devices_store_new("beta", &"cd".repeat(32), None).unwrap();
+        store.devices_store_new("beta", &"cd".repeat(32)).unwrap();
         let unsigned = OverlayKey::new(root.join(crate::recv::store::OVERLAY_KEY_FILE));
         assert!(introduce_joiner(&store, &unsigned, "beta", joiner, end, &caps).is_err());
         assert!(store.devices_records().is_empty(), "the joiner's record is removed");
@@ -1230,7 +1215,7 @@ mod tests {
             .generate_nonce_at(&pid, std::time::Instant::now())
             .unwrap();
         let payload = EnrollmentPayload::build(
-            EnrollmentPrincipal::Compact(inv),
+            inv,
             device_pub,
             &enroll_kp,
             &device_kp,
@@ -1265,5 +1250,35 @@ mod own_device_tests {
         assert!(own_device_needs_proof(true, true));
         assert!(!own_device_needs_proof(true, false), "not recorded as a device: nothing offered (fail closed)");
         assert!(!own_device_needs_proof(false, true), "a runner leaves; it is never enrolled");
+    }
+}
+
+/// What a joiner refused by the access store is told. Only a device the
+/// owner cut is told it is frozen or removed; a store this device did not
+/// read just now says so and claims nothing about the joiner. Pure.
+pub(crate) fn enroll_refusal(standing: crate::access_store::PeerStanding) -> String {
+    match standing {
+        crate::access_store::PeerStanding::Cut => "this device is frozen or removed; enrollment denied".to_string(),
+        _ => format!("{}; enrollment denied, try again", crate::access_store::STANDING_UNKNOWN),
+    }
+}
+
+#[cfg(test)]
+mod enroll_refusal_tests {
+    use crate::access_store::PeerStanding;
+
+    /// A joiner is told it is frozen or removed only when the owner cut it;
+    /// a store not read just now refuses in its own words. Before, a 0.9.10
+    /// daemon on 0.9.9 state refused every joiner as "frozen or removed".
+    #[test]
+    fn only_a_cut_joiner_is_told_it_is_frozen_or_removed() {
+        assert!(super::enroll_refusal(PeerStanding::Cut).contains("frozen or removed"));
+        let unknown = super::enroll_refusal(PeerStanding::Unknown);
+        assert!(!unknown.contains("frozen") && !unknown.contains("removed") && !unknown.contains("revoked"), "{unknown}");
+        assert!(unknown.contains(crate::access_store::STANDING_UNKNOWN), "{unknown}");
+        let src = tunlion_source_scan::source!("enrollment.rs");
+        let body = src.split("Ok((enroll_pub, device_pub, ak)) => {").nth(1).unwrap();
+        let body = &body[..body.find("// Burn ON SUCCESS").unwrap()];
+        assert!(body.contains("self.deny(&t, &enroll_refusal(standing))"), "the joiner's refusal is not the standing's words:\n{body}");
     }
 }
