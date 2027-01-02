@@ -13,6 +13,17 @@ release build failed and nothing was published under it.
 
 ## [Unreleased]
 
+## [0.9.11] - 2027-01-02
+
+### Fixes
+- Windows: "Let someone in" in the desktop app sends the pairing offer
+  again. In 0.9.10 the other device waited and then reported that the
+  device disconnected before setup finished. Scripts that pipe into
+  `tunlion add --json` on Windows were affected the same way.
+- `tunlion forward <device>:<port>` to a device that just went offline
+  starts listening at once and reaches the device on the first
+  connection. In 0.9.10 it printed nothing for up to 20 seconds first.
+
 ## [0.9.10] - 2027-01-01
 
 ### Set every device up again

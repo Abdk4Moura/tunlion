@@ -34,8 +34,8 @@ android {
         applicationId = "com.tunlion.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 910
-        versionName = "0.9.10"
+        versionCode = 911
+        versionName = "0.9.11"
         manifestPlaceholders["appLabel"] = "Tunlion"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
