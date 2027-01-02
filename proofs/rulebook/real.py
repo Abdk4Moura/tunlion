@@ -619,6 +619,12 @@ class LocalMesh:
         if ("not granted" in o or "no shell access" in o or "capability not granted" in o
                 or "opens a shell only to a device granted one" in o):
             return "not-granted"
+        # A grant that ended, at its own end or by its owner: since a1677c9c3
+        # the refusal says "your shell access on 'b' ended at ..." or "... was
+        # ended by its owner" (refusal::access_ended_sentence), not "not
+        # granted". No grant holds now, which the model calls not-granted.
+        if re.search(r"access on '[^']*' (ended|was ended by its owner)", o):
+            return "not-granted"
         if "revoked" in o or "was removed from this mesh" in o:   # the owner removed it: the product says "removed"
             return "revoked"
         if "unknown device" in o or "no device named" in o or "not a member" in o or "holds no record" in o:

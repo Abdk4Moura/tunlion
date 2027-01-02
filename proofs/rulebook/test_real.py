@@ -179,6 +179,15 @@ class Classify(unittest.TestCase):
                "'dev-a' itself. Its owner can grant 'dev-b' a shell there; nothing on this device needs to change.")
         self.assertEqual(LocalMesh._classify(None, 3, out), "not-granted")
 
+    def test_an_exec_after_its_grant_was_revoked_is_not_granted(self):
+        # mesh-matrix exec_reasons step 6, exec a>b after the revoke: since
+        # a1677c9c3 the product says the access ended (refusal::ended_text)
+        # instead of "not granted"; the model's word for it is not-granted.
+        out = ("Error: 'b' refused exec: your shell access on 'b' was ended by its owner\n"
+               "  To ask for it again, run the same exec again with --request after the device name, "
+               "or: tunlion shell b --request")
+        self.assertEqual(LocalMesh._classify(None, 4, out), "not-granted")
+
 class OwnPort(unittest.TestCase):
     """fuzz (root,2) seq 8: the shrink started a backend on the port the failed
     sequence's backend was still closing, and died with "port is already
