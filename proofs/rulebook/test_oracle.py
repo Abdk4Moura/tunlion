@@ -719,3 +719,51 @@ class NoticeTakenOnlyAgainstHeldCredentials(unittest.TestCase):
         s = self.run_(("setup", {"d": "b"}), ("code_join", {"d": "c"}), ("owner_add", {"d": "c"}),
                       ("offline", {"d": "b"}), ("remove", {"d": "b"}), ("online", {"d": "b"}))
         self.assertTrue(m.knows_own_removal(s, "b"))
+
+
+class ClassIsTheChoiceNotTheJoinMethod(unittest.TestCase):
+    """Owner rule (2027-01-02): a device's class is the choice made at its
+    join (one of the owner's own devices, or temporary), never how it joined.
+    Guard: only the join rules name the histories a join method reaches, so no
+    other rule tells two own devices apart by the way they joined."""
+
+    JOIN_RULES = {"r_code_join", "r_group_join", "r_owned_join"}
+
+    def test_only_the_join_rules_name_a_join_method_history(self):
+        import ast
+        import inspect
+        tree = ast.parse(inspect.getsource(m))
+        by_method = {"CODE", "OWNEDKEY"}
+        offenders = []
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.ClassDef)) or node.name in self.JOIN_RULES:
+                continue
+            used = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+            if used & by_method:
+                offenders.append((node.name, sorted(used & by_method)))
+        self.assertEqual(offenders, [], "a rule tells own devices apart by how they joined; ask is_own instead")
+
+    def test_two_own_devices_that_joined_differently_are_expected_alike(self):
+        # b by a code, c by an owned key: both the owner's own. Every
+        # expectation about them is the same, by symmetry of the class.
+        s = m.initial(["a", "b", "c"])
+        for name, args in [("setup", {"d": "a"}), ("code_join", {"d": "b"}), ("owned_join", {"d": "c"})]:
+            s = m.apply(s, name, args)
+        self.assertTrue(m.is_own(s, "b") and m.is_own(s, "c"))
+        want = m.expect(s)
+        for k in ("l3", "links"):
+            self.assertEqual(want[k]["a>b"], want[k]["a>c"], k)
+            self.assertEqual(want[k]["b>a"], want[k]["c>a"], k)
+            self.assertEqual(want[k]["b>c"], want[k]["c>b"], k)
+
+    def test_a_temporary_member_gets_no_overlay_reach_from_mine(self):
+        # The mesh-matrix group_join lane: c joins with a group key, nobody at
+        # it (Temporary). `expose --peer mine` on a and on c grants the
+        # owner's own devices only, so a and c do not reach each other.
+        s = m.initial(["a", "c"])
+        for name, args in [("setup", {"d": "a"}), ("group_join", {"d": "c"})]:
+            s = m.apply(s, name, args)
+        self.assertTrue(m.is_temporary(s, "c") and not m.is_own(s, "c"))
+        want = m.expect(s)
+        self.assertFalse(want["l3"]["c>a"])
+        self.assertFalse(want["l3"]["a>c"])

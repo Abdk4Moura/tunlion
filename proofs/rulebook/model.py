@@ -5,12 +5,18 @@ simulator fuzzer (`serve`, JSON lines), and the real-mesh driver (`real.py`).
 The oracle (`oracle.py`) compares what a consumer observes with what the model
 predicts after every step.
 
-A device's HISTORY is how it got where it is:
+A device's HISTORY is where it stands, and its CLASS is the choice made at
+its join, never the way it joined (owner rule, 2027-01-02: "there is nothing
+like group-key members"). The class is one of: one of the owner's own devices
+(`is_own`), or a temporary member. A group is an optional extra, not a class.
+The join method is only the driver's recipe for reaching a history:
   fresh      no mesh yet
-  code       joined by a spoken code: one of the owner's devices, no owner key
-  group      joined with a group join key: a member, nothing more
-  ownedkey   joined with an owned join key: one of the owner's devices, under
-             the name the owner signed
+  code       one of the owner's devices, chosen at a code join; no owner key
+  temporary  a member the owner did not choose as one of their own (the
+             driver gets there with a join key made with a group and joined
+             without a person at it, which answers Temporary)
+  ownedkey   one of the owner's devices, chosen when the owner made the key
+             it joined with, under the name the owner signed
   primary    holds an owner key (the first device after setup, or any owned
              device after `owner add`)
   delegated  the record a legacy signed invitation file left
@@ -28,17 +34,19 @@ A device's HISTORY is how it got where it is:
 Every device runs the one build under test: tunlion does not run two
 releases together (owner decision: no backwards compatibility).
 
-Membership is ONE notion: a device is a member iff its history is code, group,
-ownedkey or primary. Every purpose (L3 route, name, exec, send) asks it.
+Membership is ONE notion: a device is a member iff its history is code,
+temporary, ownedkey or primary. Every purpose (L3 route, name, exec, send)
+asks it. Own is ONE notion too (`is_own`), read from the history alone, and
+no rule asks how a device joined.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from itertools import product
 
-FRESH, CODE, GROUP, OWNEDKEY, PRIMARY, REVOKED = "fresh", "code", "group", "ownedkey", "primary", "revoked"
+FRESH, CODE, TEMPORARY, OWNEDKEY, PRIMARY, REVOKED = "fresh", "code", "temporary", "ownedkey", "primary", "revoked"
 DELEGATED = "delegated"
-MEMBER = {CODE, GROUP, OWNEDKEY, PRIMARY}
+MEMBER = {CODE, TEMPORARY, OWNEDKEY, PRIMARY}
 OWNER_DEVICE = {CODE, OWNEDKEY, PRIMARY}
 
 
@@ -51,7 +59,7 @@ class Dev:
     renames: int = 0
     reset_clean: bool = True         # config dir state after the last reset
     # The names earlier incarnations still hold: each one reset while it was
-    # neither a group-key member nor removed keeps the name it had then (its
+    # neither a temporary member nor removed keeps the name it had then (its
     # signed name, a rename included) until the owner removes it.
     held: frozenset = frozenset()
     inviter: str = ""                # a delegated device: the owner device whose invitation it claimed
@@ -184,7 +192,9 @@ def r_code_join(s, d):
 
 def r_group_join(s, d):
     _joinable(s, d, "group")
-    return s.with_dev(d, replace(s.d(d), hist=GROUP, name=host_name(d)))
+    # The driver's recipe: a key with a group, joined with nobody at it, so
+    # the answer at the join is Temporary. The class is that answer.
+    return s.with_dev(d, replace(s.d(d), hist=TEMPORARY, name=host_name(d)))
 
 
 def r_owned_join(s, d):
@@ -196,7 +206,7 @@ def r_owned_join(s, d):
 
 
 def r_owner_add(s, d):
-    _need(s.d(d).hist in (CODE, OWNEDKEY), f"{d} is not one of the owner's devices without an owner key")
+    _need(s.d(d).hist in OWNER_DEVICE - {PRIMARY}, f"{d} is not one of the owner's devices without an owner key")
     _need(s.d(d).online, f"{d} is offline")
     t = s.with_dev(d, replace(s.d(d), hist=PRIMARY))
     return replace(t, knows=t.knows | {(d, cred_fact(d))})
@@ -210,8 +220,8 @@ def signer(s: State):
 
 def r_rename(s, d):
     # The product's one rule (owner_actions::refusal): a rename signs a name for
-    # one of the owner's devices; a member through a group key is not one, so
-    # it "cannot be renamed from here".
+    # one of the owner's devices; a temporary member is not one, so it
+    # "cannot be renamed from here".
     _need(s.d(d).hist in OWNER_DEVICE, f"{d} is not one of the owner's devices")
     by = signer(s)
     _need(by, "no owner-key device is online to sign it")
@@ -287,8 +297,8 @@ def r_heal(s):
 
 
 def r_reset_device(s, d):
-    # Only a device that held a signed name leaves it behind; a group-key member
-    # called itself whatever it liked and no owner signed one.
+    # Only a device that held a signed name leaves it behind; a temporary
+    # member called itself whatever it liked and no owner signed one.
     _need(s.d(d).hist != FRESH, f"{d} has nothing to reset")
     sole = s.d(d).hist == PRIMARY and not [x for x in s.labels if x != d and s.d(x).hist == PRIMARY]
     _need(not sole, "resetting the only owner-key device ends the mesh")
@@ -296,7 +306,7 @@ def r_reset_device(s, d):
     knows = frozenset((v, f) for v, f in s.knows if v != d and not concerns(f, d))
     met = frozenset(p for p in s.met if d not in p)
     was = s.d(d)
-    keeps = was.hist not in (GROUP, REVOKED)
+    keeps = was.hist not in (TEMPORARY, REVOKED)
     # The credential the mesh still lists: one held by an owner-key device
     # whose cred_add another store holds. A removal cut it, heard or not.
     cred = was.hist == PRIMARY and cred_recorded_elsewhere(s, d)
@@ -378,6 +388,20 @@ def linked(s: State, a, b) -> bool:
     return a != b and online_member(s, a) and online_member(s, b) and not separated(s, a, b)
 
 
+def is_own(s: State, d) -> bool:
+    """THE class question: is d one of the owner's own devices, as chosen at
+    its join (or by `owner add`)? Read from where d stands (`joined_as`: a
+    removed device that has not heard of it is still what it was), never from
+    the join method. Pure."""
+    return joined_as(s, d) in OWNER_DEVICE
+
+
+def is_temporary(s: State, d) -> bool:
+    """A member the owner did not choose as one of their own, as it stands
+    (`joined_as`). The other side of `is_own` for every member. Pure."""
+    return joined_as(s, d) == TEMPORARY
+
+
 def joined_as(s: State, d) -> str:
     """How d joined: its history, or for a removed device the one it was
     removed from (a group member that has not heard of its removal is still
@@ -451,11 +475,11 @@ def heard_alike(s: State) -> bool:
 
 
 def lists(s: State, v, x) -> bool:
-    """v's store holds x's enrolment and no removal of it. A member through a
-    group key lists one of the owner's devices only once it has had a link to
-    it (its fleet record; the owner's devices are not shown to a key member
+    """v's store holds x's enrolment and no removal of it. A temporary member
+    lists one of the owner's devices only once it has had a link to it (its
+    fleet record; the owner's devices are not shown to a temporary member
     from the store, cli device_names::enrolled_members_here). Pure."""
-    if joined_as(s, v) == GROUP and joined_as(s, x) in OWNER_DEVICE and frozenset((v, x)) not in s.met:
+    if is_temporary(s, v) and is_own(s, x) and frozenset((v, x)) not in s.met:
         return False
     return counts(s, v, x)
 
@@ -586,14 +610,17 @@ def expect(s: State) -> dict:
             if a == b:
                 continue
             k = f"{a}>{b}"
-            # A device that joined with a group key is a member, nothing more:
-            # no L3 reach, no name, until a grant gives it some (F54: the
-            # product's answer, found by the group_join journey).
+            # Overlay reach is between the owner's own devices: a temporary
+            # member is a member, nothing more: no L3 reach, no name, until a
+            # grant gives it some (F54, found by the group_join journey). By
+            # class, never by join method: `expose --peer mine` on either end
+            # grants the owner's own devices only, so it gives a temporary
+            # member nothing either.
             # Each end dials only a device its store counts a member: a removal
             # neither has heard of (made across a partition) leaves them linked.
             reach = (a in viewers and b in viewers and not separated(s, a, b)
                      and counts(s, a, b) and counts(s, b, a)
-                     and GROUP not in (joined_as(s, a), joined_as(s, b)))
+                     and not is_temporary(s, a) and not is_temporary(s, b))
             l3[k] = reach
             # A name is not reach: a member's signed name keeps resolving
             # while a partition cuts the link, because the responder serves
@@ -609,15 +636,15 @@ def expect(s: State) -> dict:
             # cannot take (`takes_notice`), still counts itself a member.
             refused = not separated(s, a, b) and knows_of(s, b, ("out", a))
             dns[k] = (a in viewers and s.d(b).online and lists(s, a, b) and not refused
-                      and GROUP not in (joined_as(s, a), joined_as(s, b))
+                      and not is_temporary(s, a) and not is_temporary(s, b)
                       and (not separated(s, a, b) or frozenset((a, b)) in s.met))
             links[k] = "up" if reach else "down"
             execs[k] = _why(s, a, b, need_grant=True)
             sends[k] = _why(s, a, b, need_grant=False)
     # A name is one device's: a reset device's earlier self is still a member
     # (offline) under the name, so its replacement is listed `name-<key>` by the others.
-    # A group-key member's name is whatever it calls itself, no owner signed one.
-    named = [b for b in members if s.d(b).hist != GROUP]
+    # A temporary member's name is whatever it calls itself, no owner signed one.
+    named = [b for b in members if s.d(b).hist != TEMPORARY]
     # Each viewer shows the signed name its own store holds (spread).
     names = {a: {b: (name_seen(s, a, b) if b != a else s.d(b).name) + (NAME_SUFFIX if s.d(b).name in s.d(b).held and b != a else "")
                  for b in named} for a in on}

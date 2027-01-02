@@ -109,7 +109,7 @@ impl Drop for Bridge {
 
 // ------------------------------------------------------------ the simulator
 
-const MEMBER: [&str; 4] = ["code", "group", "ownedkey", "primary"];
+const MEMBER: [&str; 4] = ["code", "temporary", "ownedkey", "primary"];
 /// When the world is asked what each daemon decided. Overlay routes settle in
 /// the first seconds of sim time.
 const OBSERVE_AT_MS: u64 = 8_000;
@@ -196,7 +196,7 @@ fn world_key(state: &Value, setup_dev: &Option<String>) -> WorldKey {
         } else {
             k.stopped.push(l.clone());
         }
-        if hist == "group" {
+        if hist == "temporary" {
             k.key_joined.push(l.clone());
         } else if MEMBER.contains(&hist) {
             k.enrolled.push(l.clone());

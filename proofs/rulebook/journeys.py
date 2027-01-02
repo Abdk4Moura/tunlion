@@ -54,8 +54,8 @@ EXEC_REASONS = [
     ("exec", {"a": "a", "b": "b"}),
 ]
 
-# A device that joined with a group join key is a member through the key, not
-# one of the owner's devices; it still reaches the others and they reach it.
+# A temporary member (the driver joins it with a group join key, nobody at it)
+# is a member, not one of the owner's devices: no overlay reach either way.
 # (F54: no fixed journey ran group_join; the DNS agent's a<>c divergence after
 # setup a, group_join c came from the random sequences.)
 GROUP_JOIN = [
