@@ -5339,6 +5339,9 @@ mod tests {
 
     #[test]
     fn owner_device_flag_signs_only_with_a_live_key_held_here() {
+        // A consent constructor asks whether this runs in a served session,
+        // which reads the process config dir (consent::refuse_remote).
+        let _cfg = crate::tests::scratch_config_dir("adddev-flag");
         let dir = TempDir::new("adddev-flag");
         let (mut ps, phrase, dev) = phrase_store(&dir);
         let auth = OwnerAuthArgs { owner_device: true, ..OwnerAuthArgs::default() };
@@ -5639,6 +5642,9 @@ mod tests {
     /// phrase; a non-interactive run is unchanged (no prompt, the same error).
     #[test]
     fn the_prompt_asks_touchid_then_owner_device_then_the_phrase() {
+        // A consent constructor asks whether this runs in a served session,
+        // which reads the process config dir (consent::refuse_remote).
+        let _cfg = crate::tests::scratch_config_dir("prompt-order");
         use PromptedSigner::{OwnerDevice, Phrase, TouchId};
         assert_eq!(prompted_signers(true, false, true), vec![TouchId, OwnerDevice, Phrase]);
         assert_eq!(prompted_signers(true, false, false), vec![TouchId, Phrase]);
@@ -5708,6 +5714,9 @@ mod tests {
     /// helper, so this runs without a terminal, an enclave or hardware.
     #[test]
     fn the_touchid_prompt_arm_signs_only_when_offered_and_confirmed() {
+        // A consent constructor asks whether this runs in a served session,
+        // which reads the process config dir (consent::refuse_remote).
+        let _cfg = crate::tests::scratch_config_dir("touchid-arm");
         use tunlion_objects::Verifier as _;
         let dir = TempDir::new("touchid-arm");
         let (kp, public) = gen_p256();
