@@ -248,8 +248,9 @@ tunlion expose <port> --off
 ```
 
 `--peer` is required in a script: device names or keys, or `mine` (every device
-of the owner as the mesh counts them when the peer connects, so one added later
-reaches it too; never a CI runner). A device actually named `mine` is
+the owner chose as their own, by a code or a join key, as the mesh counts them
+when the peer connects, so one added later reaches it too; never a temporary
+device). A device actually named `mine` is
 `name:mine` (or its key).
 Peers reach it at `<this-device>:<port>` (or `<this-device>.<mesh name>:<port>`),
 over the IPv4 and the IPv6 overlay address alike. It persists across restarts.
@@ -289,8 +290,8 @@ try to pair silently.
 
 Grants are signed objects. With owner proof:
 
-Name devices by the names `tunlion devices` shows, and key-joined runners by
-their key's group; never by a typed key. The refusal that sent you here prints
+Name devices by the names `tunlion devices` shows, and temporary devices by
+their group; never by a typed key. The refusal that sent you here prints
 the exact command, with the names filled in.
 
 ```bash

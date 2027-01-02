@@ -2289,21 +2289,24 @@ pub(crate) fn unshare_port_in_store(
 }
 
 /// The grantees `expose --peer` names: each name must resolve to a device key
-/// (no name is dropped). `mine` is `Grantee::All`, which the engine decides
-/// when a packet arrives (every live mesh member, owner-enrolled or
-/// key-joined, not cut), so a device that joins after the expose reaches it;
-/// no name is `mine` too (a binding saved before `--peer` was required).
-pub(crate) fn expose_grantees(peers: Option<&[String]>) -> Result<Vec<Grantee>> {
+/// (no name is dropped). `mine` is the own mesh (`Grantee::Mesh(own_mesh)`,
+/// the store's root): the devices the owner chose as their own, however they
+/// joined, as the engine decides them when a packet arrives (live, not cut),
+/// so a device made one of the owner's own after the expose reaches it. A
+/// temporary device is not `mine`, whether it came by a code or a key. No
+/// name is `mine` too (a binding saved before `--peer` was required).
+pub(crate) fn expose_grantees(peers: Option<&[String]>, own_mesh: [u8; 32]) -> Result<Vec<Grantee>> {
     use crate::expose::{is_keyword, PEER_MINE};
+    let mine = Grantee::Mesh(own_mesh);
     let Some(names) = peers.filter(|p| !p.is_empty()) else {
-        return Ok(vec![Grantee::All]);
+        return Ok(vec![mine]);
     };
     let mut out = Vec::new();
     let mut unknown = Vec::new();
     for name in names {
         if is_keyword(name, PEER_MINE) {
-            if !out.contains(&Grantee::All) {
-                out.push(Grantee::All);
+            if !out.contains(&mine) {
+                out.push(mine.clone());
             }
             continue;
         }
@@ -3583,7 +3586,11 @@ fn pending_item_json(it: &BatchItem, queued_by_name: Option<&str>, note: Option<
 }
 
 pub(crate) fn pending_names(items: &[BatchItem]) -> crate::pending_view::Names {
-    crate::pending_view::Names::for_objects(items.iter().map(|i| &i.object), crate::access_target::petname_of)
+    let names = crate::pending_view::Names::for_objects(items.iter().map(|i| &i.object), crate::access_target::petname_of);
+    match crate::access_target::own_mesh() {
+        Some(root) => names.with_own_mesh(root),
+        None => names,
+    }
 }
 
 /// [`pending_lines`] with this device's names, clock and time zone.

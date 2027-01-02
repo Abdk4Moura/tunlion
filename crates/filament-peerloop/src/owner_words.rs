@@ -92,7 +92,14 @@ pub struct Names {
     shared: BTreeSet<String>,
     /// Each group's name (by its id), where known.
     groups: BTreeMap<tunlion_objects::GroupId, String>,
+    /// This mesh (the store's root), where known: its mesh grantee is the
+    /// owner's own devices.
+    own_mesh: Option<tunlion_objects::Hash>,
 }
+
+/// The mesh grantee that names this mesh: the devices the owner chose as
+/// their own, however each one joined (`expose --peer mine`).
+pub const OWN_DEVICES: &str = "your own devices";
 
 impl Names {
     /// Names given outright (a client that already knows them). Pure.
@@ -100,7 +107,7 @@ impl Names {
         let names: BTreeMap<DeviceKey, String> = pairs.into_iter().collect();
         let mut seen = BTreeSet::new();
         let shared = names.values().filter(|n| !seen.insert((*n).clone())).cloned().collect();
-        Names { names, shared, groups: BTreeMap::new() }
+        Names { names, shared, groups: BTreeMap::new(), own_mesh: None }
     }
 
     /// Names for the devices in `objects`, looked up with `name_of`. A name
@@ -125,12 +132,18 @@ impl Names {
                 shared.insert(n.clone());
             }
         }
-        Names { names, shared, groups: BTreeMap::new() }
+        Names { names, shared, groups: BTreeMap::new(), own_mesh: None }
     }
 
     /// The same names, with each group's name (by its id). Pure.
     pub fn with_groups(mut self, groups: BTreeMap<tunlion_objects::GroupId, String>) -> Names {
         self.groups = groups;
+        self
+    }
+
+    /// The same names, knowing this mesh's root. Pure.
+    pub fn with_own_mesh(mut self, root: tunlion_objects::Hash) -> Names {
+        self.own_mesh = Some(root);
         self
     }
 
@@ -236,6 +249,7 @@ pub fn grantee_words(g: &Grantee, names: &Names) -> String {
         Grantee::Device(dk) => names.device(dk),
         Grantee::Group(n) => format!("devices in group {}", names.group(n)),
         Grantee::All => "every member of your mesh".to_string(),
+        Grantee::Mesh(m) if names.own_mesh.as_ref() == Some(m) => OWN_DEVICES.to_string(),
         Grantee::Mesh(_) => "devices of a linked mesh".to_string(),
         Grantee::Default => "devices in no group".to_string(),
         Grantee::Pattern(p) => format!("devices and groups named {p}"),

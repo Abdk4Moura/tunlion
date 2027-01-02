@@ -869,9 +869,9 @@ pub(crate) enum Cmd {
         #[arg(long, value_name = "HOST:PORT")]
         to: Option<String>,
         /// Who can reach it (comma-separated): device names or device keys,
-        /// or `mine` (every live member of your mesh, owner-enrolled or
-        /// key-joined, as the mesh counts them when it connects, so one that
-        /// joins later reaches it too).
+        /// or `mine` (your own devices, however each one joined, as the mesh
+        /// counts them when it connects, so one you add later reaches it too;
+        /// never a temporary device).
         /// A device named `mine` is named as `name:mine` (or by its key). A name with no known key is
         /// refused. Required without a terminal; at a terminal, omit it to pick.
         #[arg(long, value_name = "DEVICE", value_delimiter = ',')]

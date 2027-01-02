@@ -70,7 +70,7 @@ pub(crate) fn rules(dir: &Path) -> Result<String, CoreError> {
     let (ps, me) = store(dir)?;
     let now = now_utc_secs();
     let names = namer(dir, &ps, &me, now);
-    let l = Labels { device: &names, groups: group_names(&ps, &me, now) };
+    let l = Labels { device: &names, groups: group_names(&ps, &me, now), own_mesh: Some(*ps.store().root()) };
     let rows = rules_view::rule_rows(ps.store(), Some(&me), ps.local_state(), now);
     let mut out: Vec<Value> = rows.iter().map(|r| contract::rule_json(r, &signed_by(&names, &ps, &r.signer), &l)).collect();
     let allowances = rules_view::live_allowances(ps.store(), Some(&me), ps.local_state(), now);
@@ -115,7 +115,7 @@ pub(crate) fn groups(dir: &Path) -> Result<String, CoreError> {
     let (ps, me) = store(dir)?;
     let now = now_utc_secs();
     let names = namer(dir, &ps, &me, now);
-    let l = Labels { device: &names, groups: group_names(&ps, &me, now) };
+    let l = Labels { device: &names, groups: group_names(&ps, &me, now), own_mesh: Some(*ps.store().root()) };
     Ok(contract::groups_json(ps.store(), Some(&me), ps.local_state(), now, &l).to_string())
 }
 
@@ -142,7 +142,7 @@ fn random16() -> [u8; 16] {
 /// new end, and the old one revoked, in one signature).
 fn plan(dir: &Path, ps: &PersistentAccessStore, me: &DeviceKey, now: u64, req: &Value) -> Result<(Vec<Object>, String, String), CoreError> {
     let names = namer(dir, ps, me, now);
-    let l = Labels { device: &names, groups: group_names(ps, me, now) };
+    let l = Labels { device: &names, groups: group_names(ps, me, now), own_mesh: Some(*ps.store().root()) };
     let op = req["op"].as_str().unwrap_or_default().to_string();
     let (objects, sentence) = match op.as_str() {
         "grant" => {
@@ -277,7 +277,7 @@ pub(crate) fn preview(dir: &Path, request: &str) -> Result<String, CoreError> {
     let now = now_utc_secs();
     let (objects, sentence, _) = plan(dir, &ps, &me, now, &req)?;
     let names = namer(dir, &ps, &me, now);
-    let l = Labels { device: &names, groups: group_names(&ps, &me, now) };
+    let l = Labels { device: &names, groups: group_names(&ps, &me, now), own_mesh: Some(*ps.store().root()) };
     contract::preview_json(ps.store(), Some(&me), ps.local_state(), now, &objects, &sentence, &l)
         .map(|v| v.to_string())
         .ok_or_else(|| CoreError::Refused("no owner credential counts here, so nothing could sign this".into()))

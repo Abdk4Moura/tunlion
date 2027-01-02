@@ -17,6 +17,9 @@ use crate::rules_view::{self, Change, RuleKind, RuleRow};
 pub struct Labels<'a> {
     pub device: &'a dyn Fn(&DeviceKey) -> String,
     pub groups: BTreeMap<GroupId, String>,
+    /// This mesh (the store's root): the mesh grantee that names it is the
+    /// owner's own devices (`expose --peer mine`), not a linked mesh.
+    pub own_mesh: Option<Hash>,
 }
 
 impl Labels<'_> {
@@ -33,6 +36,7 @@ pub fn who_words(g: &Grantee, l: &Labels) -> String {
         Grantee::All => "everyone".into(),
         Grantee::Default => "@default".into(),
         Grantee::Pattern(p) => p.clone(),
+        Grantee::Mesh(m) if l.own_mesh.as_ref() == Some(m) => crate::owner_words::OWN_DEVICES.into(),
         Grantee::Mesh(m) => format!("mesh {}", &hash_id(m)[..12]),
     }
 }
@@ -85,7 +89,7 @@ pub fn who_json(g: &Grantee, l: &Labels) -> Value {
         Grantee::All => json!({"type": "all"}),
         Grantee::Default => json!({"type": "default"}),
         Grantee::Pattern(p) => json!({"type": "pattern", "name": p}),
-        Grantee::Mesh(m) => json!({"type": "mesh", "name": hash_id(m)}),
+        Grantee::Mesh(m) => json!({"type": "mesh", "name": hash_id(m), "mine": l.own_mesh.as_ref() == Some(m)}),
     }
 }
 

@@ -24,7 +24,7 @@ pub(crate) use filament_peerloop::rules_view::RuleKind as Kind;
 
 /// How this command names devices and groups.
 fn labels() -> Labels<'static> {
-    Labels { device: &label, groups: crate::access_target::group_labels() }
+    Labels { device: &label, groups: crate::access_target::group_labels(), own_mesh: crate::access_target::own_mesh() }
 }
 
 /// "everyone may open a shell on servers": the contract's sentence.

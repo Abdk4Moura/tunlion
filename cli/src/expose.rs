@@ -209,8 +209,9 @@ fn resolve_target(port: u16, to: &Option<String>) -> String {
     }
 }
 
-/// `--peer mine`: every live member of the owner's mesh, owner-enrolled or
-/// key-joined (the engine's `Grantee::All` decides at packet arrival).
+/// `--peer mine`: the owner's own devices, however each one joined (the
+/// engine's own-mesh grantee decides at packet arrival); never a temporary
+/// device.
 pub(crate) const PEER_MINE: &str = "mine";
 
 pub(crate) fn is_keyword(peer: &str, kw: &str) -> bool {
@@ -491,7 +492,7 @@ pub async fn expose_cmd(
     // live), before any listener exists. With no access store this refuses
     // and writes nothing (above). A name with no known key refuses the whole
     // command rather than widening or silently narrowing the share.
-    let grantees = crate::owner_proof::expose_grantees(peers.as_deref())?;
+    let grantees = crate::owner_proof::expose_grantees(peers.as_deref(), *ps.store().root())?;
     crate::owner_proof::share_port_in_store(&mut ps, id.public_key_bytes(), |m| id.sign(m).to_vec(), port, &grantees)?;
     drop(ps);
     let _ = crate::ctl::try_access_sync().await;
@@ -1297,17 +1298,21 @@ mod tests {
         );
     }
 
-    /// F30a: `mine` is every live member of the owner's mesh as the engine
-    /// decides them when a packet arrives (`Grantee::All`: owner-enrolled or
-    /// key-joined, live, not cut), never the list of devices known when
-    /// `expose` ran. A device that joined later reaches the port with no
-    /// second `expose`.
+    /// F30a: `mine` is the owner's own devices as the engine decides them
+    /// when a packet arrives (the own-mesh grantee: chosen as own, however
+    /// they joined, live, not cut), never the list of devices known when
+    /// `expose` ran, and never every member (`Grantee::All` also covers a
+    /// temporary device a key let in). A device made one of the owner's own
+    /// later reaches the port with no second `expose`.
     #[test]
-    fn mine_is_a_live_grantee_not_a_snapshot() {
+    fn mine_is_the_live_own_mesh_not_a_snapshot_and_not_everyone() {
+        let root = [7u8; 32];
         for word in ["mine", "MINE", " mine "] {
-            let got = crate::owner_proof::expose_grantees(Some(&[word.to_string()]));
-            assert_eq!(got.as_deref().ok(), Some(&[tunlion_objects::Grantee::All][..]), "{word:?}: {got:?}");
+            let got = crate::owner_proof::expose_grantees(Some(&[word.to_string()]), root);
+            assert_eq!(got.as_deref().ok(), Some(&[tunlion_objects::Grantee::Mesh(root)][..]), "{word:?}: {got:?}");
         }
+        let none = crate::owner_proof::expose_grantees(None, root);
+        assert_eq!(none.as_deref().ok(), Some(&[tunlion_objects::Grantee::Mesh(root)][..]), "a binding with no peers is mine");
     }
 
     #[test]

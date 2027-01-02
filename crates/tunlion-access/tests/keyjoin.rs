@@ -475,3 +475,44 @@ fn an_owned_key_admits_exactly_one_device_under_the_signed_name() {
     }
     assert_eq!(cases, 64 * 3 * 3 * 2);
 }
+
+/// `expose --peer mine` signs the own-mesh grantee. It selects exactly the
+/// devices chosen as the owner's own (an owner `Enrol`, or an owned key's
+/// admission), whichever way they joined, and never a device a key let in
+/// without that choice (a temporary member). `Grantee::All` is wider: it also
+/// covers the temporary member, so it is not what `mine` means.
+#[test]
+fn the_own_mesh_grantee_is_the_devices_chosen_as_own_whatever_the_join_method() {
+    let (mut objs, local) = genesis();
+    let w = world();
+    // ci1: let in by a group key, not chosen as own. x1: own, through an
+    // owned key (no code, no pairing).
+    objs.push(authkey("k2", None, FOREVER, false));
+    objs.push(redeem("k2", &("ci1", 1, 1, true, "dvps")));
+    objs.push(ownedkey("o1", "build-2"));
+    objs.push(redeem("o1", &("x1", 2, 2, true, "pop")));
+    objs.push(Object::Publish { device: "pop".into(), service: "port-9000".into(), port: 9000, signer: Signer::device("pop") });
+    let share = |who: Grantee| {
+        let mut o = objs.clone();
+        o.push(Object::Grant(Grant {
+            accounts: None,
+            intro: None,
+            from: who,
+            verb: GrantVerb::Connect,
+            target: Target::Service("pop".into(), "port-9000".into()),
+            until: FOREVER,
+            signer: Signer::device("pop"),
+        }));
+        o
+    };
+    let ask = Ask::Connect(Service::Named("port-9000".into()));
+    let mine = share(Grantee::Mesh("M".into()));
+    let e = Engine::new(&mine, &local, &w, 5);
+    assert!(e.in_mesh("ci1") && !e.owner_enrolled("ci1"), "ci1 is a member the owner did not choose as own");
+    for own in ["dvps", "mac", "x1"] {
+        assert!(e.decide("pop", own, &ask).0, "{own} is one of the owner's own devices: mine covers it");
+    }
+    assert!(!e.decide("pop", "ci1", &ask).0, "a temporary member is never mine");
+    let all = share(Grantee::All);
+    assert!(Engine::new(&all, &local, &w, 5).decide("pop", "ci1", &ask).0, "everyone covers the temporary member: mine is not everyone");
+}

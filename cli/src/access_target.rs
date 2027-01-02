@@ -337,6 +337,14 @@ thread_local! {
     /// Each group's name for what this command prints, set once the store is
     /// open ([`set_group_labels`]).
     static LABELS: std::cell::RefCell<BTreeMap<GroupId, String>> = Default::default();
+    /// The own mesh (the store's root), set with the labels: the grantee
+    /// `expose --peer mine` signs is named "your own devices" by it.
+    static OWN_MESH: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
+}
+
+/// The own mesh as [`set_group_labels`] read it, if a store was opened.
+pub(crate) fn own_mesh() -> Option<[u8; 32]> {
+    OWN_MESH.with(|m| m.get())
 }
 
 /// Read each group's name from `store` for what this command prints.
@@ -357,6 +365,7 @@ pub(crate) fn set_group_labels(store: &Store) {
         })
         .collect();
     LABELS.with(|l| *l.borrow_mut() = names);
+    OWN_MESH.with(|m| m.set(Some(*store.root())));
 }
 
 /// Name a group for what this command prints (tests: a group made outside a
